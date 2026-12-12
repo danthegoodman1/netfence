@@ -338,6 +338,8 @@ proves `BLOCK_ALL`, then persists
 - `incremental_deny_install_failed`
 - `incremental_allow_removal_failed`
 - `incremental_mode_change_failed`
+- `dns_exact_rollback_ambiguous`
+- `denylist_inventory_lost`
 
 These are stable classifications, never raw syscall/store text. The
 in-progress journal is an internal persisted crash boundary; heartbeat stats
@@ -613,8 +615,10 @@ Notes on re-adopted state:
   configured or reachable, no automatic rule changes occur: an adopted pinned
   map continues enforcing its last-known protected CIDRs, represented in the
   userspace registry as provisional until a complete update. A restore that
-  cannot adopt valid pins recreates the attachment in its persisted mode with
-  empty maps (fail-closed for allowlist/block-all). A standalone orchestrator
+  recreates an attachment with empty maps keeps a saved denylist in degraded
+  `BLOCK_ALL` until a full update replaces the lost denies. This can interrupt
+  connectivity during an outage, including after a deliberate unpin. Explicit
+  disabled mode, allowlist and block-all retain their saved modes. A standalone orchestrator
   must replay `netfenced apply-rules` after every daemon restart to replace the
   provisional packet state and restore its complete desired state and TTLs.
 - DNS domain rules, per-attachment upstream overrides, and attachment DNS
@@ -861,4 +865,4 @@ idempotently:
 - CIDR entries (`AllowCIDR`/`DenyCIDR` commands, and the CIDR lists in `SubscribedAck`/`BulkUpdate`) carry an optional TTL. TTL'd rules are removed by a daemon janitor once they expire (scan interval `ttl_janitor_interval`, default 1s); rules without a TTL are permanent.
 - Incremental `AllowCIDR`/`DenyCIDR` re-adds extend a CIDR to the later deadline — they never shorten one — and an incremental re-add without a TTL makes it permanent. In contrast, the complete state in `SubscribedAck`/`BulkUpdate` replaces each control-plane lifetime exactly, so authoritative reconciliation can shorten a TTL or change permanent to finite without removing/re-adding the live map entry. Use `RemoveCIDR` to drop an incremental rule early.
 - DNS-resolved IPs enter only the exact tier with the record TTL floored by `dns.min_filter_ttl` (default 60s; zero/unset means the default, not "no floor"). An upstream TTL of zero therefore lives for the floor; an omitted PROXY TTL is explicitly defaulted to 300s before the floor is applied. A permanent or longer-lived CIDR rule covering the same address remains independently installed in the protected LPM tier when exact DNS ownership expires.
-- Authoritative/system allow CIDRs and deny CIDRs remain in four protected, non-evictable LPM maps sized by `filter.max_rule_entries` per attachment (default 4096 each); see “Protected CIDR capacity and fail-closed recovery” above. DNS-derived host addresses use separate exact-match HASH maps sized by `filter.max_dns_rule_entries` (default 4096 per IP family), so they cannot consume or evict authoritative or deny capacity. Complete DNS-response admission validates/canonicalizes every address and preflights physical and logical capacity before mutation. A DNS exact-map kernel error restores its exact pre-call snapshot; if that rollback cannot be proven, the resolver suppresses the answer and quarantines the attachment in durable IP `BLOCK_ALL` before accepting another mutation.
+- Authoritative/system allow CIDRs and deny CIDRs remain in four protected, non-evictable LPM maps sized by `filter.max_rule_entries` per attachment (default 4096 each); see “Protected CIDR capacity and fail-closed recovery” above. DNS-derived host addresses use separate exact-match HASH maps sized by `filter.max_dns_rule_entries` (default 4096 per IP family), so they cannot consume or evict authoritative or deny capacity. Complete DNS-response admission validates/canonicalizes every address and preflights physical and logical capacity before mutation. A DNS exact-map kernel error restores its exact pre-call snapshot; if that rollback cannot be proven, the resolver suppresses the answer and quarantines the attachment in durable IP `BLOCK_ALL`. Restart the daemon to inventory the physical keys and replay a complete policy. The current process rejects further mutations on that attachment. After restart, the persisted reason prevents incremental activation until replay succeeds.

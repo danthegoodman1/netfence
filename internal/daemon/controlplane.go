@@ -1181,15 +1181,16 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 	if admissionErr != nil {
 		return admissionErr
 	}
+	defer done()
 	if state.dns != nil {
 		if preflightErr := state.dns.preflightPreparedRules(preparedDNS); preflightErr != nil {
-			return s.finishDNSMutation(state, done, fmt.Errorf("preflighting DNS configuration: %w", preflightErr))
+			return fmt.Errorf("preflighting DNS configuration: %w", preflightErr)
 		}
 	}
 
 	degradedActivationHeld, holdErr := s.holdAuthoritativeRecoveryIfNeededAdmitted(id, state)
 	if holdErr != nil {
-		return s.finishDNSMutation(state, done, fmt.Errorf("preparing authoritative BLOCK_ALL recovery hold: %w", holdErr))
+		return fmt.Errorf("preparing authoritative BLOCK_ALL recovery hold: %w", holdErr)
 	}
 	s.mu.RLock()
 	dnsFirst := !degradedActivationHeld && update.Mode == apiv1.PolicyMode_POLICY_MODE_ALLOWLIST && state.info.Mode != apiv1.PolicyMode_POLICY_MODE_ALLOWLIST.String()
@@ -1200,7 +1201,7 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 	// owner before its replacement CIDR exists would interrupt surviving traffic.
 	if dnsFirst {
 		if err := s.replaceDNSPreparedAdmitted(id, state, preparedDNS); err != nil {
-			return s.finishDNSMutation(state, done, fmt.Errorf("reconciling DNS before activating allowlist: %w", err))
+			return fmt.Errorf("reconciling DNS before activating allowlist: %w", err)
 		}
 	}
 	degradedActivationHeld, reconcileErr := s.stageAuthoritativeCIDRsAdmitted(id, state, update.Mode, allowCIDRs, denyCIDRs, degradedActivationHeld)
@@ -1212,7 +1213,7 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 		// A valid protected-policy projection that cannot complete is now
 		// durable BLOCK_ALL. Do not apply the DNS half of the authoritative
 		// update or claim partial recovery; a later complete retry owns both.
-		return s.finishDNSMutation(state, done, reconcileErr)
+		return reconcileErr
 	}
 
 	// Apply the prepared authoritative DNS state after the CIDR delta. The
@@ -1225,20 +1226,23 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 			dnsErr = fmt.Errorf("replacing DNS rules: %w", dnsErr)
 		}
 	}
+	if errors.Is(dnsErr, filter.ErrDNSAllowRollback) {
+		return dnsErr // already quarantined under the mutation lease
+	}
 	if dnsErr != nil && degradedActivationHeld {
 		// The pre-existing durable marker and effective BLOCK_ALL intentionally
 		// remain until a later complete retry succeeds. Convert a transient
 		// in-progress marker to the stable failure reason before returning.
 		degradeErr := s.enterPolicyDegradedAdmitted(id, state, policyDegradedAuthoritative, dnsErr)
-		return s.finishDNSMutation(state, done, errors.Join(dnsErr, degradeErr))
+		return errors.Join(dnsErr, degradeErr)
 	}
 	if degradedActivationHeld {
 		if activationErr := s.activateAuthoritativePolicyAdmitted(id, state, update.Mode); activationErr != nil {
-			return s.finishDNSMutation(state, done, fmt.Errorf("activating recovered protected policy: %w", activationErr))
+			return fmt.Errorf("activating recovered protected policy: %w", activationErr)
 		}
 	}
 
-	return s.finishDNSMutation(state, done, errors.Join(reconcileErr, dnsErr))
+	return errors.Join(reconcileErr, dnsErr)
 }
 
 // validateFullDesiredModes rejects unknown/UNSPECIFIED enum values before an

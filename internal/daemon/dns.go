@@ -1010,9 +1010,6 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		failClosedErr = s.sink.FailClosedIfAmbiguous(err)
 		s.mu.RUnlock()
 		done()
-		if errors.Is(err, filter.ErrDNSAllowRollback) {
-			failClosedErr = errors.Join(failClosedErr, s.sink.QuarantineAmbiguity(err))
-		}
 		admissionErr := errors.Join(err, failClosedErr)
 		if isDNSAdmissionPressure(err) && !errors.Is(err, filter.ErrDNSAllowRollback) {
 			// The production sink owns the rate-limited capacity warning and

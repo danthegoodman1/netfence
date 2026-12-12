@@ -580,7 +580,8 @@ func TestDNSResponseCapacityServfailsAndPreservesExistingWorkingSet(t *testing.T
 	state, done, err := server.beginAttachmentMutation(id)
 	require.NoError(t, err)
 	err = server.replaceDNSPreparedAdmitted(id, state, prepared)
-	require.NoError(t, server.finishDNSMutation(state, done, err))
+	done()
+	require.NoError(t, err)
 
 	first := queryServer(dnsServer, "first.example", dns.TypeA)
 	require.NotNil(t, first)
@@ -1365,6 +1366,7 @@ func TestDNSAmbiguousAddBlocksAndQuarantinesBeforeQueuedModeWrite(t *testing.T) 
 	stored, err := st.GetAttachment(id)
 	require.NoError(t, err)
 	assert.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL.String(), stored.Mode)
+	assert.Equal(t, policyDegradedDNSRollback, stored.PolicyDegradedReason)
 }
 
 func TestDNSAmbiguousPromptRemovalQuarantinesAndSubsequentQueryServfails(t *testing.T) {
@@ -1383,6 +1385,7 @@ func TestDNSAmbiguousPromptRemovalQuarantinesAndSubsequentQueryServfails(t *test
 	stored, storeErr := st.GetAttachment(id)
 	require.NoError(t, storeErr)
 	assert.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL.String(), stored.Mode)
+	assert.Equal(t, policyDegradedDNSRollback, stored.PolicyDegradedReason)
 	resp := queryServer(dnsServer, "remove.example", dns.TypeA)
 	assert.Equal(t, dns.RcodeServerFailure, resp.Rcode)
 	assert.Empty(t, resp.Answer)
@@ -1414,6 +1417,7 @@ func TestDNSAmbiguousExpiryQuarantinesAndPreservesRetryState(t *testing.T) {
 	stored, storeErr := st.GetAttachment(id)
 	require.NoError(t, storeErr)
 	assert.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL.String(), stored.Mode)
+	assert.Equal(t, policyDegradedDNSRollback, stored.PolicyDegradedReason)
 }
 
 func startDNSOwnershipUpstream(t testing.TB, answers map[string]string) string {

@@ -70,10 +70,10 @@ Before release, run `make check-docker`, `make test-docker`, `make test-docker-c
 
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 2A Persist and enforce DNS recovery state | Missing a durable reason, mode read-back, restart guard and inspection coverage. |
-| Incomplete | Decision | 2B Hold a recreated denylist with no inventory | Missing explicit compatibility decision and corresponding restore behavior and replay documentation. |
-| Incomplete | Test | 2T Inject add, removal, expiry and storage failures across restart | Missing reopen and interrupted-recovery regressions in `dns_ownership_test.go` and `restore_test.go`. |
-| Incomplete | Gate | 2G Require complete recovery before activation | Missing proof of rejected incrementals, physical reconciliation and final reason clear. |
+| Complete | Scope | 2A Persist and enforce DNS recovery state | `dnsFilterSink.FailClosedIfAmbiguous` closes admission and calls `enterPolicyDegradedAdmitted` inside the serialized mutation. `GetRules` reports the reason on restart. |
+| Complete | Decision | 2B Hold a recreated denylist with no inventory | Adopted the availability tradeoff. `Server.Start` persists `denylist_inventory_lost` when recreating a denylist. `README.md` documents local replay. |
+| Complete | Test | 2T Inject add, removal, expiry and storage failures across restart | `TestDNSAmbiguous*` covers all three paths. `TestDNSRollbackPersistenceFailureStopsAdmission` and `TestRestoreDNSRollbackRequiresFullRecovery` verify persistence failures and repeated SQLite reopen. |
+| Complete | Gate | 2G Require complete recovery before activation | The Docker daemon race suite passed. `TestRestoreDNSRollbackRequiresFullRecovery` verifies exact key removal and reason clear. `TestRestoreMissingDenylistWaitsForReplay` verifies stream recovery. |
 
 ## Phase 3 — Make initial policy activation a single transition
 

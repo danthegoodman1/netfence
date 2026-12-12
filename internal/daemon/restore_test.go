@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 // row, a plain-tempdir pin root (the ensurePinRoot/loadPinnedFilter seams
 // stand in for bpffs), and full visibility into which construction path ran.
 type restoreEnv struct {
+	dbPath  string
 	server  *Server
 	st      *store.Store
 	id      string
@@ -45,7 +47,8 @@ type restoreEnv struct {
 func newRestoreEnv(t *testing.T, port int, storeMode apiv1.PolicyMode) *restoreEnv {
 	t.Helper()
 
-	st, err := store.New(filepath.Join(t.TempDir(), "netfence.db"))
+	dbPath := filepath.Join(t.TempDir(), "netfence.db")
+	st, err := store.New(dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
@@ -78,7 +81,7 @@ func newRestoreEnv(t *testing.T, port int, storeMode apiv1.PolicyMode) *restoreE
 	require.NoError(t, err)
 	server.setTargetIdentityResolver(func(apiv1.AttachmentType, string) (uint64, error) { return 1, nil })
 
-	env := &restoreEnv{server: server, st: st, id: id, port: port, pinRoot: server.pinRoot}
+	env := &restoreEnv{dbPath: dbPath, server: server, st: st, id: id, port: port, pinRoot: server.pinRoot}
 
 	// Seams: plain temp dirs stand in for bpffs, the fake target always
 	// exists, and both construction paths are observable.
@@ -1459,4 +1462,86 @@ func TestStopTeardownRespectsDetachOnStop(t *testing.T) {
 		env.server.Stop()
 		assert.Equal(t, 1, env.adopted.detachCallCount(), "detach_on_stop must detach the filter")
 	})
+}
+
+func TestRestoreDNSRollbackRequiresFullRecovery(t *testing.T) {
+	env := newRestoreEnv(t, 17446, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+	env.mkPinDir(t)
+	env.adopted = &fakeFilter{mode: filter.ModeAllowlist, dnsAllowed: []string{"192.0.2.1"}}
+	s := env.server
+	require.NoError(t, s.Start())
+	env.adopted.dnsRemoveErr = filter.ErrDNSAllowRollback
+	update := &apiv1.BulkUpdate{Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST}
+	require.ErrorIs(t, s.ApplyRules(env.id, update), filter.ErrDNSAllowRollback)
+	s.Stop()
+	require.NoError(t, env.st.Close())
+
+	// Reopen SQLite and model a residual physical key, even on the second
+	// restart after an interrupted recovery.
+	for attempt := 0; attempt < 2; attempt++ {
+		st, err := store.New(env.dbPath)
+		require.NoError(t, err)
+		server, err := NewServer(s.cfg, st, zerolog.Nop(), "restart")
+		require.NoError(t, err)
+		server.setTargetIdentityResolver(s.targetIdentity)
+		server.ensurePinRoot = s.ensurePinRoot
+		server.validatePinRoot = s.validatePinRoot
+		server.targetPresence = s.targetPresence
+		server.loadPinnedFilter = s.loadPinnedFilter
+		env.adopted = &fakeFilter{mode: filter.ModeBlockAll, dnsAllowed: []string{"192.0.2.1"}}
+		require.NoError(t, server.Start())
+		inspection, err := server.GetRules(context.Background(), &apiv1.GetRulesRequest{Id: env.id})
+		require.NoError(t, err)
+		require.Equal(t, policyDegradedDNSRollback, inspection.PolicyDegradedReason)
+		require.ErrorIs(t, server.SetFilterMode(env.id, update.Mode), errPolicyDegraded)
+		if attempt == 0 {
+			env.adopted.dnsRemoveErr = syscall.EIO
+			require.ErrorIs(t, server.ApplyRules(env.id, update), syscall.EIO)
+			mode, err := env.adopted.GetMode()
+			require.NoError(t, err)
+			require.Equal(t, filter.ModeBlockAll, mode)
+		} else {
+			require.NoError(t, server.ApplyRules(env.id, update))
+			keys, _ := env.adopted.dnsSnapshot()
+			require.Empty(t, keys)
+			row, err := st.GetAttachment(env.id)
+			require.NoError(t, err)
+			require.Empty(t, row.PolicyDegradedReason)
+			require.Equal(t, update.Mode.String(), row.Mode)
+		}
+		server.Stop()
+		require.NoError(t, st.Close())
+	}
+}
+
+func TestRestoreMissingDenylistWaitsForReplay(t *testing.T) {
+	env := newRestoreEnv(t, 17447, apiv1.PolicyMode_POLICY_MODE_DENYLIST)
+	require.NoError(t, env.server.Start())
+	defer env.server.Stop()
+	mode, _, _, _ := env.created[0].snapshot()
+	require.Equal(t, filter.ModeBlockAll, mode)
+	row, err := env.st.GetAttachment(env.id)
+	require.NoError(t, err)
+	require.Equal(t, policyDegradedMissingDenies, row.PolicyDegradedReason)
+	require.ErrorIs(t, env.server.SetFilterMode(env.id, apiv1.PolicyMode_POLICY_MODE_DISABLED), errPolicyDegraded)
+	cp := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, time.Second, nil)
+	dispatchRestoreAck(t, cp, env.id, 1, &apiv1.SubscribedAck{Mode: apiv1.PolicyMode_POLICY_MODE_DENYLIST, DenyCidrs: []*apiv1.CIDREntry{{Cidr: "192.0.2.0/24"}}})
+	mode, _, denies, _ := env.created[0].snapshot()
+	require.Equal(t, filter.ModeDenylist, mode)
+	require.Equal(t, []string{"192.0.2.0/24"}, denies)
+	row, err = env.st.GetAttachment(env.id)
+	require.NoError(t, err)
+	require.Empty(t, row.PolicyDegradedReason)
+}
+
+func TestDNSRollbackPersistenceFailureStopsAdmission(t *testing.T) {
+	s, _, id, ff, resolver := newTestServerWithAttachment(t)
+	require.NoError(t, s.ReplaceDNSRules(id, apiv1.DnsMode_DNS_MODE_ALLOWLIST, []*apiv1.DomainEntry{{Domain: "test.example"}}, nil))
+	require.NoError(t, resolver.addIPToFilter("test.example", net.ParseIP("192.0.2.2"), 32, 60))
+	ff.dnsRemoveErr = filter.ErrDNSAllowRollback
+	s.saveAttachment = func(*store.Attachment) error { return syscall.EIO }
+	err := s.RemoveDomain(id, "test.example")
+	require.ErrorIs(t, err, syscall.EIO)
+	require.ErrorIs(t, err, filter.ErrDNSAllowRollback)
+	require.ErrorContains(t, s.SetFilterMode(id, apiv1.PolicyMode_POLICY_MODE_DISABLED), "stopping")
 }

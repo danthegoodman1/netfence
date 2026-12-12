@@ -148,7 +148,7 @@ type attachmentState struct {
 	// though mutationMu remains an admission/drain RW barrier. This is required
 	// for rollback quarantine: once one operation stages BLOCK_ALL and closes
 	// admission, no previously admitted mode write can run afterward and reopen
-	// policy before the writer-side quarantine drain.
+	// policy after the failed operation releases its lease.
 	mutationSerialMu sync.Mutex
 	mutationsClosed  bool // guarded by Server.mu
 
@@ -190,6 +190,8 @@ type attachmentState struct {
 }
 
 const (
+	policyDegradedDNSRollback   = "dns_exact_rollback_ambiguous"
+	policyDegradedMissingDenies = "denylist_inventory_lost"
 	policyDegradedAuthoritative = "authoritative_protected_policy_failed"
 	policyMutationInProgress    = "protected_policy_mutation_in_progress"
 	policyMutationInterrupted   = "protected_policy_mutation_interrupted"
@@ -746,12 +748,19 @@ func (s *Server) Start() error {
 			pinIdentityChanged:   pinIdentityChanged,
 		}
 		resources = append(resources, resource)
-		if state.info.PolicyDegradedReason != "" {
+		// An empty recreated denylist cannot enforce the saved policy.
+		// Persist the hold before startup can activate the replacement.
+		missingDenies := !adopted && state.info.Mode == apiv1.PolicyMode_POLICY_MODE_DENYLIST.String() && state.info.PolicyDegradedReason == ""
+		if missingDenies || state.info.PolicyDegradedReason != "" {
 			if err := setAndProveFilterMode(ebpfFilter, filter.ModeBlockAll); err != nil {
 				return abortStart(fmt.Errorf("forcing restored degraded attachment %s BLOCK_ALL: %w", id, err))
 			}
 			candidate := cloneAttachment(state.info)
 			needsPersist := false
+			if missingDenies {
+				candidate.PolicyDegradedReason = policyDegradedMissingDenies
+				needsPersist = true
+			}
 			interruptedJournal := state.info.PolicyDegradedReason == policyMutationInProgress
 			if interruptedJournal {
 				candidate.PolicyDegradedReason = policyMutationInterrupted
@@ -1490,7 +1499,8 @@ func (s *Server) sweepExpiredTTLs(now time.Time) {
 				dnsExpiryErr = errors.Join(dnsExpiryErr, state.dnsSink.FailClosedIfAmbiguous(dnsExpiryErr))
 			}
 		}
-		if finishErr := s.finishDNSMutation(state, done, errors.Join(protectedExpiryErr, dnsExpiryErr)); finishErr != nil {
+		done()
+		if finishErr := errors.Join(protectedExpiryErr, dnsExpiryErr); finishErr != nil {
 			s.logger.Warn().Err(finishErr).Str("id", id).Msg("failed to expire DNS exact-tier ownership; will retry or remain quarantined")
 		}
 	}
@@ -2568,8 +2578,8 @@ func (s *Server) SetDnsMode(id string, mode apiv1.DnsMode) error {
 	if err != nil {
 		return err
 	}
-	err = s.setDNSModeAdmitted(id, state, mode)
-	return s.finishDNSMutation(state, done, err)
+	defer done()
+	return s.setDNSModeAdmitted(id, state, mode)
 }
 
 func (s *Server) setDNSModeAdmitted(id string, state *attachmentState, mode apiv1.DnsMode) error {
@@ -2599,11 +2609,11 @@ func (s *Server) AllowDomain(id string, domain string, includeSubdomains bool) e
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.AllowDomain(domain, includeSubdomains)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.AllowDomain(domain, includeSubdomains)
 }
 
 func (s *Server) DenyDomain(id string, domain string, includeSubdomains bool) error {
@@ -2611,11 +2621,11 @@ func (s *Server) DenyDomain(id string, domain string, includeSubdomains bool) er
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.DenyDomain(domain, includeSubdomains)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.DenyDomain(domain, includeSubdomains)
 }
 
 func (s *Server) RemoveDomain(id string, domain string) error {
@@ -2623,11 +2633,11 @@ func (s *Server) RemoveDomain(id string, domain string) error {
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.RemoveDomain(domain)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.RemoveDomain(domain)
 }
 
 func (s *Server) ReplaceDNSRules(id string, mode apiv1.DnsMode, allowDomains, denyDomains []*apiv1.DomainEntry, upstreamOverride ...[]string) error {
@@ -2658,8 +2668,8 @@ func (s *Server) ReplaceDNSRules(id string, mode apiv1.DnsMode, allowDomains, de
 	if err != nil {
 		return err
 	}
-	err = s.replaceDNSPreparedAdmitted(id, state, prepared)
-	return s.finishDNSMutation(state, done, err)
+	defer done()
+	return s.replaceDNSPreparedAdmitted(id, state, prepared)
 }
 
 func (s *Server) replaceDNSRulesAdmitted(id string, state *attachmentState, mode apiv1.DnsMode, allowDomains, denyDomains []*apiv1.DomainEntry, upstreamServers []string) error {
@@ -2723,14 +2733,6 @@ func (s *Server) replaceDNSPreparedAdmitted(id string, state *attachmentState, p
 		return fmt.Errorf("saving DNS rules: %w", err)
 	}
 	return nil
-}
-
-func (s *Server) finishDNSMutation(state *attachmentState, done func(), mutationErr error) error {
-	done()
-	if mutationErr == nil || !errors.Is(mutationErr, filter.ErrDNSAllowRollback) || state == nil || state.dnsSink == nil {
-		return mutationErr
-	}
-	return errors.Join(mutationErr, state.dnsSink.QuarantineAmbiguity(mutationErr))
 }
 
 func (s *Server) ClearRules(id string) error {
