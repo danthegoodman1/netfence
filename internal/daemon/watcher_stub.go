@@ -31,3 +31,5 @@ func (w *TargetWatcher) WatchCgroup(target string, identity uint64) (watchToken,
 	return watchToken{generation: w.nextGeneration.Add(1), target: target, kind: watchKindCgroup, identity: identity}, nil
 }
 func (w *TargetWatcher) UnwatchCgroup(_ watchToken) {}
+
+func (w *TargetWatcher) watchingInterface(uint64) bool { return false }

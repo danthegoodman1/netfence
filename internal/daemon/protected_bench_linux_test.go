@@ -17,12 +17,8 @@ import (
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
-// BenchmarkProtectedOccupancyMaxCapacity measures the Linux kernel-map walk
-// both directly and through heartbeat stats at the configured production
-// maximum: 4 independent protected LPM maps × 4096 entries. Setup is outside
-// the timed regions; the benchmark reports allocations so a future accidental
-// return to full key snapshots/sorting is immediately visible in bench-docker.
-func BenchmarkProtectedOccupancyMaxCapacity(b *testing.B) {
+func benchmarkCgroupFilter(b *testing.B) (string, *filter.CgroupFilter) {
+	b.Helper()
 	if os.Geteuid() != 0 {
 		b.Skip("benchmark requires root")
 	}
@@ -39,35 +35,14 @@ func BenchmarkProtectedOccupancyMaxCapacity(b *testing.B) {
 		b.Skipf("creating cgroup filter: %v", err)
 	}
 	b.Cleanup(func() { _ = f.Close() })
+	return cgroupPath, f
+}
 
-	allowed := make([]*net.IPNet, 0, 8192)
-	denied := make([]*net.IPNet, 0, 8192)
-	for i := 0; i < 4096; i++ {
-		v4, err := filter.ParseCIDR(fmt.Sprintf("10.%d.%d.1/32", i>>8, i&0xff))
-		if err != nil {
-			b.Fatal(err)
-		}
-		v6, err := filter.ParseCIDR(fmt.Sprintf("2001:db8:%x::1/128", i))
-		if err != nil {
-			b.Fatal(err)
-		}
-		allowed = append(allowed, v4, v6)
-		denied = append(denied, v4, v6)
-	}
-	if err := f.ReplaceProtectedRules(allowed, denied, filter.ModeDisabled); err != nil {
-		b.Fatalf("filling protected maps: %v", err)
-	}
-	occupancy, err := f.ProtectedRuleOccupancy()
-	if err != nil {
-		b.Fatal(err)
-	}
-	for _, usage := range []filter.RuleMapUsage{
-		occupancy.AllowedIPv4, occupancy.AllowedIPv6, occupancy.DeniedIPv4, occupancy.DeniedIPv6,
-	} {
-		if usage.Entries != 4096 || usage.Capacity != 4096 {
-			b.Fatalf("benchmark map not full: %+v", occupancy)
-		}
-	}
+// Compare a direct map walk with steady-state heartbeat stats after one
+// verified inventory of all four maps at 4096 entries each.
+func BenchmarkProtectedOccupancyMaxCapacity(b *testing.B) {
+	cgroupPath, f := benchmarkCgroupFilter(b)
+	fillProtectedMaps(b, f)
 
 	st, err := store.New(":memory:")
 	if err != nil {
@@ -121,4 +96,36 @@ func BenchmarkProtectedOccupancyMaxCapacity(b *testing.B) {
 			}
 		}
 	})
+}
+
+func fillProtectedMaps(b *testing.B, f filter.Filter) {
+	b.Helper()
+	allowed := make([]*net.IPNet, 0, 8192)
+	denied := make([]*net.IPNet, 0, 8192)
+	for i := 0; i < 4096; i++ {
+		v4, err := filter.ParseCIDR(fmt.Sprintf("10.%d.%d.1/32", i>>8, i&0xff))
+		if err != nil {
+			b.Fatal(err)
+		}
+		v6, err := filter.ParseCIDR(fmt.Sprintf("2001:db8:%x::1/128", i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		allowed = append(allowed, v4, v6)
+		denied = append(denied, v4, v6)
+	}
+	if err := f.ReplaceProtectedRules(allowed, denied, filter.ModeDisabled); err != nil {
+		b.Fatalf("filling protected maps: %v", err)
+	}
+	occupancy, err := f.ProtectedRuleOccupancy()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, usage := range []filter.RuleMapUsage{
+		occupancy.AllowedIPv4, occupancy.AllowedIPv6, occupancy.DeniedIPv4, occupancy.DeniedIPv6,
+	} {
+		if usage.Entries != 4096 || usage.Capacity != 4096 {
+			b.Fatalf("benchmark map not full: %+v", occupancy)
+		}
+	}
 }

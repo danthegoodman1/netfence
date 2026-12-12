@@ -84,6 +84,7 @@ type ttlRegistry struct {
 	protectedCurrent       protectedRuleCurrent
 	protectedHighWater     protectedRuleCurrent
 	lastProtectedOccupancy filter.ProtectedRuleOccupancy
+	occupancyValid         bool // cleared before any protected map write, even one that fails
 	lastProtectedStatsWarn time.Time
 }
 
@@ -191,6 +192,7 @@ func (r *ttlRegistry) addLocked(f filter.Filter, cidr *net.IPNet, list ruleList,
 
 	becamePresent := false
 	if f != nil && !entry.registryPresent {
+		r.occupancyValid = false
 		if err := addProtectedRule(f, cidr, list); err != nil {
 			r.recordMapFullLocked(err, false)
 			return err
@@ -213,10 +215,11 @@ func addProtectedRule(f filter.Filter, cidr *net.IPNet, list ruleList) error {
 	return f.DenyIP(cidr)
 }
 
-func removeProtectedRule(f filter.Filter, cidr *net.IPNet, list ruleList) error {
+func (r *ttlRegistry) removeProtectedRuleLocked(f filter.Filter, cidr *net.IPNet, list ruleList) error {
 	if f == nil {
 		return nil
 	}
+	r.occupancyValid = false
 	if list == listAllow {
 		return f.RemoveAllowedIP(cidr)
 	}
@@ -232,7 +235,7 @@ func (r *ttlRegistry) removeUnownedLocked(f filter.Filter, key ttlKey, entry pro
 		delete(r.entries, key)
 		return nil
 	}
-	if err := removeProtectedRule(f, entry.cidr, key.list); err != nil {
+	if err := r.removeProtectedRuleLocked(f, entry.cidr, key.list); err != nil {
 		r.entries[key] = entry
 		return err
 	}
@@ -285,6 +288,7 @@ func (r *ttlRegistry) seedAdopted(allowed, denied []*net.IPNet) error {
 
 	r.entries = seeded
 	r.seeded = true
+	r.occupancyValid = false
 	r.setProtectedCurrentFromEntriesLocked(seeded)
 	return nil
 }
@@ -341,6 +345,7 @@ func (r *ttlRegistry) reconcileAuthoritative(f filter.Filter, mode filter.Policy
 	sort.Slice(allowed, func(i, j int) bool { return filter.CIDRString(allowed[i]) < filter.CIDRString(allowed[j]) })
 	sort.Slice(denied, func(i, j int) bool { return filter.CIDRString(denied[i]) < filter.CIDRString(denied[j]) })
 
+	r.occupancyValid = false
 	if err := f.ReplaceProtectedRules(allowed, denied, mode); err != nil {
 		r.recordMapFullLocked(err, true)
 		return err
@@ -422,22 +427,27 @@ func (r *ttlRegistry) setProtectedCurrentFromOccupancyLocked(occupancy filter.Pr
 	}
 }
 
-// protectedStats returns cached occupancy on inventory failure, never a guess.
+// The registry is the only writer of the attachment's protected maps. Reuse
+// a physical inventory until the next attempted write. Never infer physical
+// presence from ownership, especially after an ambiguous syscall.
 func (r *ttlRegistry) protectedStats(f filter.Filter) (protectedRuleStats, error) {
 	if r == nil || f == nil {
 		return protectedRuleStats{}, fmt.Errorf("protected rule registry/filter is unavailable")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	occupancy, err := f.ProtectedRuleOccupancy()
-	if err != nil {
-		occupancy = r.lastProtectedOccupancy
-	} else {
-		r.lastProtectedOccupancy = occupancy
-		r.setProtectedCurrentFromOccupancyLocked(occupancy)
+	var err error
+	if !r.occupancyValid {
+		var occupancy filter.ProtectedRuleOccupancy
+		occupancy, err = f.ProtectedRuleOccupancy()
+		if err == nil {
+			r.lastProtectedOccupancy = occupancy
+			r.setProtectedCurrentFromOccupancyLocked(occupancy)
+			r.occupancyValid = true
+		}
 	}
 	return protectedRuleStats{
-		occupancy:       occupancy,
+		occupancy:       r.lastProtectedOccupancy,
 		allow4HighWater: r.protectedHighWater[protectedAllow4],
 		allow6HighWater: r.protectedHighWater[protectedAllow6],
 		deny4HighWater:  r.protectedHighWater[protectedDeny4],
@@ -460,14 +470,10 @@ func (r *ttlRegistry) protectedStatsWarningAllowed(now time.Time) bool {
 
 // remove drops CP ownership, preserving a system alias. Failure retains prior
 // CP exactly; unlike clear/expiry/system teardown it creates no janitor retry.
-func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
-		return err
-	}
+func (r *ttlRegistry) remove(f filter.Filter, key ttlKey) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := ttlKey{cidr: filter.CIDRString(cidr), list: list}
 	entry, ok := r.entries[key]
 	if !ok {
 		return nil
@@ -485,10 +491,10 @@ func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) er
 	// Explicit remove is the one owner-removal path whose failure retains
 	// prior CP ownership exactly. Clear, expiry, and removeSystem commit lost
 	// ownership and use a source-less retry instead.
-	if err := removeProtectedRule(f, cidr, list); err != nil {
+	if err := r.removeProtectedRuleLocked(f, entry.cidr, key.list); err != nil {
 		return err
 	}
-	r.decrementProtectedCurrentLocked(entry.cidr, list)
+	r.decrementProtectedCurrentLocked(entry.cidr, key.list)
 	delete(r.entries, key)
 	return nil
 }
@@ -496,13 +502,13 @@ func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) er
 // needsPhysicalRemove reports whether remove will issue a map syscall. A
 // missing entry, a system-owned alias, or bookkeeping that never reached the
 // filter is an exact physical no-op and must not churn the crash journal.
-func (r *ttlRegistry) needsPhysicalRemove(cidr *net.IPNet, list ruleList) bool {
+func (r *ttlRegistry) needsPhysicalRemove(key ttlKey) bool {
 	if r == nil {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entry, ok := r.entries[ttlKey{cidr: filter.CIDRString(cidr), list: list}]
+	entry, ok := r.entries[key]
 	return ok && !entry.system && entry.registryPresent
 }
 
@@ -539,6 +545,7 @@ func (r *ttlRegistry) purge() {
 	defer r.mu.Unlock()
 	r.entries = make(map[ttlKey]protectedEntry)
 	r.protectedCurrent = protectedRuleCurrent{}
+	r.occupancyValid = false
 }
 
 type ttlRuleSnapshot struct {

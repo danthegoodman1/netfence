@@ -148,7 +148,7 @@ type attachmentState struct {
 	// though mutationMu remains an admission/drain RW barrier. This is required
 	// for rollback quarantine: once one operation stages BLOCK_ALL and closes
 	// admission, no previously admitted mode write can run afterward and reopen
-	// policy before the writer-side quarantine drain.
+	// policy after the failed operation releases its lease.
 	mutationSerialMu sync.Mutex
 	mutationsClosed  bool // guarded by Server.mu
 
@@ -190,7 +190,10 @@ type attachmentState struct {
 }
 
 const (
+	policyDegradedDNSRollback   = "dns_exact_rollback_ambiguous"
+	policyDegradedMissingDenies = "denylist_inventory_lost"
 	policyDegradedAuthoritative = "authoritative_protected_policy_failed"
+	policyInitialPending        = "initial_policy_pending"
 	policyMutationInProgress    = "protected_policy_mutation_in_progress"
 	policyMutationInterrupted   = "protected_policy_mutation_interrupted"
 	policyDegradedDenyAdd       = "incremental_deny_install_failed"
@@ -543,7 +546,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		removePinDir:       os.RemoveAll,
 		readPinRoot:        os.ReadDir,
 		validatePinRoot:    validateExistingBPFPinRoot,
-		inspectPinSchema:   filter.InspectPinnedSchema,
+		inspectPinSchema:   filter.InspectStalePins,
 	}
 
 	s.watcher = NewTargetWatcher(logger, s.handleTargetRemoved)
@@ -619,6 +622,20 @@ func (s *Server) resetWatcher() {
 	s.watcher = watcher
 	s.startWatcher = watcher.Start
 	s.stopWatcher = watcher.Stop
+}
+
+// Fresh and restored listeners must have the same proxy wiring. Only an
+// explicitly disabled resolver forwards before receiving authoritative rules.
+func (s *Server) newAttachmentResolver(id, address string, sink *dnsFilterSink, cp *ControlPlaneClient, mode apiv1.DnsMode) *DNSServer {
+	var proxy DnsProxyFunc
+	if cp != nil {
+		proxy = cp.MakeProxyFunc(id)
+	}
+	resolver := NewDNSServer(id, address, s.defaultDNSUpstream, s.logger, sink, proxy, sink.LimitCeilings())
+	if mode != apiv1.DnsMode_DNS_MODE_DISABLED {
+		resolver.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
+	}
+	return resolver
 }
 
 func (s *Server) SetControlPlaneClient(cp *ControlPlaneClient) {
@@ -713,7 +730,7 @@ func (s *Server) Start() error {
 				Str("target", state.info.Target).
 				Msg("failed to resolve target identity on restore")
 			if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir); schemaErr != nil {
-				return abortStart(fmt.Errorf("preserving pinned state for missing attachment target %s: %w", id, schemaErr))
+				return abortStart(fmt.Errorf("preserving pinned state for missing attachment target %q (id %s): %w", state.info.Target, id, schemaErr))
 			}
 			toRemove = append(toRemove, id)
 			continue
@@ -746,13 +763,24 @@ func (s *Server) Start() error {
 			pinIdentityChanged:   pinIdentityChanged,
 		}
 		resources = append(resources, resource)
-		if state.info.PolicyDegradedReason != "" {
+		// An empty recreated denylist cannot enforce the saved policy.
+		// Persist the hold before startup can activate the replacement.
+		missingDenies := !adopted && state.info.Mode == apiv1.PolicyMode_POLICY_MODE_DENYLIST.String() && state.info.PolicyDegradedReason == ""
+		if missingDenies || state.info.PolicyDegradedReason != "" {
 			if err := setAndProveFilterMode(ebpfFilter, filter.ModeBlockAll); err != nil {
 				return abortStart(fmt.Errorf("forcing restored degraded attachment %s BLOCK_ALL: %w", id, err))
 			}
 			candidate := cloneAttachment(state.info)
 			needsPersist := false
-			interruptedJournal := state.info.PolicyDegradedReason == policyMutationInProgress
+			if missingDenies {
+				candidate.PolicyDegradedReason = policyDegradedMissingDenies
+				needsPersist = true
+			}
+			interruptedJournal := state.info.PolicyDegradedReason == policyMutationInProgress || state.info.PolicyDegradedReason == policyInitialPending
+			if state.info.PolicyDegradedReason == policyInitialPending {
+				// DNS staging may have saved a forwarding mode before activation.
+				candidate.DnsMode = apiv1.DnsMode_DNS_MODE_ALLOWLIST.String()
+			}
 			if interruptedJournal {
 				candidate.PolicyDegradedReason = policyMutationInterrupted
 				needsPersist = true
@@ -766,6 +794,7 @@ func (s *Server) Start() error {
 					return abortStart(fmt.Errorf("persisting restored degraded attachment %s BLOCK_ALL: %w", id, err))
 				}
 				state.info.Mode = candidate.Mode
+				state.info.DnsMode = candidate.DnsMode
 				state.info.PolicyDegradedReason = candidate.PolicyDegradedReason
 			}
 			if interruptedJournal {
@@ -793,20 +822,7 @@ func (s *Server) Start() error {
 				return abortStart(fmt.Errorf("configuring restored resolver isolation for %s: %w", id, err))
 			}
 		}
-		var proxyFunc DnsProxyFunc
-		if cpClient := s.cpClient.Load(); cpClient != nil {
-			proxyFunc = cpClient.MakeProxyFunc(id)
-		}
-		dnsServer := NewDNSServer(id, canonicalDNSAddress, s.defaultDNSUpstream, s.logger,
-			dnsSink, proxyFunc, dnsSink.LimitCeilings())
-		// Domain rules and per-attachment upstream overrides are authoritative
-		// CP state and are not persisted. Restoring ALLOWLIST/DENYLIST/PROXY as
-		// constructor-default DISABLED would forward everything during an
-		// outage. Preserve explicit DISABLED, but hold every filtering mode in
-		// an empty ALLOWLIST (REFUSED) until the full SubscribedAck arrives.
-		if persistedDNSMode := parseDnsMode(state.info.DnsMode); persistedDNSMode != apiv1.DnsMode_DNS_MODE_DISABLED {
-			dnsServer.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
-		}
+		dnsServer := s.newAttachmentResolver(id, canonicalDNSAddress, dnsSink, s.cpClient.Load(), parseDnsMode(state.info.DnsMode))
 		resource.dns = dnsServer
 		if setupErr == nil {
 			setupErr = s.bindDNSServer(dnsServer)
@@ -834,10 +850,13 @@ func (s *Server) Start() error {
 			if !isExplicitTargetStale(watchErr) {
 				return abortStart(triggerErr)
 			}
-			// An exact identity change/not-found result proves this persisted
-			// attachment no longer names the object its filter targeted. Close or
-			// detach the staged resource, then route the durable row through the
-			// same tombstone-first stale cleanup as an initially missing target.
+			// A name can disappear during watch setup while the original
+			// pinned TCX link is still enforcing on the renamed device.
+			if adopted {
+				if err := s.provePinnedStateSafeForStaleCleanup(pinDir); err != nil {
+					return abortStart(errors.Join(triggerErr, err))
+				}
+			}
 			rollbackErr := s.rollbackRestoreStart(resources[len(resources)-1:])
 			resources = resources[:len(resources)-1]
 			if rollbackErr != nil {
@@ -1170,6 +1189,11 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 					// exact pins in place. They may still be the live enforcing state.
 					return nil, false, &restoreAbortError{err: fmt.Errorf("re-adopting pinned BPF state from %s: %w", pinDir, lerr)}
 				}
+				if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC && errors.Is(lerr, filter.ErrPinnedTargetMismatch) {
+					// A second interface can take the old name while the
+					// original link remains live. Never transfer its policy.
+					return nil, false, &restoreAbortError{err: fmt.Errorf("preserving TC pins for %q, restore the original interface name before restarting: %w", target, lerr)}
+				}
 				s.logger.Warn().Err(lerr).Str("id", id).Str("pin_dir", pinDir).
 					Msg("pinned BPF state is explicitly invalid or targets a replaced object; discarding pins and recreating empty filter")
 				if rmErr := s.removePinDir(pinDir); rmErr != nil {
@@ -1482,7 +1506,8 @@ func (s *Server) sweepExpiredTTLs(now time.Time) {
 				dnsExpiryErr = errors.Join(dnsExpiryErr, state.dnsSink.FailClosedIfAmbiguous(dnsExpiryErr))
 			}
 		}
-		if finishErr := s.finishDNSMutation(state, done, errors.Join(protectedExpiryErr, dnsExpiryErr)); finishErr != nil {
+		done()
+		if finishErr := errors.Join(protectedExpiryErr, dnsExpiryErr); finishErr != nil {
 			s.logger.Warn().Err(finishErr).Str("id", id).Msg("failed to expire DNS exact-tier ownership; will retry or remain quarantined")
 		}
 	}
@@ -1595,21 +1620,26 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 
 	dnsAddr := net.JoinHostPort(s.dnsListenIP, strconv.Itoa(port))
 
-	// Always start in DISABLED mode - the control plane provides the initial
-	// configuration via SubscribedAck
-	mode := apiv1.PolicyMode_POLICY_MODE_DISABLED
+	// Use the same client and staged policy for the row, resolver and
+	// declaration. A complete ack owns activation, even at zero timeout.
+	attachmentCP := s.cpClient.Load()
 
 	attachment := &store.Attachment{
 		ID:           id,
 		Target:       target,
 		Type:         attachType.String(),
-		Mode:         mode.String(),
+		Mode:         apiv1.PolicyMode_POLICY_MODE_DISABLED.String(),
 		DnsMode:      apiv1.DnsMode_DNS_MODE_DISABLED.String(),
 		DnsAddress:   dnsAddr,
 		Metadata:     req.Metadata,
 		AttachedAt:   time.Now(),
 		PinDir:       s.pinDirFor(id),
 		PinPathKnown: true,
+	}
+	if attachmentCP != nil {
+		attachment.Mode = apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL.String()
+		attachment.DnsMode = apiv1.DnsMode_DNS_MODE_ALLOWLIST.String()
+		attachment.PolicyDegradedReason = policyInitialPending
 	}
 	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC {
 		attachment.Direction = direction.String()
@@ -1845,6 +1875,10 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 		return nil, fmt.Errorf("resolving target identity before filter attachment: %w", err)
 	}
 
+	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC && s.watcher.watchingInterface(expectedIdentity) {
+		return nil, fmt.Errorf("interface %s (ifindex %d) already attached", target, expectedIdentity)
+	}
+
 	// Every staged fresh filter begins fail-closed. It is transitioned to the
 	// no-CP initial mode only at the final commit; a CP ack applies its desired
 	// mode itself. Thus even combined SetMode+Detach rollback failures cannot
@@ -1859,15 +1893,11 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	if err := s.validateTargetIdentity(attachType, target, expectedIdentity); err != nil {
 		return nil, err
 	}
-	var proxyFunc DnsProxyFunc
-	if cpClient := s.cpClient.Load(); cpClient != nil {
-		proxyFunc = cpClient.MakeProxyFunc(id)
-	}
 	dnsSink, err = s.newDNSFilterSink(id, ebpfFilter)
 	if err != nil {
 		return nil, fmt.Errorf("initializing DNS exact-tier ownership: %w", err)
 	}
-	dnsServer = NewDNSServer(id, dnsAddr, s.defaultDNSUpstream, s.logger, dnsSink, proxyFunc, dnsSink.LimitCeilings())
+	dnsServer = s.newAttachmentResolver(id, dnsAddr, dnsSink, attachmentCP, parseDnsMode(attachment.DnsMode))
 	if err := s.bindDNSServer(dnsServer); err != nil {
 		return nil, fmt.Errorf("binding DNS server: %w", err)
 	}
@@ -1943,8 +1973,7 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	}
 	logEvent.Msg("attached filter")
 
-	var subscribedAck *apiv1.SubscribedAck
-	attachmentCP := s.cpClient.Load()
+	var subscribedAck *preparedBulkUpdate
 	if cpClient := attachmentCP; cpClient != nil {
 		sub := subscribedFromAttachment(attachment)
 
@@ -1996,7 +2025,7 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	registered.setupCommitted.Store(true)
 	s.mu.Unlock()
 	if subscribedAck != nil {
-		if err := attachmentCP.applySubscribedAck(id, subscribedAck); err != nil {
+		if err := s.applyPreparedRules(id, subscribedAck); err != nil {
 			if errors.Is(err, errProtectedPolicyDurablyDegraded) {
 				registered.finishSetup(true)
 				registered.reconcileMu.Unlock()
@@ -2300,36 +2329,35 @@ func (s *Server) GetSyncAttachments() []*apiv1.Attachment {
 	return attachments
 }
 
-// restoreResyncSubscription binds a complete Subscribed snapshot to the exact
-// restored attachmentState it represents. The pointer is an ownership token:
-// success may clear needsResync only while that same state is still registered.
-type restoreResyncSubscription struct {
+// Snapshot identities once per connection. Copy metadata and build the
+// declaration only when the sender has room and the exact state is still live.
+type restoreCandidate struct {
+	id    string
 	state *attachmentState
-	sub   *apiv1.Subscribed
 }
 
-// GetRestoreResyncSubscriptions snapshots the restored attachments that still
-// need authoritative control-plane state. It performs no mutation and is safe
-// when no control plane is configured: the flags simply remain set while the
-// kernel continues enforcing the restored last-known policy.
-func (s *Server) GetRestoreResyncSubscriptions() []restoreResyncSubscription {
+func (s *Server) restoreCandidates() []restoreCandidate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	resyncs := make([]restoreResyncSubscription, 0)
-	if s.stopping {
-		return resyncs
-	}
-	for _, state := range s.attachments {
-		if state.cleanupNeeded || state.mutationsClosed || !state.needsResync {
-			continue
+	var candidates []restoreCandidate
+	if !s.stopping {
+		for id, state := range s.attachments {
+			if state.needsResync && !state.cleanupNeeded && !state.mutationsClosed {
+				candidates = append(candidates, restoreCandidate{id: id, state: state})
+			}
 		}
-		resyncs = append(resyncs, restoreResyncSubscription{
-			state: state,
-			sub:   subscribedFromAttachment(state.info),
-		})
 	}
-	return resyncs
+	return candidates
+}
+
+func (s *Server) restoreDeclaration(candidate restoreCandidate) *apiv1.Subscribed {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := s.attachments[candidate.id]
+	if s.stopping || state == nil || state != candidate.state || state.cleanupNeeded || state.mutationsClosed || !state.needsResync {
+		return nil
+	}
+	return subscribedFromAttachment(state.info)
 }
 
 func (s *Server) getAttachmentState(id string) *attachmentState {
@@ -2556,8 +2584,8 @@ func (s *Server) SetDnsMode(id string, mode apiv1.DnsMode) error {
 	if err != nil {
 		return err
 	}
-	err = s.setDNSModeAdmitted(id, state, mode)
-	return s.finishDNSMutation(state, done, err)
+	defer done()
+	return s.setDNSModeAdmitted(id, state, mode)
 }
 
 func (s *Server) setDNSModeAdmitted(id string, state *attachmentState, mode apiv1.DnsMode) error {
@@ -2587,11 +2615,11 @@ func (s *Server) AllowDomain(id string, domain string, includeSubdomains bool) e
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.AllowDomain(domain, includeSubdomains)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.AllowDomain(domain, includeSubdomains)
 }
 
 func (s *Server) DenyDomain(id string, domain string, includeSubdomains bool) error {
@@ -2599,11 +2627,11 @@ func (s *Server) DenyDomain(id string, domain string, includeSubdomains bool) er
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.DenyDomain(domain, includeSubdomains)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.DenyDomain(domain, includeSubdomains)
 }
 
 func (s *Server) RemoveDomain(id string, domain string) error {
@@ -2611,11 +2639,11 @@ func (s *Server) RemoveDomain(id string, domain string) error {
 	if err != nil {
 		return err
 	}
-	var mutationErr error
-	if state.dns != nil {
-		mutationErr = state.dns.RemoveDomain(domain)
+	defer done()
+	if state.dns == nil {
+		return nil
 	}
-	return s.finishDNSMutation(state, done, mutationErr)
+	return state.dns.RemoveDomain(domain)
 }
 
 func (s *Server) ReplaceDNSRules(id string, mode apiv1.DnsMode, allowDomains, denyDomains []*apiv1.DomainEntry, upstreamOverride ...[]string) error {
@@ -2646,8 +2674,8 @@ func (s *Server) ReplaceDNSRules(id string, mode apiv1.DnsMode, allowDomains, de
 	if err != nil {
 		return err
 	}
-	err = s.replaceDNSPreparedAdmitted(id, state, prepared)
-	return s.finishDNSMutation(state, done, err)
+	defer done()
+	return s.replaceDNSPreparedAdmitted(id, state, prepared)
 }
 
 func (s *Server) replaceDNSRulesAdmitted(id string, state *attachmentState, mode apiv1.DnsMode, allowDomains, denyDomains []*apiv1.DomainEntry, upstreamServers []string) error {
@@ -2711,14 +2739,6 @@ func (s *Server) replaceDNSPreparedAdmitted(id string, state *attachmentState, p
 		return fmt.Errorf("saving DNS rules: %w", err)
 	}
 	return nil
-}
-
-func (s *Server) finishDNSMutation(state *attachmentState, done func(), mutationErr error) error {
-	done()
-	if mutationErr == nil || !errors.Is(mutationErr, filter.ErrDNSAllowRollback) || state == nil || state.dnsSink == nil {
-		return mutationErr
-	}
-	return errors.Join(mutationErr, state.dnsSink.QuarantineAmbiguity(mutationErr))
 }
 
 func (s *Server) ClearRules(id string) error {
@@ -2955,7 +2975,7 @@ func (s *Server) enterPolicyDegradedAdmitted(id string, state *attachmentState, 
 	}
 	existingReason := state.info.PolicyDegradedReason
 	existingMode := state.info.Mode
-	wasDegraded := existingReason != "" && existingReason != policyMutationInProgress
+	wasDegraded := existingReason != "" && existingReason != policyMutationInProgress && existingReason != policyInitialPending
 	stableReason := reason
 	if wasDegraded {
 		// Preserve the first durable diagnosis until full authoritative recovery.
@@ -3035,7 +3055,7 @@ func (s *Server) commitAuthoritativePolicyAdmitted(id string, state *attachmentS
 		s.mu.RUnlock()
 		return fmt.Errorf("attachment changed while committing authoritative protected policy: %s", id)
 	}
-	wasDegraded := state.info.PolicyDegradedReason != "" && state.info.PolicyDegradedReason != policyMutationInProgress
+	wasDegraded := state.info.PolicyDegradedReason != "" && state.info.PolicyDegradedReason != policyMutationInProgress && state.info.PolicyDegradedReason != policyInitialPending
 	row := cloneAttachment(state.info)
 	s.mu.RUnlock()
 	row.Mode = mode.String()
@@ -3108,10 +3128,29 @@ func (s *Server) DenyCIDR(id string, cidr *net.IPNet, ttl time.Duration) error {
 }
 
 func (s *Server) RemoveAllowedCIDR(id string, cidr *net.IPNet) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
+	return s.RemoveCIDRRule(id, cidr, apiv1.RuleList_RULE_LIST_ALLOW)
+}
+
+func (s *Server) RemoveDeniedCIDR(id string, cidr *net.IPNet) error {
+	return s.RemoveCIDRRule(id, cidr, apiv1.RuleList_RULE_LIST_DENY)
+}
+
+func (s *Server) RemoveCIDRRule(id string, cidr *net.IPNet, list apiv1.RuleList) error {
+	if err := validateRuleList(list); err != nil {
 		return err
 	}
-	state, ebpfFilter, reg, done, err := s.filterAndRegistry(id)
+	prefix, err := filter.CIDRPrefix(cidr)
+	if err != nil {
+		return err
+	}
+	return s.removeCIDRFromLists(id, prefix.String(), list)
+}
+
+// The caller has validated the selector and canonicalized the prefix.
+// BOTH and legacy UNSPECIFIED remove allow first and keep the same mutation
+// lease through deny removal. An allow failure can close policy admission.
+func (s *Server) removeCIDRFromLists(id, prefix string, list apiv1.RuleList) error {
+	state, f, reg, done, err := s.filterAndRegistry(id)
 	if err != nil {
 		return err
 	}
@@ -3119,68 +3158,32 @@ func (s *Server) RemoveAllowedCIDR(id string, cidr *net.IPNet) error {
 	if err := s.requirePolicyNotDegraded(id, state); err != nil {
 		return err
 	}
+	if list != apiv1.RuleList_RULE_LIST_DENY {
+		if err := s.removeAllowAdmitted(id, state, ttlKey{cidr: prefix, list: listAllow}); err != nil {
+			return fmt.Errorf("removing from allowlist: %w", err)
+		}
+	}
+	if list != apiv1.RuleList_RULE_LIST_ALLOW {
+		if err := reg.remove(f, ttlKey{cidr: prefix, list: listDeny}); err != nil {
+			return fmt.Errorf("removing from denylist: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) removeAllowAdmitted(id string, state *attachmentState, key ttlKey) error {
 	journaled := false
-	if reg.needsPhysicalRemove(cidr, listAllow) {
-		journaled, err = s.beginProtectedMutationJournalAdmitted(
-			id, state, policyDegradedAllowRemove, "removing protected allow rule")
+	if state.ttls.needsPhysicalRemove(key) {
+		var err error
+		journaled, err = s.beginProtectedMutationJournalAdmitted(id, state, policyDegradedAllowRemove, "removing protected allow rule")
 		if err != nil {
 			return err
 		}
 	}
-	if err := reg.remove(ebpfFilter, cidr, listAllow); err != nil {
+	if err := state.ttls.remove(state.filter, key); err != nil {
 		return errors.Join(err, s.enterPolicyDegradedAdmitted(id, state, policyDegradedAllowRemove, err))
 	}
 	return s.finishProtectedMutationJournalAdmitted(id, state, journaled, policyDegradedAllowRemove, "removing protected allow rule")
-}
-
-func (s *Server) RemoveDeniedCIDR(id string, cidr *net.IPNet) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
-		return err
-	}
-	state, ebpfFilter, reg, done, err := s.filterAndRegistry(id)
-	if err != nil {
-		return err
-	}
-	defer done()
-	if err := s.requirePolicyNotDegraded(id, state); err != nil {
-		return err
-	}
-	return reg.remove(ebpfFilter, cidr, listDeny)
-}
-
-// RemoveCIDRRule implements the shared control-plane/local remove selector.
-// UNSPECIFIED is intentionally the historical both-list operation. Selector
-// validation happens before the first attachment mutation so unknown enum
-// values are exact no-ops. The legacy both-list operation retains its
-// allow-then-deny ordering and reports every attempted removal.
-func (s *Server) RemoveCIDRRule(id string, cidr *net.IPNet, list apiv1.RuleList) error {
-	if cidr == nil {
-		return fmt.Errorf("CIDR is required")
-	}
-	switch list {
-	case apiv1.RuleList_RULE_LIST_ALLOW:
-		if err := s.RemoveAllowedCIDR(id, cidr); err != nil {
-			return fmt.Errorf("removing from allowlist: %w", err)
-		}
-		return nil
-	case apiv1.RuleList_RULE_LIST_DENY:
-		if err := s.RemoveDeniedCIDR(id, cidr); err != nil {
-			return fmt.Errorf("removing from denylist: %w", err)
-		}
-		return nil
-	case apiv1.RuleList_RULE_LIST_UNSPECIFIED, apiv1.RuleList_RULE_LIST_BOTH:
-		allowErr := s.RemoveAllowedCIDR(id, cidr)
-		if allowErr != nil {
-			allowErr = fmt.Errorf("removing from allowlist: %w", allowErr)
-		}
-		denyErr := s.RemoveDeniedCIDR(id, cidr)
-		if denyErr != nil {
-			denyErr = fmt.Errorf("removing from denylist: %w", denyErr)
-		}
-		return errors.Join(allowErr, denyErr)
-	default:
-		return fmt.Errorf("invalid CIDR rule list: %d", list)
-	}
 }
 
 // ReconcileCIDRs applies one complete protected policy projection. The filter

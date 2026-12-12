@@ -36,34 +36,25 @@ func pendingSubscriptionFor(t *testing.T, client *ControlPlaneClient, id string)
 	return pending
 }
 
-// dispatchRestoreAck drives the production ownership gates for a restore
-// handshake: publish the exact attempt, consume its queued Subscribed as the
-// send loop would, reserve the explicit connection epoch, then deliver the ack
-// through that same epoch's receive path. Restore tests must not use epoch zero,
-// because sentEpoch == 0 means "not dispatched".
+func registerTestRestore(t *testing.T, client *ControlPlaneClient, epoch uint64) *pendingSubscription {
+	t.Helper()
+	candidates := client.server.restoreCandidates()
+	require.Len(t, candidates, 1)
+	window := make(chan struct{}, maxPendingRestores)
+	window <- struct{}{}
+	pending := client.registerRestore(context.Background(), epoch, candidates[0], window)
+	require.NotNil(t, pending)
+	return pending
+}
+
+// Drive the same reserve, send and epoch checks as the stream sender.
 func dispatchRestoreAck(t *testing.T, client *ControlPlaneClient, id string, epoch uint64, ack *apiv1.SubscribedAck) {
 	t.Helper()
 	require.NotZero(t, epoch)
-	client.startRestoreResyncs(context.Background(), epoch)
-	pending := pendingSubscriptionFor(t, client, id)
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	for {
-		select {
-		case outbound := <-client.sendCh:
-			// A disconnected prior attempt can leave an exact-but-canceled
-			// queue item behind. sendLoop discards those by identity; emulate
-			// that behavior until this attempt's item is reached.
-			if outbound.pending != pending {
-				continue
-			}
-			require.Same(t, pending.sub, outbound.event.GetSubscribed())
-		case <-deadline.C:
-			t.Fatal("restore Subscribed was not queued")
-		}
-		break
-	}
+	pending := registerTestRestore(t, client, epoch)
+	require.Equal(t, id, pending.sub.Id)
 	require.True(t, client.beginPendingSend(pending, epoch))
+	client.armRestoreTimeout(pending)
 	client.handleCommandForEpoch(&apiv1.ControlCommand{
 		Id:      id,
 		Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: ack},
@@ -110,9 +101,9 @@ func TestRestoreMarksNeedsResyncAndBuildsCompleteSubscribed(t *testing.T) {
 			t.Cleanup(env.server.Stop)
 
 			assert.True(t, attachmentNeedsResync(t, env.server, env.id))
-			resyncs := env.server.GetRestoreResyncSubscriptions()
+			resyncs := env.server.restoreCandidates()
 			require.Len(t, resyncs, 1)
-			sub := resyncs[0].sub
+			sub := env.server.restoreDeclaration(resyncs[0])
 			require.NotNil(t, sub)
 			assert.Equal(t, env.id, sub.Id)
 			assert.Equal(t, "lo", sub.Target)
@@ -552,8 +543,7 @@ func TestRestoreResyncTimeoutZeroStillRequiresAck(t *testing.T) {
 
 	client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 0, nil)
 	assert.Equal(t, defaultRestoreSubscribeAckTimeout, client.restoreSubscribeAckTimeout())
-	client.startRestoreResyncs(context.Background(), 1)
-	pending := pendingSubscriptionFor(t, client, env.id)
+	pending := registerTestRestore(t, client, 1)
 	assert.Equal(t, subscriptionPurposeRestore, pending.purpose)
 	assert.True(t, attachmentNeedsResync(t, env.server, env.id), "scheduling alone can never clear the flag")
 
@@ -573,7 +563,10 @@ func TestRestoreResyncNoAckAndQueuePressureRetainFlag(t *testing.T) {
 		require.NoError(t, env.server.Start())
 		t.Cleanup(env.server.Stop)
 		client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 10*time.Millisecond, nil)
-		client.startRestoreResyncs(context.Background(), 1)
+		pending := registerTestRestore(t, client, 1)
+		require.True(t, client.beginPendingSend(pending, 1))
+		require.Nil(t, pending.timer)
+		client.armRestoreTimeout(pending)
 		require.Eventually(t, func() bool { return !client.hasPendingAck(env.id) }, time.Second, time.Millisecond)
 		assert.True(t, attachmentNeedsResync(t, env.server, env.id))
 	})
@@ -586,24 +579,14 @@ func TestRestoreResyncNoAckAndQueuePressureRetainFlag(t *testing.T) {
 		for i := 0; i < cap(client.sendCh); i++ {
 			require.True(t, client.enqueue(staleHeartbeat()))
 		}
-		client.startRestoreResyncs(context.Background(), 1)
-		assert.False(t, client.hasPendingAck(env.id))
-		assert.True(t, attachmentNeedsResync(t, env.server, env.id))
-
-		for len(client.sendCh) > 0 {
-			<-client.sendCh
-		}
-		client.startRestoreResyncs(context.Background(), 2)
-		client.startRestoreResyncs(context.Background(), 2)
-		assert.True(t, client.hasPendingAck(env.id))
-		subscribed := 0
-		for len(client.sendCh) > 0 {
-			if (<-client.sendCh).event.GetSubscribed() != nil {
-				subscribed++
-			}
-		}
-		assert.Equal(t, 1, subscribed, "duplicate scheduling must produce one effective handshake")
-		client.cancelRestoreSubscriptions(2, errors.New("test cleanup"))
+		pending := registerTestRestore(t, client, 1)
+		require.True(t, client.hasPendingAck(env.id))
+		require.True(t, attachmentNeedsResync(t, env.server, env.id))
+		require.Nil(t, client.registerRestore(context.Background(), 1, env.server.restoreCandidates()[0], nil))
+		require.True(t, client.beginPendingSend(pending, 1))
+		require.False(t, client.beginPendingSend(pending, 1))
+		client.cancelRestoreSubscriptions(1, errors.New("test cleanup"))
+		require.Empty(t, pending.restoreWindow)
 	})
 }
 
@@ -612,8 +595,7 @@ func TestRestoreUndispatchedAttemptRejectsEpochZeroAck(t *testing.T) {
 	require.NoError(t, env.server.Start())
 	t.Cleanup(env.server.Stop)
 	client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, time.Second, nil)
-	client.startRestoreResyncs(context.Background(), 1)
-	pending := pendingSubscriptionFor(t, client, env.id)
+	pending := registerTestRestore(t, client, 1)
 	assert.Zero(t, pending.sentEpoch)
 
 	client.handleCommandForEpoch(&apiv1.ControlCommand{
@@ -640,8 +622,7 @@ func TestRestoreLateAckAfterDetachIsIgnored(t *testing.T) {
 	t.Cleanup(env.server.Stop)
 	client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, time.Second, nil)
 	env.server.SetControlPlaneClient(client)
-	client.startRestoreResyncs(context.Background(), 1)
-	pending := pendingSubscriptionFor(t, client, env.id)
+	pending := registerTestRestore(t, client, 1)
 	require.True(t, client.beginPendingSend(pending, 1))
 
 	_, err := env.server.Detach(context.Background(), &apiv1.DetachRequest{Id: env.id})

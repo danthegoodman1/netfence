@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -224,4 +225,85 @@ func TestGetRulesMarksSystemAliasesProvisionalAndRemovalRetry(t *testing.T) {
 	assert.True(t, rules.Cidrs[1].Installed)
 	assert.False(t, rules.Cidrs[1].PolicyOwned)
 	assert.False(t, rules.Cidrs[1].SystemOwned)
+}
+
+type pauseAfterAllowRemoval struct {
+	*fakeFilter
+	removed chan struct{}
+	resume  chan struct{}
+}
+
+func (f *pauseAfterAllowRemoval) RemoveAllowedIP(cidr *net.IPNet) error {
+	err := f.fakeFilter.RemoveAllowedIP(cidr)
+	close(f.removed)
+	<-f.resume
+	return err
+}
+
+func TestBothListRemovalSerializesWithBulkAndInspection(t *testing.T) {
+	for _, list := range []apiv1.RuleList{apiv1.RuleList_RULE_LIST_BOTH, apiv1.RuleList_RULE_LIST_UNSPECIFIED} {
+		t.Run(list.String(), func(t *testing.T) {
+			s, _, id, ff, _ := newTestServerWithAttachment(t)
+			const prefix = "192.0.2.0/24"
+			rules := []*apiv1.CIDREntry{{Cidr: prefix, Ttl: durationpb.New(time.Hour)}}
+			update := &apiv1.BulkUpdate{Mode: apiv1.PolicyMode_POLICY_MODE_DENYLIST, AllowCidrs: rules, DenyCidrs: rules}
+			require.NoError(t, s.ApplyRules(id, update))
+			f := &pauseAfterAllowRemoval{fakeFilter: ff, removed: make(chan struct{}), resume: make(chan struct{})}
+			s.attachments[id].filter = f
+			var calls atomic.Int32
+			waiting := make(chan struct{})
+			s.mutationAdmissionHook = func(_ string, _ *attachmentState) {
+				if calls.Add(1) == 3 {
+					close(waiting)
+				}
+			}
+			send := func(cmd *apiv1.ControlCommand, local bool) error {
+				if local {
+					_, err := s.ApplyCommand(context.Background(), cmd)
+					return err
+				}
+				return s.ApplyPolicyCommand(cmd)
+			}
+			localRemove := list == apiv1.RuleList_RULE_LIST_BOTH
+			results := make(chan error, 2)
+			go func() {
+				results <- send(&apiv1.ControlCommand{Id: id, RemoveCidrList: list, Command: &apiv1.ControlCommand_RemoveCidr{RemoveCidr: "192.0.2.7/24"}}, localRemove)
+			}()
+			waitDone(t, f.removed, "allow removal did not run")
+			go func() {
+				results <- send(&apiv1.ControlCommand{Id: id, Command: &apiv1.ControlCommand_BulkUpdate{BulkUpdate: update}}, !localRemove)
+			}()
+			snapshot := make(chan *apiv1.GetRulesResponse, 1)
+			go func() {
+				r, err := s.GetRules(context.Background(), &apiv1.GetRulesRequest{Id: id})
+				assert.NoError(t, err)
+				snapshot <- r
+			}()
+			waitDone(t, waiting, "bulk and inspection were not admitted")
+			close(f.resume)
+			require.NoError(t, <-results)
+			require.NoError(t, <-results)
+			r := <-snapshot
+			require.NotNil(t, r)
+			require.Contains(t, []int{0, 2}, len(r.Cidrs))
+			require.Equal(t, int32(3), calls.Load(), "one lease per remove, replace and read")
+			_, a, d, _ := ff.snapshot()
+			require.Equal(t, []string{prefix}, a)
+			require.Equal(t, a, d)
+			require.Len(t, s.attachments[id].ttls.snapshotRules(), 2)
+		})
+	}
+}
+
+func TestBothListRemovalStopsAtDegradedAllow(t *testing.T) {
+	s, _, id, ff, _ := newTestServerWithAttachment(t)
+	cidr := mustCIDR(t, "203.0.113.0/24")
+	require.NoError(t, s.AllowCIDR(id, cidr, 0))
+	require.NoError(t, s.DenyCIDR(id, cidr, 0))
+	ff.setRemoveAllowedErr(syscall.EIO)
+	err := s.RemoveCIDRRule(id, cidr, apiv1.RuleList_RULE_LIST_BOTH)
+	require.ErrorIs(t, err, syscall.EIO)
+	require.ErrorIs(t, err, errProtectedPolicyDurablyDegraded)
+	_, denies := ff.removeCalls()
+	require.Empty(t, denies)
 }

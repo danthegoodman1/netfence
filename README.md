@@ -338,6 +338,8 @@ proves `BLOCK_ALL`, then persists
 - `incremental_deny_install_failed`
 - `incremental_allow_removal_failed`
 - `incremental_mode_change_failed`
+- `dns_exact_rollback_ambiguous`
+- `denylist_inventory_lost`
 
 These are stable classifications, never raw syscall/store text. The
 in-progress journal is an internal persisted crash boundary; heartbeat stats
@@ -358,8 +360,13 @@ on a control-plane recovery `BulkUpdate` and require a successful
 already reports success or failure.
 
 Heartbeats expose current physical entries, hard capacity, and
-daemon-generation high-water independently for all four protected maps. The
-bootstrap is included; adopted pinned entries initialize the new generation's
+daemon-generation high-water independently for all four protected maps.
+The daemon must be the only writer of its attachment's protected maps. It
+reuses a successful kernel inventory until the next attempted map write,
+including failed writes. The next heartbeat then reads the maps again.
+Out-of-band edits can therefore leave heartbeat counts stale. The direct
+`ProtectedRuleOccupancy` method always reads the maps. Bootstrap entries
+count toward occupancy and adopted pins initialize the new generation's
 high-water. `map_full_drops` is cumulative and includes protected capacity
 rejections. If an occupancy read fails, the daemon retains the last proven
 snapshot and emits a warning at most once per 30 seconds instead of inventing
@@ -558,6 +565,13 @@ destroys the pinned state along with the attachment. On restart, target
 absence does not authorize guessing: future, uncommitted, mixed, or otherwise
 unverifiable persisted pins are preserved and startup aborts for inspection.
 
+A live TC attachment follows the interface index across a rename. Its original
+name stays reserved. Restore that name before restarting the daemon. If startup
+finds the name missing or reused while its TCX link is still pinned, it preserves
+the pins and database row and stops. Check the logged ifindex and link identity
+before restoring the name. An unavailable kernel identity also requires
+inspection. Explicit detach by attachment ID remains available while running.
+
 Pin directories are a versioned persistence format. The schema marker is
 pinned last, only after every required map and link exists. Upgrading a
 pre-exact-tier attachment pins the two new empty exact maps with an
@@ -583,7 +597,10 @@ Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative
   reconciliation. On each control-plane connection the daemon sends the
   `SyncRequest` first, then a complete `Subscribed` declaration for each
-  restored attachment still needing reconciliation. Reply with a fresh
+  restored attachment still needing reconciliation. The sender keeps up to
+  32 restore declarations outstanding and resumes as replies or timeouts
+  free slots. Ordinary event queue pressure cannot discard these declarations.
+  The response timer starts after the stream accepts the send. Reply with a fresh
   `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
   desired state. The daemon applies a delta (unchanged CIDRs are never
   removed), and clears the restore marker only after the entire ack applies.
@@ -606,8 +623,10 @@ Notes on re-adopted state:
   configured or reachable, no automatic rule changes occur: an adopted pinned
   map continues enforcing its last-known protected CIDRs, represented in the
   userspace registry as provisional until a complete update. A restore that
-  cannot adopt valid pins recreates the attachment in its persisted mode with
-  empty maps (fail-closed for allowlist/block-all). A standalone orchestrator
+  recreates an attachment with empty maps keeps a saved denylist in degraded
+  `BLOCK_ALL` until a full update replaces the lost denies. This can interrupt
+  connectivity during an outage, including after a deliberate unpin. Explicit
+  disabled mode, allowlist and block-all retain their saved modes. A standalone orchestrator
   must replay `netfenced apply-rules` after every daemon restart to replace the
   provisional packet state and restore its complete desired state and TTLs.
 - DNS domain rules, per-attachment upstream overrides, and attachment DNS
@@ -662,6 +681,12 @@ Direction only applies to interface (TC) attachments; it is ignored for
 cgroup attachments.
 
 - Daemon attaches an eBPF filter to the target.
+- With a control plane configured, the initial declaration reports IP
+  `BLOCK_ALL` and an empty DNS `ALLOWLIST`. Until acknowledgment, DNS returns
+  `REFUSED`, early policy commands on either API fail and inspection reports
+  `initial_policy_pending` when available. Explicit detach remains available.
+  A restart before final commit converts the pending reason to
+  `protected_policy_mutation_interrupted` and requires a complete replay.
 - When `control_plane.url` is configured, the daemon sends
   `Subscribed{id, target, type, metadata}` and waits for `SubscribedAck` with
   initial config (mode, CIDRs, DNS rules). If the control plane does not respond
@@ -854,4 +879,4 @@ idempotently:
 - CIDR entries (`AllowCIDR`/`DenyCIDR` commands, and the CIDR lists in `SubscribedAck`/`BulkUpdate`) carry an optional TTL. TTL'd rules are removed by a daemon janitor once they expire (scan interval `ttl_janitor_interval`, default 1s); rules without a TTL are permanent.
 - Incremental `AllowCIDR`/`DenyCIDR` re-adds extend a CIDR to the later deadline — they never shorten one — and an incremental re-add without a TTL makes it permanent. In contrast, the complete state in `SubscribedAck`/`BulkUpdate` replaces each control-plane lifetime exactly, so authoritative reconciliation can shorten a TTL or change permanent to finite without removing/re-adding the live map entry. Use `RemoveCIDR` to drop an incremental rule early.
 - DNS-resolved IPs enter only the exact tier with the record TTL floored by `dns.min_filter_ttl` (default 60s; zero/unset means the default, not "no floor"). An upstream TTL of zero therefore lives for the floor; an omitted PROXY TTL is explicitly defaulted to 300s before the floor is applied. A permanent or longer-lived CIDR rule covering the same address remains independently installed in the protected LPM tier when exact DNS ownership expires.
-- Authoritative/system allow CIDRs and deny CIDRs remain in four protected, non-evictable LPM maps sized by `filter.max_rule_entries` per attachment (default 4096 each); see “Protected CIDR capacity and fail-closed recovery” above. DNS-derived host addresses use separate exact-match HASH maps sized by `filter.max_dns_rule_entries` (default 4096 per IP family), so they cannot consume or evict authoritative or deny capacity. Complete DNS-response admission validates/canonicalizes every address and preflights physical and logical capacity before mutation. A DNS exact-map kernel error restores its exact pre-call snapshot; if that rollback cannot be proven, the resolver suppresses the answer and quarantines the attachment in durable IP `BLOCK_ALL` before accepting another mutation.
+- Authoritative/system allow CIDRs and deny CIDRs remain in four protected, non-evictable LPM maps sized by `filter.max_rule_entries` per attachment (default 4096 each); see “Protected CIDR capacity and fail-closed recovery” above. DNS-derived host addresses use separate exact-match HASH maps sized by `filter.max_dns_rule_entries` (default 4096 per IP family), so they cannot consume or evict authoritative or deny capacity. Complete DNS-response admission validates/canonicalizes every address and preflights physical and logical capacity before mutation. A DNS exact-map kernel error restores its exact pre-call snapshot; if that rollback cannot be proven, the resolver suppresses the answer and quarantines the attachment in durable IP `BLOCK_ALL`. Restart the daemon to inventory the physical keys and replay a complete policy. The current process rejects further mutations on that attachment. After restart, the persisted reason prevents incremental activation until replay succeeds.

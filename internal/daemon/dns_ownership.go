@@ -359,6 +359,30 @@ func (refs *dnsOwnerIPRefSet) increment(addr netip.Addr) {
 	refs.overflow[addr]++
 }
 
+// decrement drops one query's reference. If the inline address loses
+// its last reference, promote another address to keep the set compact.
+func (refs *dnsOwnerIPRefSet) decrement(addr netip.Addr) {
+	if addr != refs.firstAddr {
+		if refs.overflow[addr] == 1 {
+			delete(refs.overflow, addr)
+		} else {
+			refs.overflow[addr]--
+		}
+	} else {
+		refs.firstCount--
+		if refs.firstCount == 0 {
+			for next, count := range refs.overflow {
+				refs.firstAddr, refs.firstCount = next, count
+				delete(refs.overflow, next)
+				break
+			}
+		}
+	}
+	if len(refs.overflow) == 0 {
+		refs.overflow = nil
+	}
+}
+
 type dnsAdmissionRecord struct {
 	ip  net.IP
 	ttl time.Duration
@@ -1852,49 +1876,96 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 	return projected, nil
 }
 
+// expire leaves the graph and every reverse index untouched until the
+// exact-map batch succeeds. A tick scans all deadlines but retains only
+// addresses with an expired edge. Permanent and provisional owners survive.
 func (m *dnsOwnershipManager) expire(now time.Time) error {
-	// The janitor runs every second while ordinary DNS lifetimes are at least
-	// the configured floor (60s by default). Avoid cloning the full ownership
-	// graph and rebuilding every reverse index on the overwhelmingly common
-	// no-op ticks.
-	needsExpiry := false
-	for _, entry := range m.entries {
-		entry.owners.each(func(_ dnsOwnershipKey, deadline time.Time) {
-			if !deadline.IsZero() && !deadline.After(now) {
-				needsExpiry = true
+	var changed []netip.Addr
+	var remove []net.IP
+	for addr, entry := range m.entries {
+		expired := 0
+		if d := entry.owners.inlineDeadline; !d.IsZero() && !d.After(now) {
+			expired++
+		}
+		for _, state := range entry.owners.overflow {
+			if !state.deadline.IsZero() && !state.deadline.After(now) {
+				expired++
 			}
-		})
-		if needsExpiry {
-			break
+		}
+		if expired == 0 {
+			continue
+		}
+		changed = append(changed, addr)
+		if expired == entry.owners.len() && m.filter != nil {
+			remove = append(remove, net.IP(addr.AsSlice()))
 		}
 	}
-	if !needsExpiry {
+	if len(changed) == 0 {
 		return nil
 	}
-
-	projected := make(map[netip.Addr]dnsOwnedIP, len(m.entries))
-	for addr, entry := range m.entries {
-		var owners dnsOwnerEdgeSet
-		entry.owners.eachObserved(func(edge dnsOwnershipKey, deadline, observed time.Time) {
-			if deadline.IsZero() || deadline.After(now) {
-				owners.putMaxObserved(edge, deadline, observed)
-			}
-		})
-		if owners.len() != 0 {
-			projectedEntry := dnsOwnedIP{addr: addr, owners: owners}
-			projectedEntry.lastObserved = dnsEntryLastObserved(projectedEntry)
-			projected[addr] = projectedEntry
-		}
-	}
-	toRemove := dnsEntryDifference(m.entries, projected)
-	if m.filter != nil && len(toRemove) != 0 {
-		if err := m.filter.RemoveDNSAllowedIPs(toRemove); err != nil {
+	if len(remove) != 0 {
+		sortIPs(remove)
+		if err := m.filter.RemoveDNSAllowedIPs(remove); err != nil {
 			return err
 		}
+		if len(remove) == len(m.entries) {
+			// No owners survived. Drop all reverse references at once.
+			clear(m.entries)
+			m.rebuildOwnershipIndexes()
+			return nil
+		}
 	}
-	m.entries = projected
-	m.rebuildOwnershipIndexes()
+	for _, addr := range changed {
+		entry := m.entries[addr]
+		var surviving dnsOwnerEdgeSet
+		entry.owners.eachObserved(func(edge dnsOwnershipKey, deadline, observed time.Time) {
+			if deadline.IsZero() || deadline.After(now) {
+				surviving.putMaxObserved(edge, deadline, observed)
+			} else if edge.owner.kind != dnsOwnerProvisional {
+				m.releaseEdge(addr, edge)
+			}
+		})
+		wasNormal := entryHasNormalOwner(entry)
+		entry.owners = surviving
+		if wasNormal && !entryHasNormalOwner(entry) {
+			if addr.Is4() {
+				m.normalIPv4--
+			} else {
+				m.normalIPv6--
+			}
+		}
+		if surviving.len() == 0 {
+			delete(m.entries, addr)
+			if addr.Is4() {
+				m.physicalIPv4--
+			} else {
+				m.physicalIPv6--
+			}
+		} else {
+			entry.lastObserved = dnsEntryLastObserved(entry)
+			m.entries[addr] = entry
+		}
+	}
+	m.publishStats()
 	return nil
+}
+
+func (m *dnsOwnershipManager) releaseEdge(addr netip.Addr, edge dnsOwnershipKey) {
+	m.edgeCount--
+	m.queryRefs[edge.query]--
+	if m.queryRefs[edge.query] == 0 {
+		delete(m.queryRefs, edge.query)
+		if _, configured := m.policyDomains[edge.query]; !configured {
+			m.trackedDomains--
+		}
+	}
+	refs := m.ownerIPRefs[edge.owner]
+	refs.decrement(addr)
+	if refs.uniqueLen() == 0 {
+		delete(m.ownerIPRefs, edge.owner)
+	} else {
+		m.ownerIPRefs[edge.owner] = refs
+	}
 }
 
 func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {

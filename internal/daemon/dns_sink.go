@@ -29,7 +29,6 @@ type DNSFilterSink interface {
 	SeedPinned() error
 	ValidateLimits(dnsAdmissionLimits) error
 	FailClosedIfAmbiguous(error) error
-	QuarantineAmbiguity(error) error
 }
 
 // dnsCapacityWarnInterval rate-limits admission-pressure warnings per attachment.
@@ -190,46 +189,25 @@ func (s *dnsFilterSink) ChurnCeiling() dnsChurnLimits {
 	return dnsChurnLimits{maxUnits: s.manager.churnBudget.ceiling, window: s.manager.churnBudget.window}
 }
 
-// FailClosedIfAmbiguous stages BLOCK_ALL synchronously while the caller still
-// owns the attachment mutation barrier. That is the only safe response when
-// the exact-tier rollback could not prove the kernel snapshot. The caller may
-// subsequently persist full quarantine after releasing the barrier.
+// FailClosedIfAmbiguous runs under the same serialized mutation lease as
+// the exact-map operation. Keep this generation closed because its ownership
+// graph may disagree with the map. Only startup can inventory it afresh.
 func (s *dnsFilterSink) FailClosedIfAmbiguous(err error) error {
 	if !errors.Is(err, filter.ErrDNSAllowRollback) {
 		return nil
 	}
-	var stageErr error
-	if s.filter == nil {
-		stageErr = fmt.Errorf("DNS exact-tier rollback was ambiguous and the filter is unavailable")
-	} else if modeErr := s.filter.SetMode(filter.ModeBlockAll); modeErr != nil {
-		stageErr = fmt.Errorf("forcing BLOCK_ALL after ambiguous DNS exact-tier rollback: %w", modeErr)
-	}
-	// Close admission before the caller releases its existing mutation RLock.
-	// A queued command can then never reopen the packet mode in the gap before
-	// full quarantine drains the barrier and persists BLOCK_ALL.
 	s.server.mu.Lock()
 	state := s.server.attachments[s.id]
-	if state == nil || state.filter != s.filter {
-		stageErr = errors.Join(stageErr, fmt.Errorf("closing mutation admission after ambiguous DNS rollback: attachment ownership changed"))
-	} else {
-		state.mutationsClosed = true
-		state.info.Mode = filterModeToAPIMode(filter.ModeBlockAll).String()
+	if state == nil || state.filter != s.filter || state.dnsSink != s {
+		s.server.mu.Unlock()
+		return fmt.Errorf("closing mutation admission after ambiguous DNS rollback: attachment ownership changed")
 	}
+	state.mutationsClosed = true
 	s.server.mu.Unlock()
-	return errors.Join(fmt.Errorf("DNS exact-tier rollback was ambiguous: %w", err), stageErr)
-}
 
-func (s *dnsFilterSink) QuarantineAmbiguity(err error) error {
-	if !errors.Is(err, filter.ErrDNSAllowRollback) {
-		return nil
-	}
-	s.server.mu.RLock()
-	state := s.server.attachments[s.id]
-	s.server.mu.RUnlock()
-	if state == nil || state.filter != s.filter {
-		return fmt.Errorf("persisting DNS rollback quarantine: attachment ownership changed")
-	}
-	return s.server.quarantineAttachment(s.id, state)
+	// Persist before releasing admission. Saving a bare BLOCK_ALL would
+	// make this look like a healthy, user-configured mode on restart.
+	return s.server.enterPolicyDegradedAdmitted(s.id, state, policyDegradedDNSRollback, err)
 }
 
 func (s *dnsFilterSink) warnAdmission(err error, pressure uint32) {

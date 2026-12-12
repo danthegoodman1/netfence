@@ -58,7 +58,6 @@ func (r *recordingSink) Expire(time.Time) error                  { return nil }
 func (r *recordingSink) SeedPinned() error                       { return nil }
 func (r *recordingSink) ValidateLimits(dnsAdmissionLimits) error { return nil }
 func (r *recordingSink) FailClosedIfAmbiguous(error) error       { return nil }
-func (r *recordingSink) QuarantineAmbiguity(error) error         { return nil }
 
 func (r *recordingSink) setError(err error) {
 	r.mu.Lock()
@@ -1341,7 +1340,6 @@ func (s *failOnNthSink) Expire(now time.Time) error              { return s.wrap
 func (s *failOnNthSink) SeedPinned() error                       { return nil }
 func (s *failOnNthSink) ValidateLimits(dnsAdmissionLimits) error { return nil }
 func (s *failOnNthSink) FailClosedIfAmbiguous(error) error       { return nil }
-func (s *failOnNthSink) QuarantineAmbiguity(error) error         { return nil }
 
 func TestDNSAddressBearingErrorRcodesAreAdmittedOrSuppressed(t *testing.T) {
 	for _, rcode := range []int{dns.RcodeNameError, dns.RcodeServerFailure} {

@@ -94,10 +94,10 @@ func TestProtectedCurrentCountersTrackPhysicalTransitionsAndFailures(t *testing.
 	assertProtectedCurrent(t, reg, 1, 1, 1, 1)
 
 	ff.removeDenyErr = errors.New("injected remove failure")
-	require.Error(t, reg.remove(ff, deny4, listDeny))
+	require.Error(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(deny4), list: listDeny}))
 	assertProtectedCurrent(t, reg, 1, 1, 1, 1)
 	ff.removeDenyErr = nil
-	require.NoError(t, reg.remove(ff, deny4, listDeny))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(deny4), list: listDeny}))
 	assertProtectedCurrent(t, reg, 1, 1, 0, 1)
 
 	ff.removeAllowErr = errors.New("injected clear failure")
@@ -184,11 +184,11 @@ func TestSystemOwnedDNSBootstrapSurvivesAuthoritativeStateTTLRemoveAndClear(t *t
 
 	require.NoError(t, reg.addSystem(ff, bootstrap, listAllow))
 	require.NoError(t, reg.addCP(ff, bootstrap, listAllow, time.Second, clock.Now()))
-	require.NoError(t, reg.remove(ff, bootstrap, listAllow))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(bootstrap), list: listAllow}))
 
 	clock.Advance(time.Hour)
 	assert.Empty(t, reg.expire(ff, clock.Now()))
-	require.NoError(t, reg.remove(ff, bootstrap, listAllow))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(bootstrap), list: listAllow}))
 	_, allowed, _, _ := ff.snapshot()
 	assert.Equal(t, []string{testDNSBootstrapCIDR}, allowed)
 	removed, _ := ff.removeCalls()
@@ -412,14 +412,14 @@ func TestBulkUpdateShortensSurvivingCPDeadlineWithoutRemove(t *testing.T) {
 	assert.Empty(t, allowed, "the authoritative shorter deadline must replace the incremental longer deadline")
 }
 
-// TestSubscribedAckTracksTTLs covers the applySubscribedAck entry point.
+// TestSubscribedAckTracksTTLs covers the prepared acknowledgment path.
 func TestSubscribedAckTracksTTLs(t *testing.T) {
 	server, _, id, ff, _ := newTestServerWithAttachment(t)
 	clk := newFakeClock()
 	server.now = clk.Now
 	c := NewControlPlaneClient("", server, zerolog.Nop(), nil, 0, nil)
 
-	c.applySubscribedAck(id, &apiv1.SubscribedAck{
+	prepared, err := c.prepareSubscribedAck(id, &apiv1.SubscribedAck{
 		Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST,
 		AllowCidrs: []*apiv1.CIDREntry{
 			{Cidr: "10.0.0.0/8", Ttl: durationpb.New(2 * time.Second)},
@@ -429,6 +429,8 @@ func TestSubscribedAckTracksTTLs(t *testing.T) {
 			{Cidr: "192.0.2.0/24", Ttl: durationpb.New(2 * time.Second)},
 		},
 	})
+	require.NoError(t, err)
+	require.NoError(t, server.applyPreparedRules(id, prepared))
 	assert.Equal(t, 2, registryLen(t, server, id))
 
 	clk.Advance(2 * time.Second)

@@ -73,7 +73,9 @@ func exerciseResolverIsolation(t *testing.T, tc bool) {
 				}
 			}
 			upstream := startWorkloadDNSUpstream(t, "203.0.113.10")
-			srv := newDNSWorkloadDaemon(t, listenIP, 34800, 34801, upstream.addr)
+			// Both ports must be available so reattachment can only reuse B's
+			// port. Keep them below the Linux ephemeral range used by test clients.
+			srv := newDNSWorkloadDaemon(t, listenIP, 24800, 24801, upstream.addr)
 			aGroup, aCleanup := setupTestCgroup(t, "nf-isolation-a")
 			t.Cleanup(aCleanup)
 			bGroup, bCleanup := setupTestCgroup(t, "nf-isolation-b")
