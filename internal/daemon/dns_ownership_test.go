@@ -1510,3 +1510,64 @@ func assertDNSOwnershipIndexes(t testing.TB, manager *dnsOwnershipManager) {
 	assert.GreaterOrEqual(t, stats.highWater4, stats.occupancy.IPv4Entries)
 	assert.GreaterOrEqual(t, stats.highWater6, stats.occupancy.IPv6Entries)
 }
+
+// Compare each incremental commit with the full projection used by the
+// pressure path. Mix owners, aliases, recency and address families.
+func TestExpiryMatchesFullProjection(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	ff := &fakeFilter{}
+	m, err := newDNSOwnershipManager(ff, resolveDNSAdmissionCeilings(0, dnsAdmissionLimitOverrides{}), time.Second, func() time.Time { return now })
+	require.NoError(t, err)
+	m.policyDomains["q0.example"] = struct{}{}
+	for i := 1; i <= 160; i++ {
+		addr := netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})
+		if i%2 == 0 {
+			addr = netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", i))
+		}
+		entry := dnsOwnedIP{addr: addr}
+		if i%7 == 0 {
+			entry.owners.putMax(dnsOwnershipKey{owner: dnsPolicyOwner{kind: dnsOwnerProvisional}}, time.Time{})
+		}
+		for j := 0; j <= i%5; j++ {
+			edge := dnsOwnershipKey{query: fmt.Sprintf("q%d.example", j), owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: fmt.Sprintf("owner%d.example", i%4)}}
+			entry.owners.putMaxObserved(edge, now.Add(time.Duration(1+(i+3*j)%12)*time.Second), now.Add(-time.Duration(j)*time.Second))
+			if j == 0 && i%9 == 0 {
+				entry.owners.putMaxObserved(edge, now.Add(time.Minute), now)
+			}
+		}
+		entry.lastObserved = dnsEntryLastObserved(entry)
+		m.entries[addr] = entry
+		ff.dnsAllowed = append(ff.dnsAllowed, addr.String())
+	}
+	m.rebuildOwnershipIndexes()
+	oldHigh4, oldHigh6 := m.highWater4, m.highWater6
+	for _, sec := range []int{0, 1, 2, 3, 6, 9, 12, 60} {
+		tick := now.Add(time.Duration(sec) * time.Second)
+		want := projectUnexpiredDNSOwnedEntries(m.entries, tick)
+		batches := ff.dnsRemoveCallCount()
+		if len(want) < len(m.entries) {
+			batches++
+		}
+		require.NoError(t, m.expire(tick))
+		require.Equal(t, batches, ff.dnsRemoveCallCount())
+		assertDNSOwnershipIndexes(t, m)
+		require.Equal(t, oldHigh4, m.highWater4)
+		require.Equal(t, oldHigh6, m.highWater6)
+		require.Len(t, m.entries, len(want))
+		var keys []string
+		for addr, entry := range want {
+			keys = append(keys, addr.String())
+			got := m.entries[addr]
+			require.Equal(t, entry.lastObserved, got.lastObserved)
+			require.Equal(t, entry.owners.len(), got.owners.len())
+			entry.owners.eachObserved(func(k dnsOwnershipKey, deadline, observed time.Time) {
+				d, ok := got.owners.get(k)
+				require.True(t, ok)
+				require.Equal(t, deadline, d)
+				require.Equal(t, observed, got.owners.observed(k))
+			})
+		}
+		actual, _ := ff.dnsSnapshot()
+		require.ElementsMatch(t, keys, actual)
+	}
+}

@@ -360,8 +360,13 @@ on a control-plane recovery `BulkUpdate` and require a successful
 already reports success or failure.
 
 Heartbeats expose current physical entries, hard capacity, and
-daemon-generation high-water independently for all four protected maps. The
-bootstrap is included; adopted pinned entries initialize the new generation's
+daemon-generation high-water independently for all four protected maps.
+The daemon must be the only writer of its attachment's protected maps. It
+reuses a successful kernel inventory until the next attempted map write,
+including failed writes. The next heartbeat then reads the maps again.
+Out-of-band edits can therefore leave heartbeat counts stale. The direct
+`ProtectedRuleOccupancy` method always reads the maps. Bootstrap entries
+count toward occupancy and adopted pins initialize the new generation's
 high-water. `map_full_drops` is cumulative and includes protected capacity
 rejections. If an occupancy read fails, the daemon retains the last proven
 snapshot and emits a warning at most once per 30 seconds instead of inventing

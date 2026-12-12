@@ -1,0 +1,101 @@
+goos: linux
+goarch: amd64
+pkg: github.com/danthegoodman1/netfence/internal/daemon
+cpu: Intel(R) Core(TM) Ultra 9 285
+BenchmarkDNSKernelQuery/entries_0/cold_false-3         	    9392	     32550 ns/op	         0 fixture-reset-ns/op	     32543 p50-ns/query	     39681 p95-ns/query	     57028 p99-ns/query	     30722 queries/s	    7032 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_false-3         	   10000	     32197 ns/op	         0 fixture-reset-ns/op	     31489 p50-ns/query	     39395 p95-ns/query	     53167 p99-ns/query	     31059 queries/s	    7029 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_false-3         	   10000	     32856 ns/op	         0 fixture-reset-ns/op	     32174 p50-ns/query	     39464 p95-ns/query	     55226 p99-ns/query	     30436 queries/s	    7029 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_false-3         	   10000	     32317 ns/op	         0 fixture-reset-ns/op	     31436 p50-ns/query	     38915 p95-ns/query	     60513 p99-ns/query	     30943 queries/s	    7029 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_false-3         	   10000	     33718 ns/op	         0 fixture-reset-ns/op	     33403 p50-ns/query	     39988 p95-ns/query	     59146 p99-ns/query	     29658 queries/s	    7029 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_true-3          	    8839	     36646 ns/op	      1498 fixture-reset-ns/op	     35250 p50-ns/query	     43945 p95-ns/query	     63246 p99-ns/query	     27288 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_true-3          	    8929	     38138 ns/op	      1531 fixture-reset-ns/op	     37369 p50-ns/query	     45259 p95-ns/query	     62244 p99-ns/query	     26220 queries/s	    7469 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_true-3          	    9112	     37914 ns/op	      1529 fixture-reset-ns/op	     37399 p50-ns/query	     44955 p95-ns/query	     60762 p99-ns/query	     26375 queries/s	    7469 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_true-3          	    7984	     38557 ns/op	      1547 fixture-reset-ns/op	     37911 p50-ns/query	     45685 p95-ns/query	     62814 p99-ns/query	     25936 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_0/cold_true-3          	    9054	     37543 ns/op	      1553 fixture-reset-ns/op	     35626 p50-ns/query	     45800 p95-ns/query	     63573 p99-ns/query	     26636 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_false-3      	    9766	     33821 ns/op	         0 fixture-reset-ns/op	     32837 p50-ns/query	     40938 p95-ns/query	     70128 p99-ns/query	     29567 queries/s	    7029 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_false-3      	    9826	     34105 ns/op	         0 fixture-reset-ns/op	     32826 p50-ns/query	     40115 p95-ns/query	     60809 p99-ns/query	     29322 queries/s	    7027 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_false-3      	   10000	     34108 ns/op	         0 fixture-reset-ns/op	     32722 p50-ns/query	     39919 p95-ns/query	     62830 p99-ns/query	     29318 queries/s	    7027 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_false-3      	   10000	     33072 ns/op	         0 fixture-reset-ns/op	     31544 p50-ns/query	     40123 p95-ns/query	     62226 p99-ns/query	     30237 queries/s	    7027 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_false-3      	    9830	     33317 ns/op	         0 fixture-reset-ns/op	     31614 p50-ns/query	     39627 p95-ns/query	     60450 p99-ns/query	     30015 queries/s	    7028 B/op	     113 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_true-3       	    8608	     39244 ns/op	      1523 fixture-reset-ns/op	     37516 p50-ns/query	     46875 p95-ns/query	     77046 p99-ns/query	     25482 queries/s	    7469 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_true-3       	    8376	     39917 ns/op	      1547 fixture-reset-ns/op	     37760 p50-ns/query	     47503 p95-ns/query	     76828 p99-ns/query	     25052 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_true-3       	    7674	     38578 ns/op	      1550 fixture-reset-ns/op	     36411 p50-ns/query	     45383 p95-ns/query	     67261 p99-ns/query	     25921 queries/s	    7467 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_true-3       	    8250	     38428 ns/op	      1537 fixture-reset-ns/op	     36286 p50-ns/query	     45919 p95-ns/query	     72449 p99-ns/query	     26022 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSKernelQuery/entries_4095/cold_true-3       	    8821	     38238 ns/op	      1551 fixture-reset-ns/op	     36271 p50-ns/query	     45630 p95-ns/query	     66094 p99-ns/query	     26152 queries/s	    7468 B/op	     135 allocs/op
+BenchmarkDNSExpiry/n64/due0-3                          	  490188	       753.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n64/due0-3                          	  472192	       728.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n64/due0-3                          	  467682	       718.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n64/due0-3                          	  485443	       751.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n64/due0-3                          	  478245	       742.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n64/due1-3                          	  169356	      2110 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n64/due1-3                          	  170150	      2093 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n64/due1-3                          	  169314	      2094 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n64/due1-3                          	  171886	      2103 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n64/due1-3                          	  169489	      2106 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n64/due64-3                         	    6741	     51034 ns/op	   14608 B/op	     411 allocs/op
+BenchmarkDNSExpiry/n64/due64-3                         	    6919	     50622 ns/op	   14608 B/op	     411 allocs/op
+BenchmarkDNSExpiry/n64/due64-3                         	    6859	     50692 ns/op	   14608 B/op	     411 allocs/op
+BenchmarkDNSExpiry/n64/due64-3                         	    6770	     50808 ns/op	   14608 B/op	     411 allocs/op
+BenchmarkDNSExpiry/n64/due64-3                         	    6808	     50851 ns/op	   14608 B/op	     411 allocs/op
+BenchmarkDNSExpiry/n4096/due0-3                        	    6417	     56135 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n4096/due0-3                        	    6320	     56141 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n4096/due0-3                        	    6394	     56192 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n4096/due0-3                        	    6339	     55983 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n4096/due0-3                        	    6528	     56129 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDNSExpiry/n4096/due1-3                        	    6112	     59142 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n4096/due1-3                        	    6105	     59096 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n4096/due1-3                        	    6160	     58708 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n4096/due1-3                        	    6162	     59171 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n4096/due1-3                        	    5954	     59209 ns/op	     136 B/op	      10 allocs/op
+BenchmarkDNSExpiry/n4096/due64-3                       	    2988	    123743 ns/op	   14512 B/op	     409 allocs/op
+BenchmarkDNSExpiry/n4096/due64-3                       	    2962	    121501 ns/op	   14512 B/op	     409 allocs/op
+BenchmarkDNSExpiry/n4096/due64-3                       	    2979	    121735 ns/op	   14512 B/op	     409 allocs/op
+BenchmarkDNSExpiry/n4096/due64-3                       	    2956	    121761 ns/op	   14512 B/op	     409 allocs/op
+BenchmarkDNSExpiry/n4096/due64-3                       	    2985	    121292 ns/op	   14512 B/op	     409 allocs/op
+BenchmarkDNSExpirySweep-3                              	     674	    519782 ns/op	    1280 B/op	      89 allocs/op
+BenchmarkDNSExpirySweep-3                              	     685	    529809 ns/op	    1280 B/op	      89 allocs/op
+BenchmarkDNSExpirySweep-3                              	     674	    513954 ns/op	    1280 B/op	      89 allocs/op
+BenchmarkDNSExpirySweep-3                              	     680	    533463 ns/op	    1280 B/op	      89 allocs/op
+BenchmarkDNSExpirySweep-3                              	     693	    532015 ns/op	    1280 B/op	      89 allocs/op
+BenchmarkMaintenanceOverlap/idle/query-3               	   10449	     34267 ns/op	     32831 p50-ns/query	     40392 p95-ns/query	     69023 p99-ns/query	    7030 B/op	     113 allocs/op
+BenchmarkMaintenanceOverlap/idle/query-3               	   10681	     33329 ns/op	     31741 p50-ns/query	     39647 p95-ns/query	     59822 p99-ns/query	    7027 B/op	     113 allocs/op
+BenchmarkMaintenanceOverlap/idle/query-3               	   10000	     33875 ns/op	     32667 p50-ns/query	     40440 p95-ns/query	     62953 p99-ns/query	    7027 B/op	     113 allocs/op
+BenchmarkMaintenanceOverlap/idle/query-3               	   10000	     34056 ns/op	     32839 p50-ns/query	     40401 p95-ns/query	     64627 p99-ns/query	    7027 B/op	     113 allocs/op
+BenchmarkMaintenanceOverlap/idle/query-3               	    9571	     33003 ns/op	     31454 p50-ns/query	     39373 p95-ns/query	     60370 p99-ns/query	    7028 B/op	     113 allocs/op
+BenchmarkMaintenanceOverlap/idle/mode-3                	 3730831	        96.19 ns/op	        82.00 p50-ns/mode	        90.00 p95-ns/mode	       105.0 p99-ns/mode	      16 B/op	       1 allocs/op
+BenchmarkMaintenanceOverlap/idle/mode-3                	 3733657	        99.58 ns/op	        86.00 p50-ns/mode	        96.00 p95-ns/mode	       107.0 p99-ns/mode	      16 B/op	       1 allocs/op
+BenchmarkMaintenanceOverlap/idle/mode-3                	 3594276	        95.00 ns/op	        82.00 p50-ns/mode	        90.00 p95-ns/mode	       104.0 p99-ns/mode	      16 B/op	       1 allocs/op
+BenchmarkMaintenanceOverlap/idle/mode-3                	 3760792	        94.66 ns/op	        82.00 p50-ns/mode	        88.00 p95-ns/mode	        98.00 p99-ns/mode	      16 B/op	       1 allocs/op
+BenchmarkMaintenanceOverlap/idle/mode-3                	 3765177	        94.76 ns/op	        82.00 p50-ns/mode	        89.00 p95-ns/mode	        99.00 p99-ns/mode	      16 B/op	       1 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/query-3          	   10618	     34017 ns/op	     26547 p50-ns/query	     39520 p95-ns/query	     71206 p99-ns/query	    8144 B/op	     126 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/query-3          	   10623	     33952 ns/op	     26943 p50-ns/query	     39357 p95-ns/query	     64960 p99-ns/query	    8142 B/op	     126 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/query-3          	   10491	     34269 ns/op	     27252 p50-ns/query	     40078 p95-ns/query	     65405 p99-ns/query	    8142 B/op	     126 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/query-3          	   10558	     33745 ns/op	     26624 p50-ns/query	     39130 p95-ns/query	     62209 p99-ns/query	    8142 B/op	     126 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/query-3          	   10430	     35126 ns/op	     28277 p50-ns/query	     40326 p95-ns/query	     62928 p99-ns/query	    8142 B/op	     126 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/mode-3           	  119533	      2749 ns/op	        91.00 p50-ns/mode	       238.0 p95-ns/mode	      1507 p99-ns/mode	    1136 B/op	      14 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/mode-3           	  121500	      2680 ns/op	        91.00 p50-ns/mode	       175.0 p95-ns/mode	      1430 p99-ns/mode	    1136 B/op	      14 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/mode-3           	  123358	      2695 ns/op	        91.00 p50-ns/mode	       188.0 p95-ns/mode	      1479 p99-ns/mode	    1136 B/op	      14 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/mode-3           	  123366	      2707 ns/op	        92.00 p50-ns/mode	       202.0 p95-ns/mode	      1523 p99-ns/mode	    1136 B/op	      14 allocs/op
+BenchmarkMaintenanceOverlap/heartbeat/mode-3           	  123114	      2710 ns/op	        92.00 p50-ns/mode	       219.0 p95-ns/mode	      1504 p99-ns/mode	    1136 B/op	      14 allocs/op
+BenchmarkMaintenanceOverlap/expiry/query-3             	    3456	     99407 ns/op	     39276 p50-ns/query	     52375 p95-ns/query	     80981 p99-ns/query	    7479 B/op	     137 allocs/op
+BenchmarkMaintenanceOverlap/expiry/query-3             	    3357	     98958 ns/op	     38903 p50-ns/query	     49552 p95-ns/query	     67762 p99-ns/query	    7478 B/op	     137 allocs/op
+BenchmarkMaintenanceOverlap/expiry/query-3             	    3453	     98819 ns/op	     39077 p50-ns/query	     48644 p95-ns/query	     64773 p99-ns/query	    7479 B/op	     137 allocs/op
+BenchmarkMaintenanceOverlap/expiry/query-3             	    3354	     98970 ns/op	     39186 p50-ns/query	     48414 p95-ns/query	     63580 p99-ns/query	    7479 B/op	     137 allocs/op
+BenchmarkMaintenanceOverlap/expiry/query-3             	    3572	     98943 ns/op	     39048 p50-ns/query	     47292 p95-ns/query	     62286 p99-ns/query	    7477 B/op	     137 allocs/op
+BenchmarkMaintenanceOverlap/expiry/mode-3              	    5764	     61186 ns/op	       841.0 p50-ns/mode	     12934 p95-ns/mode	     46457 p99-ns/mode	     472 B/op	      25 allocs/op
+BenchmarkMaintenanceOverlap/expiry/mode-3              	    5774	     60843 ns/op	       577.0 p50-ns/mode	     12629 p95-ns/mode	     49308 p99-ns/mode	     472 B/op	      25 allocs/op
+BenchmarkMaintenanceOverlap/expiry/mode-3              	    5709	     62353 ns/op	      3123 p50-ns/mode	     14968 p95-ns/mode	     45729 p99-ns/mode	     472 B/op	      25 allocs/op
+BenchmarkMaintenanceOverlap/expiry/mode-3              	    5624	     61250 ns/op	       625.0 p50-ns/mode	     17218 p95-ns/mode	     47416 p99-ns/mode	     472 B/op	      25 allocs/op
+BenchmarkMaintenanceOverlap/expiry/mode-3              	    5425	     61568 ns/op	      1246 p50-ns/mode	     12830 p95-ns/mode	     45722 p99-ns/mode	     472 B/op	      25 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-3         	      34	   9876796 ns/op	   21058 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-3         	      33	   9850098 ns/op	   21055 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-3         	      36	   9865913 ns/op	   21062 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-3         	      34	  10045690 ns/op	   21054 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-3         	      36	   9959978 ns/op	   21062 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-3             	  167892	      2071 ns/op	    1120 B/op	      13 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-3             	  169386	      2075 ns/op	    1120 B/op	      13 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-3             	  168582	      2072 ns/op	    1120 B/op	      13 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-3             	  170055	      2061 ns/op	    1120 B/op	      13 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-3             	  170053	      2064 ns/op	    1120 B/op	      13 allocs/op
+PASS
+ok  	github.com/danthegoodman1/netfence/internal/daemon	63.279s

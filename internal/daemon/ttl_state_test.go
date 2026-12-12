@@ -217,3 +217,47 @@ func TestTTLSeedRequiresEmptyRegistry(t *testing.T) {
 	require.Error(t, reg.seedAdopted([]*net.IPNet{second}, nil))
 	assert.Equal(t, before, reg.snapshotRules())
 }
+
+func TestProtectedStatsInventoryInvalidatedByPhysicalWrites(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	cidr := mustCIDR(t, "192.0.2.1/32")
+	ff := &ttlEffectFilter{fakeFilter: &fakeFilter{ruleCapacity4: 9, ruleCapacity6: 11}}
+	reg := newTTLRegistry()
+	check := func(reads int, entries, high uint32) {
+		t.Helper()
+		for i := 0; i < 2; i++ {
+			got, err := reg.protectedStats(ff)
+			require.NoError(t, err)
+			require.Equal(t, reads, ff.protectedOccupancyCallCount())
+			require.Equal(t, filter.RuleMapUsage{Capacity: 9, Entries: entries}, got.occupancy.AllowedIPv4)
+			require.Equal(t, uint32(11), got.occupancy.DeniedIPv6.Capacity)
+			require.Equal(t, high, got.allow4HighWater)
+		}
+	}
+	check(1, 0, 0)
+	require.NoError(t, reg.addCP(ff, cidr, listAllow, time.Second, now))
+	check(2, 1, 1)
+	require.NoError(t, reg.addCP(ff, cidr, listAllow, 2*time.Second, now))
+	check(2, 1, 1) // TTL extension only
+	require.Len(t, reg.expire(ff, now.Add(2*time.Second)), 1)
+	check(3, 0, 1)
+
+	ff.afterAdd = syscall.EIO
+	require.ErrorIs(t, reg.addCP(ff, cidr, listAllow, 0, now), syscall.EIO)
+	check(4, 1, 1) // physical key without a registered owner
+	require.NoError(t, reg.reconcileAuthoritative(ff, filter.ModeAllowlist, []parsedCIDR{{cidr: cidr}}, nil, now))
+	check(5, 1, 1)
+	ff.afterRemove = syscall.EIO
+	require.ErrorIs(t, reg.remove(ff, ttlKey{cidr: cidr.String(), list: listAllow}), syscall.EIO)
+	ff.setProtectedOccupancyErr(syscall.EIO)
+	stale, err := reg.protectedStats(ff)
+	require.ErrorIs(t, err, syscall.EIO)
+	require.Equal(t, uint32(1), stale.occupancy.AllowedIPv4.Entries)
+	ff.setProtectedOccupancyErr(nil)
+	check(7, 0, 1) // failed inventory must retry even though the registry still has the key
+
+	ff.afterReplace, ff.replaceAmbiguous = syscall.EIO, true
+	err = reg.reconcileAuthoritative(ff, filter.ModeAllowlist, []parsedCIDR{{cidr: cidr}}, nil, now)
+	require.ErrorIs(t, err, filter.ErrProtectedRuleRollback)
+	check(8, 1, 1)
+}
