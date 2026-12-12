@@ -1,0 +1,27 @@
+name: Linux
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Linux toolchain
+        run: docker build -t netfence-check .
+      - name: Check formatting, generate BPF, vet and run userspace tests
+        run: |
+          docker run --rm -v "$PWD:/workspace" netfence-check bash -euc '
+            test -z "$(gofmt -l . | tee /dev/stderr)"
+            go generate ./pkg/filter/...
+            go vet ./...
+            go test -race -count=1 ./cmd/... ./internal/...
+          '

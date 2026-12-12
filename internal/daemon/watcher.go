@@ -45,19 +45,14 @@ const (
 	removalWorkerCount = 4
 )
 
-type interfaceWatch struct {
-	token   watchToken
-	ifindex uint64
-}
-
 type TargetWatcher struct {
 	logger    zerolog.Logger
 	onRemoved func(watchToken)
 
 	mu             sync.RWMutex
 	nextGeneration uint64
-	interfaces     map[string]interfaceWatch // interface name -> exact watched identity
-	cgroups        map[string]watchToken     // cgroup path -> exact watched generation
+	interfaces     map[uint64]watchToken // ifindex -> registration across renames
+	cgroups        map[string]watchToken // cgroup path -> exact watched generation
 	// dirRefs refcounts parent-directory watches on the single shared
 	// fsnotify watcher: parentDir -> set of watched cgroup paths under it.
 	// Multiple cgroups can share a parent, so the directory watch is only
@@ -90,7 +85,7 @@ func NewTargetWatcher(logger zerolog.Logger, onRemoved func(watchToken)) *Target
 	w := &TargetWatcher{
 		logger:     logger.With().Str("component", "watcher").Logger(),
 		onRemoved:  onRemoved,
-		interfaces: make(map[string]interfaceWatch),
+		interfaces: make(map[uint64]watchToken),
 		cgroups:    make(map[string]watchToken),
 		dirRefs:    make(map[string]map[string]struct{}),
 		pendingCh:  make(chan struct{}, 1),
@@ -143,14 +138,25 @@ func (w *TargetWatcher) Stop() {
 	w.wg.Wait()
 }
 
+func (w *TargetWatcher) watchingInterface(ifindex uint64) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.interfaces[ifindex]
+	return ok
+}
+
 func (w *TargetWatcher) WatchInterface(name string, ifindex uint64) (watchToken, error) {
 	w.mu.Lock()
 	if w.stoppedLocked() {
 		w.mu.Unlock()
 		return watchToken{}, errors.New("target watcher is stopped")
 	}
+	if current, ok := w.interfaces[ifindex]; ok {
+		w.mu.Unlock()
+		return watchToken{}, fmt.Errorf("ifindex %d already watched as %q", ifindex, current.target)
+	}
 	token := w.newTokenLocked(name, watchKindInterface, ifindex)
-	w.interfaces[name] = interfaceWatch{token: token, ifindex: ifindex}
+	w.interfaces[ifindex] = token
 	w.mu.Unlock()
 
 	w.logger.Debug().Str("interface", name).Msg("watching interface")
@@ -173,12 +179,12 @@ func (w *TargetWatcher) WatchInterface(name string, ifindex uint64) (watchToken,
 
 func (w *TargetWatcher) UnwatchInterface(token watchToken) {
 	w.mu.Lock()
-	current, ok := w.interfaces[token.target]
-	if ok && current.token == token {
-		delete(w.interfaces, token.target)
+	current, ok := w.interfaces[token.identity]
+	if ok && current == token {
+		delete(w.interfaces, token.identity)
 	}
 	w.mu.Unlock()
-	if ok && current.token == token {
+	if ok && current == token {
 		w.logger.Debug().Str("interface", token.target).Msg("unwatching interface")
 	}
 }
@@ -375,15 +381,21 @@ func (w *TargetWatcher) consumeLinkUpdates(updates <-chan netlink.LinkUpdate) bo
 				return true
 			}
 			// RTM_DELLINK indicates an interface was removed
-			if update.Header.Type != unix.RTM_DELLINK || update.Link == nil {
+			if update.Link == nil {
 				continue
 			}
 			attrs := update.Attrs()
 			w.mu.RLock()
-			watched, ok := w.interfaces[attrs.Name]
+			watched, ok := w.interfaces[uint64(attrs.Index)]
 			w.mu.RUnlock()
-			if ok && watched.ifindex == uint64(attrs.Index) {
-				w.dispatchInterfaceRemoved(watched.token, "netlink")
+			if !ok {
+				continue
+			}
+			switch update.Header.Type {
+			case unix.RTM_DELLINK:
+				w.dispatchInterfaceRemoved(watched, "netlink")
+			case unix.RTM_NEWLINK:
+				w.reportRename(watched, attrs.Name)
 			}
 		}
 	}
@@ -394,7 +406,7 @@ func (w *TargetWatcher) consumeLinkUpdates(updates <-chan netlink.LinkUpdate) bo
 // subscription gap are not silently lost.
 func (w *TargetWatcher) reconcileInterfaces() {
 	w.mu.RLock()
-	watched := make([]interfaceWatch, 0, len(w.interfaces))
+	watched := make([]watchToken, 0, len(w.interfaces))
 	for _, registration := range w.interfaces {
 		watched = append(watched, registration)
 	}
@@ -408,15 +420,24 @@ func (w *TargetWatcher) reconcileInterfaces() {
 		w.logger.Error().Err(err).Msg("failed to list links while reconciling watched interfaces")
 		return
 	}
-	present := make(map[string]uint64, len(links))
+	present := make(map[uint64]string, len(links))
 	for _, link := range links {
 		attrs := link.Attrs()
-		present[attrs.Name] = uint64(attrs.Index)
+		present[uint64(attrs.Index)] = attrs.Name
 	}
-	for _, registration := range watched {
-		if ifindex, ok := present[registration.token.target]; !ok || ifindex != registration.ifindex {
-			w.dispatchInterfaceRemoved(registration.token, "reconcile")
+	for _, token := range watched {
+		if name, ok := present[token.identity]; ok {
+			w.reportRename(token, name)
+		} else {
+			w.dispatchInterfaceRemoved(token, "reconcile")
 		}
+	}
+}
+
+func (w *TargetWatcher) reportRename(token watchToken, name string) {
+	if name != token.target {
+		w.logger.Warn().Str("target", token.target).Str("current_name", name).
+			Uint64("ifindex", token.identity).Msg("interface renamed; retaining original attachment and watch")
 	}
 }
 
@@ -461,14 +482,14 @@ func (w *TargetWatcher) watchCgroups(watcher *fsnotify.Watcher) {
 }
 
 // dispatchInterfaceRemoved hands a removed interface to the dispatch workers.
-// The name is deleted from the watched set here, at dispatch time, so repeated
+// The index is deleted from the watched set here, at dispatch time, so repeated
 // events for the same target are dropped (dedupe). onRemoved itself never runs
 // on a watcher event loop.
 func (w *TargetWatcher) dispatchInterfaceRemoved(token watchToken, source string) {
 	w.mu.Lock()
-	current, watched := w.interfaces[token.target]
-	if watched && current.token == token {
-		delete(w.interfaces, token.target)
+	current, watched := w.interfaces[token.identity]
+	if watched && current == token {
+		delete(w.interfaces, token.identity)
 	} else {
 		watched = false
 	}

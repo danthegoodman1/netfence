@@ -543,7 +543,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		removePinDir:       os.RemoveAll,
 		readPinRoot:        os.ReadDir,
 		validatePinRoot:    validateExistingBPFPinRoot,
-		inspectPinSchema:   filter.InspectPinnedSchema,
+		inspectPinSchema:   filter.InspectStalePins,
 	}
 
 	s.watcher = NewTargetWatcher(logger, s.handleTargetRemoved)
@@ -713,7 +713,7 @@ func (s *Server) Start() error {
 				Str("target", state.info.Target).
 				Msg("failed to resolve target identity on restore")
 			if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir); schemaErr != nil {
-				return abortStart(fmt.Errorf("preserving pinned state for missing attachment target %s: %w", id, schemaErr))
+				return abortStart(fmt.Errorf("preserving pinned state for missing attachment target %q (id %s): %w", state.info.Target, id, schemaErr))
 			}
 			toRemove = append(toRemove, id)
 			continue
@@ -834,10 +834,13 @@ func (s *Server) Start() error {
 			if !isExplicitTargetStale(watchErr) {
 				return abortStart(triggerErr)
 			}
-			// An exact identity change/not-found result proves this persisted
-			// attachment no longer names the object its filter targeted. Close or
-			// detach the staged resource, then route the durable row through the
-			// same tombstone-first stale cleanup as an initially missing target.
+			// A name can disappear during watch setup while the original
+			// pinned TCX link is still enforcing on the renamed device.
+			if adopted {
+				if err := s.provePinnedStateSafeForStaleCleanup(pinDir); err != nil {
+					return abortStart(errors.Join(triggerErr, err))
+				}
+			}
 			rollbackErr := s.rollbackRestoreStart(resources[len(resources)-1:])
 			resources = resources[:len(resources)-1]
 			if rollbackErr != nil {
@@ -1169,6 +1172,11 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 					// EACCES, EIO, ENOMEM, and every other untyped error leave the
 					// exact pins in place. They may still be the live enforcing state.
 					return nil, false, &restoreAbortError{err: fmt.Errorf("re-adopting pinned BPF state from %s: %w", pinDir, lerr)}
+				}
+				if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC && errors.Is(lerr, filter.ErrPinnedTargetMismatch) {
+					// A second interface can take the old name while the
+					// original link remains live. Never transfer its policy.
+					return nil, false, &restoreAbortError{err: fmt.Errorf("preserving TC pins for %q, restore the original interface name before restarting: %w", target, lerr)}
 				}
 				s.logger.Warn().Err(lerr).Str("id", id).Str("pin_dir", pinDir).
 					Msg("pinned BPF state is explicitly invalid or targets a replaced object; discarding pins and recreating empty filter")
@@ -1843,6 +1851,10 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	expectedIdentity, err := s.targetIdentity(attachType, target)
 	if err != nil {
 		return nil, fmt.Errorf("resolving target identity before filter attachment: %w", err)
+	}
+
+	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC && s.watcher.watchingInterface(expectedIdentity) {
+		return nil, fmt.Errorf("interface %s (ifindex %d) already attached", target, expectedIdentity)
 	}
 
 	// Every staged fresh filter begins fail-closed. It is transitioned to the

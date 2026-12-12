@@ -1267,7 +1267,7 @@ func TestRestoreExplicitInvalidPinsAbortIfExactRemovalFails(t *testing.T) {
 	assert.DirExists(t, oldPinDir)
 }
 
-func TestRestoreExplicitInvalidOrMismatchedPinsDiscardAndRecreate(t *testing.T) {
+func TestRestoreInvalidPinsRecreateButTCMismatchPreserves(t *testing.T) {
 	tests := []struct {
 		name    string
 		port    int
@@ -1300,6 +1300,15 @@ func TestRestoreExplicitInvalidOrMismatchedPinsDiscardAndRecreate(t *testing.T) 
 				return os.RemoveAll(path)
 			}
 
+			if errors.Is(tt.loadErr, filter.ErrPinnedTargetMismatch) {
+				require.ErrorIs(t, env.server.Start(), filter.ErrPinnedTargetMismatch)
+				require.Empty(t, removed)
+				require.DirExists(t, oldPinDir)
+				require.Empty(t, env.created)
+				_, err := env.st.GetAttachment(env.id)
+				require.NoError(t, err)
+				return
+			}
 			require.NoError(t, env.server.Start())
 			t.Cleanup(env.server.Stop)
 			assert.Equal(t, []string{oldPinDir}, removed)

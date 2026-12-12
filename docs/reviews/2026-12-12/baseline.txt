@@ -1,0 +1,167 @@
+Netfence review observations, 2026-12-12
+Main revision 5d43d26152638b9e69029e739842b6c97593c511
+Linux 7.0.0-38-generic x86_64, Go 1.25.5, privileged Docker Compose
+
+The standard check ran on an archive of the revision above. Additional probes
+were temporary Go test files in that copy. Their names identify observations,
+not tests present in the main suite. The probes logged observed outcomes.
+A probe completing successfully does not mean the product satisfied its goal.
+Container messages and trailing whitespace are omitted.
+
+1. Standard make check-docker package results
+
+?   	github.com/danthegoodman1/netfence/cmd/netfenced	[no test files]
+ok  	github.com/danthegoodman1/netfence/cmd/netfenced/cmd	2.032s
+ok  	github.com/danthegoodman1/netfence/internal/config	1.011s
+ok  	github.com/danthegoodman1/netfence/internal/daemon	12.389s
+ok  	github.com/danthegoodman1/netfence/internal/store	2.820s
+ok  	github.com/danthegoodman1/netfence/pkg/filter	13.031s
+ok  	github.com/danthegoodman1/netfence/tests/integration	207.534s
+?   	github.com/danthegoodman1/netfence/v1	[no test files]
+
+2. Compose test, tests/integration, two repetitions
+
+TestReviewLifecycle used buildDaemonBinary, startCP and startDaemon from
+pin_restore_test.go, a temporary cgroup, persistent SQLite and bpffs. The
+control plane returned the same ALLOWLIST and DNS PROXY policy and one local
+test answer for app.example. on both starts. The second probe waited for a
+second Subscribed and GetRules showing PROXY before querying the same port.
+
+TestReviewRenameTC used a separate temporary dummy interface and a pinned
+BLOCK_ALL attachment. The daemon stopped cleanly. The renamed interface kept
+its ifindex. link.QueryPrograms counted TCX egress programs on that index
+before and after restart. The probe also checked List and the pin directory.
+
+=== RUN   TestReviewLifecycle
+    review_test.go:41: fresh udp DNS=NOERROR answers=1
+    review_test.go:41: fresh tcp DNS=NOERROR answers=1
+    review_test.go:41: restored and re-acked udp DNS=SERVFAIL answers=0
+    review_test.go:41: restored and re-acked tcp DNS=SERVFAIL answers=0
+--- PASS: TestReviewLifecycle (3.06s)
+=== RUN   TestReviewRenameTC
+    review_test.go:83: same ifindex=3 renamed test interface tcx programs before startup=1 after=0 list=0 pinsRemoved=true
+--- PASS: TestReviewRenameTC (2.09s)
+=== RUN   TestReviewLifecycle
+    review_test.go:41: fresh udp DNS=NOERROR answers=1
+    review_test.go:41: fresh tcp DNS=NOERROR answers=1
+    review_test.go:41: restored and re-acked udp DNS=SERVFAIL answers=0
+    review_test.go:41: restored and re-acked tcp DNS=SERVFAIL answers=0
+--- PASS: TestReviewLifecycle (2.04s)
+=== RUN   TestReviewRenameTC
+    review_test.go:83: same ifindex=4 renamed test interface tcx programs before startup=1 after=0 list=0 pinsRemoved=true
+--- PASS: TestReviewRenameTC (2.10s)
+PASS
+ok  	github.com/danthegoodman1/netfence/tests/integration	9.290s
+
+3. Compose test, internal/daemon, race enabled, five repetitions
+
+These probes used existing fake filters with real SQLite. The log shows the
+first repetition plus all five queue observations. The other non-queue
+observations repeated unchanged.
+
+TestReviewProxy compared installing a connected stub client before and after
+Start in newRestoreEnv, then delivering a PROXY ack and querying UDP.
+TestReviewStage and TestReviewFreshBounded used newAttachTestEnv with zero
+and five-second ack timeouts. The save hook recorded mode pairs at entry to
+SaveAttachment. No crash or traffic was simulated at these checkpoints.
+TestReviewQueue created 501 eligible attachmentState records with new TTL
+registries and fake filters, no DNS listeners, and a 10-second ack timeout.
+The loopback gRPC testControlPlane acknowledged every Subscribed. After the
+first declaration, sampling waited 500 ms and for pendingAcks to drain. The
+remaining count comes from GetRestoreResyncSubscriptions on the same stream.
+TestReviewBoth paused the second mutation admission of a BOTH removal. A
+complete DENYLIST update containing the same CIDR on both lists ran before
+release. Both lists initially contained that CIDR.
+TestReviewRollback injected ErrDNSAllowRollback on exact removal during a
+complete update. A new Server used the same database and a simulated adopted
+BLOCK_ALL filter retaining the key. The probe requested ALLOWLIST before
+reconciliation. This models a possible residual key, not a kernel failure.
+TestReviewNoInventory restored a DENYLIST row with no pin directory or peer.
+
+=== RUN   TestReviewProxy
+    review_test.go:42: client installed before Start=false needsResync=false calls=0 DNS=SERVFAIL
+    review_test.go:42: client installed before Start=true needsResync=false calls=1 DNS=NOERROR
+--- PASS: TestReviewProxy (0.06s)
+=== RUN   TestReviewStage
+    review_test.go:57: before first ack inspected=POLICY_MODE_DISABLED filter=block_all
+    review_test.go:60: set disabled error=<nil> filter=block_all
+    review_test.go:64: saving packet=POLICY_MODE_DENYLIST DNS=DNS_MODE_DISABLED filter=denylist resolver=DNS_MODE_DISABLED marker=""
+    review_test.go:64: saving packet=POLICY_MODE_DENYLIST DNS=DNS_MODE_ALLOWLIST filter=denylist resolver=DNS_MODE_ALLOWLIST marker=""
+--- PASS: TestReviewStage (0.03s)
+=== RUN   TestReviewQueue
+    review_test.go:84: remaining=374
+    review_test.go:89: eligible=501 declarations=127 pending=0 queued=0 state=CONNECTION_STATE_CONNECTED
+--- PASS: TestReviewQueue (0.54s)
+=== RUN   TestReviewBoth
+    review_test.go:108: both err=<nil> bulk err=<nil> mode=denylist allow=[192.0.2.0/24] deny=[]
+--- PASS: TestReviewBoth (0.03s)
+=== RUN   TestReviewRollback
+    review_test.go:121: quarantine mode=POLICY_MODE_BLOCK_ALL reason="" closed=true
+    review_test.go:135: restart needsResync=true mode change error=<nil> filter=allowlist exact=[192.0.2.1]
+--- PASS: TestReviewRollback (0.03s)
+=== RUN   TestReviewNoInventory
+    review_test.go:187: missing pins recreated mode=denylist denies=[] needsResync=true marker=""
+--- PASS: TestReviewNoInventory (0.03s)
+=== RUN   TestReviewFreshBounded
+    review_test.go:198: saving packet=POLICY_MODE_DENYLIST DNS=DNS_MODE_DISABLED filter=denylist resolver=DNS_MODE_DISABLED marker=""
+    review_test.go:198: saving packet=POLICY_MODE_DENYLIST DNS=DNS_MODE_ALLOWLIST filter=denylist resolver=DNS_MODE_ALLOWLIST marker=""
+--- PASS: TestReviewFreshBounded (0.03s)
+    review_test.go:84: remaining=374
+    review_test.go:89: eligible=501 declarations=127 pending=0 queued=0 state=CONNECTION_STATE_CONNECTED
+    review_test.go:84: remaining=388
+    review_test.go:89: eligible=501 declarations=113 pending=0 queued=0 state=CONNECTION_STATE_CONNECTED
+    review_test.go:84: remaining=365
+    review_test.go:89: eligible=501 declarations=136 pending=0 queued=0 state=CONNECTION_STATE_CONNECTED
+    review_test.go:84: remaining=377
+    review_test.go:89: eligible=501 declarations=124 pending=0 queued=0 state=CONNECTION_STATE_CONNECTED
+PASS
+ok  	github.com/danthegoodman1/netfence/internal/daemon	4.638s
+
+4. Compose bench, internal/daemon, five samples, 500 ms each, GOMAXPROCS=4
+
+BenchmarkProtectedOccupancyMaxCapacity is the existing cgroup fixture
+with four full 4,096-entry LPM maps. BenchmarkReviewExpiry used a real
+TC filter on container loopback in disabled mode and newDNSOwnershipManager
+with default limits, a fixed clock and a one-minute floor. It populated
+64 or 4,096 distinct IPv4 keys in batches of 64, one edge per key, up to
+1,024 keys per owner. All deadlines were one hour except the single
+one-minute deadline in duetrue. Only expire(now + one minute) was timed.
+Reinsertion and restoration of indexes happened with the timer stopped.
+These are operation costs on one attachment, not packet or fleet latency.
+
+goos: linux
+goarch: amd64
+pkg: github.com/danthegoodman1/netfence/internal/daemon
+cpu: Intel(R) Core(TM) Ultra 9 285
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-4         	      56	  10569279 ns/op	   21048 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-4         	      57	  10109075 ns/op	   21040 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-4         	      57	  10562975 ns/op	   21047 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-4         	      58	  10333935 ns/op	   21047 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/ProtectedRuleOccupancy-4         	      57	  10630178 ns/op	   21046 B/op	      89 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-4             	      55	  10206501 ns/op	   22155 B/op	     102 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-4             	      57	  10011847 ns/op	   22174 B/op	     102 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-4             	      58	  10213542 ns/op	   22167 B/op	     102 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-4             	      58	  10437129 ns/op	   22173 B/op	     102 allocs/op
+BenchmarkProtectedOccupancyMaxCapacity/GetAttachmentStats-4             	      56	  10220124 ns/op	   22168 B/op	     102 allocs/op
+BenchmarkReviewExpiry/n64/duefalse-4                                    	  679369	       884.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n64/duefalse-4                                    	  654454	       887.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n64/duefalse-4                                    	  679860	       909.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n64/duefalse-4                                    	  669415	       880.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n64/duefalse-4                                    	  660063	       910.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n64/duetrue-4                                     	   31591	     19629 ns/op	   25416 B/op	      92 allocs/op
+BenchmarkReviewExpiry/n64/duetrue-4                                     	   29622	     21742 ns/op	   25416 B/op	      92 allocs/op
+BenchmarkReviewExpiry/n64/duetrue-4                                     	   23491	     21952 ns/op	   25416 B/op	      92 allocs/op
+BenchmarkReviewExpiry/n64/duetrue-4                                     	   27204	     21093 ns/op	   25416 B/op	      92 allocs/op
+BenchmarkReviewExpiry/n64/duetrue-4                                     	   29772	     19906 ns/op	   25416 B/op	      92 allocs/op
+BenchmarkReviewExpiry/n4096/duefalse-4                                  	    8839	     67476 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n4096/duefalse-4                                  	    7207	     76913 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n4096/duefalse-4                                  	    8128	     75474 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n4096/duefalse-4                                  	    8659	     68198 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n4096/duefalse-4                                  	    8742	     68353 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReviewExpiry/n4096/duetrue-4                                   	     380	   1714830 ns/op	 1625580 B/op	    4215 allocs/op
+BenchmarkReviewExpiry/n4096/duetrue-4                                   	     349	   1686675 ns/op	 1625577 B/op	    4215 allocs/op
+BenchmarkReviewExpiry/n4096/duetrue-4                                   	     327	   1688764 ns/op	 1625581 B/op	    4215 allocs/op
+BenchmarkReviewExpiry/n4096/duetrue-4                                   	     362	   1643600 ns/op	 1625576 B/op	    4215 allocs/op
+BenchmarkReviewExpiry/n4096/duetrue-4                                   	     366	   1662024 ns/op	 1625577 B/op	    4215 allocs/op
+PASS
+ok  	github.com/danthegoodman1/netfence/internal/daemon	33.135s

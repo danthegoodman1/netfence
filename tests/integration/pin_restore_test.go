@@ -639,3 +639,83 @@ func TestCgroupPinnedRestoreSubscribedAckReconciles(t *testing.T) {
 	assert.True(t, runInCgroup(env.cgroup, kill9AllowedIP+" 53"),
 		"surviving rule must remain connectable after automatic restore reconciliation")
 }
+
+func TestTCPinnedRenameKeepsOriginalLink(t *testing.T) {
+	requireBpffs(t)
+	bin := buildDaemonBinary(t)
+	for _, tc := range []struct {
+		direction apiv1.TcDirection
+		hook      ebpf.AttachType
+	}{
+		{apiv1.TcDirection_TC_DIRECTION_EGRESS, ebpf.AttachTCXEgress},
+		{apiv1.TcDirection_TC_DIRECTION_INGRESS, ebpf.AttachTCXIngress},
+	} {
+		t.Run(tc.direction.String(), func(t *testing.T) {
+			defer setupVethNetns(t)()
+			port, closeTCP := listenTCP(t, vethBlockedIP)
+			defer closeTCP()
+			require.True(t, nsConnectTCP(vethBlockedIP, port))
+			dir := t.TempDir()
+			root, err := os.MkdirTemp("/sys/fs/bpf", "netfence-rename-")
+			require.NoError(t, err)
+			defer os.RemoveAll(root)
+			socket, logs := filepath.Join(dir, "s"), filepath.Join(dir, "log")
+			cfg := writeDaemonConfig(t, dir, daemonConfig{socket: socket, dataDir: dir, pinRoot: root, portMin: 23520, portMax: 23528})
+			d := startDaemon(t, bin, cfg, socket, logs)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			a, err := d.client.Attach(ctx, &apiv1.AttachRequest{Target: &apiv1.AttachRequest_InterfaceName{InterfaceName: vethHostIf}, TcDirection: tc.direction})
+			require.NoError(t, err)
+			_, err = d.client.ApplyCommand(ctx, &apiv1.ControlCommand{Id: a.Id, Command: &apiv1.ControlCommand_SetMode{SetMode: &apiv1.SetMode{Mode: apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL}}})
+			require.NoError(t, err)
+			d.term(t)
+			old, err := net.InterfaceByName(vethHostIf)
+			require.NoError(t, err)
+			program := func() link.AttachedProgram {
+				res, err := link.QueryPrograms(link.QueryOptions{Target: old.Index, Attach: tc.hook})
+				require.NoError(t, err)
+				require.Len(t, res.Programs, 1)
+				return res.Programs[0]
+			}
+			original := program()
+			rename := func(from, to string) {
+				require.NoError(t, ipCmd("link", "set", from, "down"))
+				require.NoError(t, ipCmd("link", "set", from, "name", to))
+				require.NoError(t, ipCmd("link", "set", to, "up"))
+			}
+			const changed = "nf-renamed"
+			rename(vethHostIf, changed)
+			checkPreserved := func() {
+				attempt, stop := context.WithTimeout(ctx, 5*time.Second)
+				defer stop()
+				out, err := exec.CommandContext(attempt, bin, "start", "--config", cfg).CombinedOutput()
+				require.Error(t, err)
+				require.NoError(t, attempt.Err())
+				require.Contains(t, string(out), "restore the original interface name")
+				require.DirExists(t, filepath.Join(root, a.Id))
+				require.Equal(t, original, program())
+			}
+			checkPreserved()
+			require.NoError(t, createDummyInterface(vethHostIf))
+			checkPreserved()
+			require.False(t, nsConnectTCP(vethBlockedIP, port))
+			require.NoError(t, deleteDummyInterface(vethHostIf))
+			rename(changed, vethHostIf)
+			d = startDaemon(t, bin, cfg, socket, logs)
+			defer d.term(t)
+			r, err := d.client.GetRules(ctx, &apiv1.GetRulesRequest{Id: a.Id})
+			require.NoError(t, err)
+			require.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, r.Mode)
+			require.Equal(t, original, program())
+			rename(vethHostIf, changed)
+			_, err = d.client.Attach(ctx, &apiv1.AttachRequest{Target: &apiv1.AttachRequest_InterfaceName{InterfaceName: changed}})
+			require.ErrorContains(t, err, "already attached")
+			require.NoError(t, ipCmd("link", "del", changed))
+			require.Eventually(t, func() bool {
+				res, err := d.client.List(ctx, &apiv1.ListRequest{})
+				_, statErr := os.Stat(filepath.Join(root, a.Id))
+				return err == nil && res.TotalCount == 0 && os.IsNotExist(statErr)
+			}, 3*time.Second, 20*time.Millisecond)
+		})
+	}
+}

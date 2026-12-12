@@ -315,11 +315,11 @@ func TestWatcherReconcileTreatsSameNameNewIfindexAsRemoval(t *testing.T) {
 	}
 
 	w.mu.RLock()
-	current, ok := w.interfaces[name]
+	current, ok := w.interfaces[newIfindex]
 	w.mu.RUnlock()
 	require.True(t, ok)
-	require.Equal(t, newToken, current.token)
-	require.Equal(t, uint64(newIfindex), current.ifindex)
+	require.Equal(t, newToken, current)
+	require.Equal(t, uint64(newIfindex), current.identity)
 }
 
 // TestWatcherOnRemovedOffEventLoopAndDeduped: a slow onRemoved must not block
@@ -463,10 +463,10 @@ func TestWatcherStaleQueuedRemovalCannotTearDownReattachment(t *testing.T) {
 	require.True(t, stillAttached, "stale callback tore down the fresh attachment")
 
 	w.mu.RLock()
-	currentWatch, watched := w.interfaces["stale-if0"]
+	currentWatch, watched := w.interfaces[77]
 	w.mu.RUnlock()
 	require.True(t, watched, "stale callback tore down the fresh watch")
-	require.Equal(t, newToken, currentWatch.token)
+	require.Equal(t, newToken, currentWatch)
 
 	filters := env.createdFilters()
 	require.Len(t, filters, 2)
@@ -547,7 +547,7 @@ func TestAttachFailsWhenIdentityChangesInWatchRegistrationRecheck(t *testing.T) 
 	require.Equal(t, 1, filters[0].detachCallCount(), "failed watch registration must roll the filter back exactly once")
 
 	w.mu.RLock()
-	_, watched := w.interfaces["watch-race-if0"]
+	_, watched := w.interfaces[oldIdentity]
 	w.mu.RUnlock()
 	require.False(t, watched)
 }
@@ -878,4 +878,29 @@ func TestWatcherStopIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = w.WatchCgroup(cg2, identity)
 	require.Error(t, err)
+}
+
+func TestWatcherRetainsRenamedInterfaceUntilDeletion(t *testing.T) {
+	removed := make(chan watchToken, 2)
+	w := NewTargetWatcher(zerolog.Nop(), func(tok watchToken) { removed <- tok })
+	w.interfaceIdentity = func(string) (uint64, error) { return 41, nil }
+	tok, err := w.WatchInterface("original", 41)
+	require.NoError(t, err)
+	w.listLinks = func() ([]netlink.Link, error) {
+		return append(dummyLink("renamed", 41), dummyLink("original", 42)...), nil
+	}
+	w.reconcileInterfaces()
+	require.True(t, w.watchingInterface(41))
+	_, err = w.WatchInterface("renamed", 41)
+	require.ErrorContains(t, err, "already watched")
+	updates := make(chan netlink.LinkUpdate, 3)
+	updates <- linkDelIndex("original", 42)
+	updates <- linkDelIndex("renamed", 41)
+	updates <- linkDelIndex("renamed", 41)
+	close(updates)
+	require.True(t, w.consumeLinkUpdates(updates))
+	w.drainPending()
+	require.Len(t, removed, 1)
+	require.Equal(t, tok, <-removed)
+	require.False(t, w.watchingInterface(41))
 }

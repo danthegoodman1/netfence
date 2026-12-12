@@ -40,11 +40,19 @@ const (
 
 const currentPinSchemaVersion uint32 = 2
 
-// InspectPinnedSchema classifies a pin directory without loading links or
-// mutating anything. It is used before owned stale-target cleanup so a crash-partial
-// marker-absent/zero pin set is never blindly removed. Future/unknown or
-// inconsistent committed schemas return a non-discardable error.
-func InspectPinnedSchema(pinDir string) (_ PinnedSchemaState, retErr error) {
+// InspectPinnedSchema checks the structure and coherence of a pin set.
+func InspectPinnedSchema(pinDir string) (PinnedSchemaState, error) {
+	return inspectPinnedSchema(pinDir, false)
+}
+
+// InspectStalePins additionally vetoes deletion of an owned TCX link.
+// A link with a nonzero ifindex still names a device, even after a rename
+// or namespace move. Missing metadata remains an error in both modes.
+func InspectStalePins(pinDir string) (PinnedSchemaState, error) {
+	return inspectPinnedSchema(pinDir, true)
+}
+
+func inspectPinnedSchema(pinDir string, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	marker, present, err := loadOptionalPinnedMap(pinDir, pinSchemaVersion)
 	if err != nil {
 		return PinnedSchemaUncommitted, err
@@ -63,10 +71,10 @@ func InspectPinnedSchema(pinDir string) (_ PinnedSchemaState, retErr error) {
 	if !committed {
 		return PinnedSchemaUncommitted, nil
 	}
-	return inspectCompleteCommittedPinSet(pinDir, marker)
+	return inspectCompleteCommittedPinSet(pinDir, marker, staleCleanup)
 }
 
-func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map) (_ PinnedSchemaState, retErr error) {
+func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	maps := map[string]*ebpf.Map{pinSchemaVersion: marker}
 	defer func() {
 		for name, m := range maps {
@@ -175,6 +183,9 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map) (_ PinnedSc
 			pinPolicyMode: maps[pinPolicyMode], pinStats: maps[pinStats], pinResolverEndpoint: maps[pinResolverEndpoint],
 		}); err != nil {
 			return PinnedSchemaUncommitted, err
+		}
+		if staleCleanup {
+			return PinnedSchemaCurrent, fmt.Errorf("pinned TCX link %d still targets ifindex %d (hook %d); restore the original interface name before restarting", info.ID, tcx.Ifindex, tcx.AttachType)
 		}
 	} else {
 		var coherentCgroupID uint64
