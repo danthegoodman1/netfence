@@ -38,8 +38,9 @@ const (
 
 // SubscribedAckResult contains the result of waiting for a SubscribedAck.
 type SubscribedAckResult struct {
-	Ack *apiv1.SubscribedAck
-	Err error
+	Ack      *apiv1.SubscribedAck
+	Err      error
+	prepared *preparedBulkUpdate // bounded Attach hands off validation exactly once
 }
 
 type subscriptionPurpose uint8
@@ -813,11 +814,15 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 			break
 		}
 
-		err = c.applyPendingSubscribedAck(cmd.Id, pending, v.SubscribedAck)
+		var prepared *preparedBulkUpdate
+		if pending.state != nil {
+			prepared, err = c.prepareSubscribedAck(cmd.Id, v.SubscribedAck)
+		}
+		err = c.applyPendingSubscribedAck(cmd.Id, pending, prepared, err)
 		if err != nil && !isReportedProtectedPressure(err) {
 			c.logger.Error().Err(err).Str("id", cmd.Id).Msg("failed to apply subscribed ack")
 		}
-		c.deliverSubscriptionResult(pending, SubscribedAckResult{Ack: v.SubscribedAck, Err: err})
+		c.deliverSubscriptionResult(pending, SubscribedAckResult{Ack: v.SubscribedAck, Err: err, prepared: prepared})
 		if pending.purpose == subscriptionPurposeAttach && pending.callerApplies && pending.resultCh != nil && pending.state != nil {
 			// Preserve control-stream order across the bounded Attach handoff. The
 			// ack has been claimed and delivered, but Attach owns apply+commit; do
@@ -878,16 +883,18 @@ func (c *ControlPlaneClient) sendCommandResult(commandID, attachmentID string, c
 // safely. (Restored-attachment handshakes use a separate bounded background
 // timeout and are always ack-driven.)
 func (c *ControlPlaneClient) SubscribeAndWait(ctx context.Context, sub *apiv1.Subscribed) (*apiv1.SubscribedAck, error) {
-	return c.subscribeAndWait(ctx, sub, false)
+	result := c.subscribeAndWait(ctx, sub, false)
+	return result.Ack, result.Err
 }
 
-func (c *ControlPlaneClient) subscribeForAttachAndWait(ctx context.Context, sub *apiv1.Subscribed) (*apiv1.SubscribedAck, error) {
-	return c.subscribeAndWait(ctx, sub, true)
+func (c *ControlPlaneClient) subscribeForAttachAndWait(ctx context.Context, sub *apiv1.Subscribed) (*preparedBulkUpdate, error) {
+	result := c.subscribeAndWait(ctx, sub, true)
+	return result.prepared, result.Err
 }
 
-func (c *ControlPlaneClient) subscribeAndWait(ctx context.Context, sub *apiv1.Subscribed, callerApplies bool) (*apiv1.SubscribedAck, error) {
+func (c *ControlPlaneClient) subscribeAndWait(ctx context.Context, sub *apiv1.Subscribed, callerApplies bool) SubscribedAckResult {
 	if sub == nil || sub.Id == "" {
-		return nil, fmt.Errorf("subscribed attachment id is required")
+		return SubscribedAckResult{Err: fmt.Errorf("subscribed attachment id is required")}
 	}
 
 	pending := &pendingSubscription{
@@ -903,12 +910,12 @@ func (c *ControlPlaneClient) subscribeAndWait(ctx context.Context, sub *apiv1.Su
 	}
 	if err := c.publishPendingSubscription(pending); err != nil {
 		if errors.Is(err, errSubscriptionAlreadyPending) {
-			return nil, fmt.Errorf("subscription already pending for attachment %s", sub.Id)
+			return SubscribedAckResult{Err: fmt.Errorf("subscription already pending for attachment %s", sub.Id)}
 		}
-		return nil, err
+		return SubscribedAckResult{Err: err}
 	}
 	if c.subscribeAckTimeout == 0 {
-		return nil, nil
+		return SubscribedAckResult{}
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, c.subscribeAckTimeout)
@@ -916,17 +923,16 @@ func (c *ControlPlaneClient) subscribeAndWait(ctx context.Context, sub *apiv1.Su
 
 	select {
 	case result := <-pending.resultCh:
-		return result.Ack, result.Err
+		return result
 	case <-timeoutCtx.Done():
 		if c.removePendingSubscription(pending) {
-			return nil, fmt.Errorf("waiting for subscribed ack from control plane: %w", timeoutCtx.Err())
+			return SubscribedAckResult{Err: fmt.Errorf("waiting for subscribed ack from control plane: %w", timeoutCtx.Err())}
 		}
 		// The receive loop already claimed this exact ack. It will deliver the
 		// result and, for Attach-owned apply, wait on setupDone before processing
 		// the next stream command. Consume the claimed result even though the
 		// timer fired so Attach can finish that handoff and release the barrier.
-		result := <-pending.resultCh
-		return result.Ack, result.Err
+		return <-pending.resultCh
 	}
 }
 
@@ -970,7 +976,7 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 	}
 }
 
-func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendingSubscription, ack *apiv1.SubscribedAck) error {
+func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendingSubscription, prepared *preparedBulkUpdate, validationErr error) error {
 	if pending == nil {
 		return fmt.Errorf("subscription is nil")
 	}
@@ -985,13 +991,11 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 		return nil
 	}
 	zeroTimeoutAttach := pending.purpose == subscriptionPurposeAttach && pending.callerApplies && pending.resultCh == nil
-	var attachValidationErr error
 	if pending.purpose == subscriptionPurposeAttach && pending.callerApplies {
-		attachValidationErr = c.validateSubscribedAck(id, ack)
 		if pending.resultCh != nil {
 			// The Attach goroutine owns the apply+commit boundary. Delivering a
 			// validated immutable ack cannot change the staged BLOCK_ALL filter.
-			return attachValidationErr
+			return validationErr
 		}
 		// Zero-timeout fire-and-forget: an ack may beat Attach's final commit.
 		// Wait without reconcileMu; Attach needs that lock to finish setup.
@@ -1017,16 +1021,19 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 		!c.server.restoreResyncStillNeeded(id, pending.state) {
 		return fmt.Errorf("restored attachment no longer needs resync")
 	}
-	if attachValidationErr != nil {
+	if validationErr != nil {
+		if !zeroTimeoutAttach {
+			return validationErr
+		}
 		quarantineErr := c.server.quarantineAttachment(id, pending.state)
 		c.SendUnsubscribed(&apiv1.Unsubscribed{
 			Id: id, Reason: apiv1.UnsubscribeReason_UNSUBSCRIBE_REASON_ERROR,
 			Error: "initial control-plane policy failed validation",
 		})
-		return errors.Join(attachValidationErr, quarantineErr)
+		return errors.Join(validationErr, quarantineErr)
 	}
 
-	if err := c.applySubscribedAck(id, ack); err != nil {
+	if err := c.server.applyPreparedRules(id, prepared); err != nil {
 		if zeroTimeoutAttach {
 			if errors.Is(err, errProtectedPolicyDurablyDegraded) {
 				return err
@@ -1049,48 +1056,11 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 	return nil
 }
 
-func (c *ControlPlaneClient) validateSubscribedAck(id string, ack *apiv1.SubscribedAck) error {
+func (c *ControlPlaneClient) prepareSubscribedAck(id string, ack *apiv1.SubscribedAck) (*preparedBulkUpdate, error) {
 	if ack == nil {
-		return fmt.Errorf("subscribed ack is nil")
+		return nil, fmt.Errorf("subscribed ack is nil")
 	}
-	if err := validateFullDesiredModes(ack.Mode, ack.Dns); err != nil {
-		return err
-	}
-	dnsConfig := ack.Dns
-	if dnsConfig == nil {
-		dnsConfig = &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_DISABLED}
-	}
-	ceilings, err := c.server.dnsLimitCeilingsForAttachment(id)
-	if err != nil {
-		return err
-	}
-	churnCeiling, err := c.server.dnsChurnCeilingForAttachment(id)
-	if err != nil {
-		return err
-	}
-	if _, err := prepareDNSRules(dnsConfig.Mode, dnsConfig.AllowDomains, dnsConfig.DenyDomains,
-		dnsConfig.UpstreamServers, c.server.defaultDNSUpstream, ceilings,
-		dnsLimitOverridesFromProto(dnsConfig), churnCeiling, dnsConfig.MaxChurnUnits); err != nil {
-		return fmt.Errorf("validating DNS configuration: %w", err)
-	}
-	_, _, err = c.server.parseBulkCIDRs(id, &apiv1.BulkUpdate{
-		Mode:       ack.Mode,
-		AllowCidrs: ack.AllowCidrs,
-		DenyCidrs:  ack.DenyCidrs,
-		Dns:        ack.Dns,
-	})
-	return err
-}
-
-func (c *ControlPlaneClient) applySubscribedAck(id string, ack *apiv1.SubscribedAck) error {
-	if ack == nil {
-		return fmt.Errorf("subscribed ack is nil")
-	}
-	// SubscribedAck declares the complete desired state, just like a
-	// BulkUpdate. Routing it through the same parse-first, window-free delta
-	// reconcile removes stale restored rules without ever removing survivors;
-	// nil DNS is authoritative disabled/empty state too.
-	return c.applyBulkUpdate(id, &apiv1.BulkUpdate{
+	return c.server.prepareBulkUpdate(id, &apiv1.BulkUpdate{
 		Mode:       ack.Mode,
 		AllowCidrs: ack.AllowCidrs,
 		DenyCidrs:  ack.DenyCidrs,

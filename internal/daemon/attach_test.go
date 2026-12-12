@@ -1117,3 +1117,50 @@ func TestStopWaitsForInFlightAttachRollbackBeforeSnapshot(t *testing.T) {
 	assert.Zero(t, ff.mutationAfterCloseCount())
 	assertDNSPortFree(t, env.port)
 }
+
+func TestInitialAckKeepsPacketHoldThroughDNSCommit(t *testing.T) {
+	for _, timeout := range []time.Duration{0, 5 * time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			env := newAttachTestEnv(t, 17445)
+			s := env.server
+			cp := NewControlPlaneClient("", s, zerolog.Nop(), nil, timeout, nil)
+			s.SetControlPlaneClient(cp)
+			save := s.saveAttachment
+			var checkpoints []string
+			s.saveAttachment = func(a *store.Attachment) error {
+				mode, _, _, _ := env.createdFilters()[0].snapshot()
+				checkpoints = append(checkpoints, mode.String()+" "+a.DnsMode+" "+a.PolicyDegradedReason)
+				return save(a)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.Attach(context.Background(), attachInterfaceReq("staged"))
+				done <- err
+			}()
+			var sub *apiv1.Subscribed
+			select {
+			case event := <-cp.sendCh:
+				sub = event.event.GetSubscribed()
+				require.True(t, cp.beginPendingSend(event.pending, 1))
+			case <-time.After(2 * time.Second):
+				t.Fatal("no subscription")
+			}
+			require.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, sub.Mode)
+			require.Equal(t, apiv1.DnsMode_DNS_MODE_ALLOWLIST, sub.DnsMode)
+			if timeout == 0 {
+				require.NoError(t, <-done)
+				r, err := s.GetRules(context.Background(), &apiv1.GetRulesRequest{Id: sub.Id})
+				require.NoError(t, err)
+				require.Equal(t, sub.Mode, r.Mode)
+				require.Equal(t, policyInitialPending, r.PolicyDegradedReason)
+			}
+			cp.handleCommandForEpoch(&apiv1.ControlCommand{Id: sub.Id, Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{
+				Mode: apiv1.PolicyMode_POLICY_MODE_DENYLIST, Dns: &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_DENYLIST},
+			}}}, 1)
+			if timeout != 0 {
+				require.NoError(t, <-done)
+			}
+			require.Equal(t, []string{"block_all DNS_MODE_ALLOWLIST " + policyInitialPending, "block_all DNS_MODE_DENYLIST " + policyInitialPending, "denylist DNS_MODE_DENYLIST "}, checkpoints)
+		})
+	}
+}

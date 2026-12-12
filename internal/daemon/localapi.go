@@ -171,10 +171,13 @@ func (s *Server) ApplyPolicyCommand(cmd *apiv1.ControlCommand) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireAttachmentReady(prepared.id, true); err != nil {
+		return err
+	}
 	return prepared.apply(s)
 }
 
-func (s *Server) requireLocalAttachmentReady(id string) error {
+func (s *Server) requireAttachmentReady(id string, mutation bool) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	state := s.attachments[id]
@@ -183,6 +186,9 @@ func (s *Server) requireLocalAttachmentReady(id string) error {
 	}
 	if state.cleanupNeeded || state.mutationsClosed {
 		return status.Errorf(codes.FailedPrecondition, "attachment is unavailable: %s", id)
+	}
+	if mutation && state.info.PolicyDegradedReason == policyInitialPending {
+		return status.Errorf(codes.FailedPrecondition, "awaiting initial policy: %s", id)
 	}
 	if state.setupDone == nil {
 		return nil
@@ -218,7 +224,7 @@ func (s *Server) ApplyCommand(ctx context.Context, cmd *apiv1.ControlCommand) (*
 		}
 		return nil, err
 	}
-	if err := s.requireLocalAttachmentReady(prepared.id); err != nil {
+	if err := s.requireAttachmentReady(prepared.id, true); err != nil {
 		return nil, err
 	}
 	done, ok := s.beginControlCommand(prepared.id)
@@ -245,7 +251,7 @@ func (s *Server) GetRules(ctx context.Context, req *apiv1.GetRulesRequest) (*api
 	if req == nil || req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "attachment id is required")
 	}
-	if err := s.requireLocalAttachmentReady(req.Id); err != nil {
+	if err := s.requireAttachmentReady(req.Id, false); err != nil {
 		return nil, err
 	}
 	drainDone, ok := s.beginControlCommand(req.Id)

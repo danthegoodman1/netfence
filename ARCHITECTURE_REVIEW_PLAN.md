@@ -91,10 +91,10 @@ Before release, run `make check-docker`, `make test-docker`, `make test-docker-c
 
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 3A Model pending setup and gate ordinary commands | Missing consistent state in `Attach`, local inspection, stream dispatch and the documented handshake. |
-| Incomplete | Work | 3B Prepare once and use the held activation path | Missing unified ack handoff and staged DNS/packet commit in `controlplane.go` and `server.go`. |
-| Incomplete | Test | 3T Check setup, cancellation, failure and crash boundaries | Missing checkpoint tests alongside `TestBoundedSubscribedAckBlocksFollowingStreamCommandUntilAttachApply`. |
-| Incomplete | Gate | 3G Publish only a consistent initial policy | Missing real resolver and filter observations under both timeout settings and standalone startup. |
+| Complete | Scope | 3A Model pending setup and gate ordinary commands | `Attach` persists `initial_policy_pending`, `requireAttachmentReady` gates ordinary commands on both APIs and `README.md` documents the handshake. |
+| Complete | Work | 3B Prepare once and use the held activation path | `prepareSubscribedAck` hands a single `preparedBulkUpdate` to `applyPreparedRules` for held activation. |
+| Complete | Test | 3T Check setup, cancellation, failure and crash boundaries | `TestInitialAckKeepsPacketHoldThroughDNSCommit` and `TestInterruptedInitialActivationRequiresReplay` pass alongside cancellation, retained-error and ordered-stream tests under race. |
+| Complete | Gate | 3G Publish only a consistent initial policy | `TestTCInitialPolicyWaitsForAck` observed the pinned kernel mode, DNS refusal, both APIs and activation at zero and bounded timeouts. `TestTCPinnedRenameKeepsOriginalLink` exercises standalone setup. |
 
 ## Phase 4 — Finish restoration on a healthy control stream
 

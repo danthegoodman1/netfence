@@ -673,6 +673,12 @@ Direction only applies to interface (TC) attachments; it is ignored for
 cgroup attachments.
 
 - Daemon attaches an eBPF filter to the target.
+- With a control plane configured, the initial declaration reports IP
+  `BLOCK_ALL` and an empty DNS `ALLOWLIST`. Until acknowledgment, DNS returns
+  `REFUSED`, early policy commands on either API fail and inspection reports
+  `initial_policy_pending` when available. Explicit detach remains available.
+  A restart before final commit converts the pending reason to
+  `protected_policy_mutation_interrupted` and requires a complete replay.
 - When `control_plane.url` is configured, the daemon sends
   `Subscribed{id, target, type, metadata}` and waits for `SubscribedAck` with
   initial config (mode, CIDRs, DNS rules). If the control plane does not respond

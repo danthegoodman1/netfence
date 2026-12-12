@@ -1545,3 +1545,23 @@ func TestDNSRollbackPersistenceFailureStopsAdmission(t *testing.T) {
 	require.ErrorIs(t, err, filter.ErrDNSAllowRollback)
 	require.ErrorContains(t, s.SetFilterMode(id, apiv1.PolicyMode_POLICY_MODE_DISABLED), "stopping")
 }
+
+func TestInterruptedInitialActivationRequiresReplay(t *testing.T) {
+	env := newRestoreEnv(t, 17448, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL)
+	env.mkPinDir(t)
+	// Crash after staging forwarding DNS and a mode write, before commit.
+	env.adopted = &fakeFilter{mode: filter.ModeDenylist}
+	row := env.server.attachments[env.id].info
+	row.PolicyDegradedReason = policyInitialPending
+	row.DnsMode = apiv1.DnsMode_DNS_MODE_DISABLED.String()
+	require.NoError(t, env.st.SaveAttachment(row))
+	require.NoError(t, env.server.Start())
+	defer env.server.Stop()
+	r, err := env.server.GetRules(context.Background(), &apiv1.GetRulesRequest{Id: env.id})
+	require.NoError(t, err)
+	require.Equal(t, policyMutationInterrupted, r.PolicyDegradedReason)
+	require.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, r.Mode)
+	require.Equal(t, apiv1.DnsMode_DNS_MODE_ALLOWLIST, r.Dns.Mode)
+	require.ErrorIs(t, env.server.SetFilterMode(env.id, apiv1.PolicyMode_POLICY_MODE_DISABLED), errPolicyDegraded)
+	require.NoError(t, env.server.ApplyRules(env.id, &apiv1.BulkUpdate{Mode: apiv1.PolicyMode_POLICY_MODE_DISABLED}))
+}

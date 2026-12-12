@@ -412,14 +412,14 @@ func TestBulkUpdateShortensSurvivingCPDeadlineWithoutRemove(t *testing.T) {
 	assert.Empty(t, allowed, "the authoritative shorter deadline must replace the incremental longer deadline")
 }
 
-// TestSubscribedAckTracksTTLs covers the applySubscribedAck entry point.
+// TestSubscribedAckTracksTTLs covers the prepared acknowledgment path.
 func TestSubscribedAckTracksTTLs(t *testing.T) {
 	server, _, id, ff, _ := newTestServerWithAttachment(t)
 	clk := newFakeClock()
 	server.now = clk.Now
 	c := NewControlPlaneClient("", server, zerolog.Nop(), nil, 0, nil)
 
-	c.applySubscribedAck(id, &apiv1.SubscribedAck{
+	prepared, err := c.prepareSubscribedAck(id, &apiv1.SubscribedAck{
 		Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST,
 		AllowCidrs: []*apiv1.CIDREntry{
 			{Cidr: "10.0.0.0/8", Ttl: durationpb.New(2 * time.Second)},
@@ -429,6 +429,8 @@ func TestSubscribedAckTracksTTLs(t *testing.T) {
 			{Cidr: "192.0.2.0/24", Ttl: durationpb.New(2 * time.Second)},
 		},
 	})
+	require.NoError(t, err)
+	require.NoError(t, server.applyPreparedRules(id, prepared))
 	assert.Equal(t, 2, registryLen(t, server, id))
 
 	clk.Advance(2 * time.Second)

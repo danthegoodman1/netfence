@@ -23,6 +23,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/danthegoodman1/netfence/pkg/filter"
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -89,6 +91,7 @@ func findModuleRoot() (string, error) {
 
 // daemonConfig is what gets rendered into the spawned daemon's config file.
 type daemonConfig struct {
+	zeroTimeout  bool
 	socket       string
 	dataDir      string
 	cpURL        string
@@ -100,6 +103,10 @@ type daemonConfig struct {
 
 func writeDaemonConfig(t *testing.T, dir string, cfg daemonConfig) string {
 	t.Helper()
+	ackTimeout := 10 * time.Second
+	if cfg.zeroTimeout {
+		ackTimeout = 0
+	}
 	content := fmt.Sprintf(`socket: %s
 data_dir: %s
 log_level: debug
@@ -113,11 +120,11 @@ control_plane:
   # The test control plane is a plaintext local listener; plaintext is an
   # explicit opt-in since 4A (fail-closed default).
   insecure: true
-  subscribe_ack_timeout: 10s
+  subscribe_ack_timeout: %s
 filter:
   bpf_pin_dir: %q
   detach_on_stop: %v
-`, cfg.socket, cfg.dataDir, cfg.portMin, cfg.portMax, cfg.cpURL, cfg.pinRoot, cfg.detachOnStop)
+`, cfg.socket, cfg.dataDir, cfg.portMin, cfg.portMax, cfg.cpURL, ackTimeout, cfg.pinRoot, cfg.detachOnStop)
 	path := filepath.Join(dir, "netfence.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	return path
@@ -716,6 +723,79 @@ func TestTCPinnedRenameKeepsOriginalLink(t *testing.T) {
 				_, statErr := os.Stat(filepath.Join(root, a.Id))
 				return err == nil && res.TotalCount == 0 && os.IsNotExist(statErr)
 			}, 3*time.Second, 20*time.Millisecond)
+		})
+	}
+}
+
+func TestTCInitialPolicyWaitsForAck(t *testing.T) {
+	requireBpffs(t)
+	bin := buildDaemonBinary(t)
+	for _, zero := range []bool{true, false} {
+		t.Run(fmt.Sprintf("zero_timeout_%t", zero), func(t *testing.T) {
+			cp, addr, _ := startCP(t)
+			const iface = "nf-ack"
+			require.NoError(t, createDummyInterface(iface))
+			defer deleteDummyInterface(iface)
+			cp.SetNoAck(iface, true)
+			dir := t.TempDir()
+			root, err := os.MkdirTemp("/sys/fs/bpf", "nf-ack-")
+			require.NoError(t, err)
+			defer os.RemoveAll(root)
+			socket := filepath.Join(dir, "s")
+			cfg := writeDaemonConfig(t, dir, daemonConfig{socket: socket, dataDir: dir, cpURL: addr, pinRoot: root, portMin: 23520, portMax: 23528, zeroTimeout: zero})
+			d := startDaemon(t, bin, cfg, socket, filepath.Join(dir, "log"))
+			defer d.term(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := d.client.Attach(ctx, &apiv1.AttachRequest{Target: &apiv1.AttachRequest_InterfaceName{InterfaceName: iface}})
+				done <- err
+			}()
+			var a *apiv1.AttachmentInfo
+			require.Eventually(t, func() bool {
+				ls, e := d.client.List(ctx, &apiv1.ListRequest{})
+				if e != nil || len(ls.Attachments) != 1 {
+					return false
+				}
+				a = ls.Attachments[0]
+				return cp.SubscribedCount(a.Id) == 1
+			}, 4*time.Second, 20*time.Millisecond)
+			if zero {
+				require.NoError(t, <-done)
+			}
+			require.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, a.Mode)
+			require.Equal(t, apiv1.DnsMode_DNS_MODE_ALLOWLIST, a.DnsMode)
+			m, err := ebpf.LoadPinnedMap(filepath.Join(root, a.Id, "policy_mode"), nil)
+			require.NoError(t, err)
+			defer m.Close()
+			var live uint8
+			require.NoError(t, m.Lookup(uint32(0), &live))
+			require.Equal(t, filter.ModeBlockAll, filter.PolicyMode(live))
+			answer, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion("pending.example.", dns.TypeA), a.DnsAddress)
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeRefused, answer.Rcode)
+			early := &apiv1.ControlCommand{Id: a.Id, Command: &apiv1.ControlCommand_SetMode{SetMode: &apiv1.SetMode{Mode: apiv1.PolicyMode_POLICY_MODE_DISABLED}}}
+			_, err = d.client.ApplyCommand(ctx, early)
+			require.Error(t, err)
+			early.CommandId = "early"
+			require.NoError(t, cp.SendCommand(a.Id, early))
+			require.Eventually(t, func() bool { return cp.CommandResult("early") != nil }, time.Second, time.Millisecond)
+			require.NotEmpty(t, cp.CommandResult("early").Error)
+			require.NoError(t, m.Lookup(uint32(0), &live))
+			require.Equal(t, filter.ModeBlockAll, filter.PolicyMode(live))
+			require.NoError(t, cp.SendCommand(a.Id, &apiv1.ControlCommand{Id: a.Id, Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{
+				Mode: apiv1.PolicyMode_POLICY_MODE_DENYLIST, Dns: &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST},
+			}}}))
+			if !zero {
+				require.NoError(t, <-done)
+			}
+			require.Eventually(t, func() bool {
+				r, e := d.client.GetRules(ctx, &apiv1.GetRulesRequest{Id: a.Id})
+				return e == nil && !r.PolicyDegraded && r.Mode == apiv1.PolicyMode_POLICY_MODE_DENYLIST && r.Dns.Mode == apiv1.DnsMode_DNS_MODE_ALLOWLIST
+			}, 2*time.Second, time.Millisecond)
+			require.NoError(t, m.Lookup(uint32(0), &live))
+			require.Equal(t, filter.ModeDenylist, filter.PolicyMode(live))
 		})
 	}
 }

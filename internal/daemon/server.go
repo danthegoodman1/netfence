@@ -193,6 +193,7 @@ const (
 	policyDegradedDNSRollback   = "dns_exact_rollback_ambiguous"
 	policyDegradedMissingDenies = "denylist_inventory_lost"
 	policyDegradedAuthoritative = "authoritative_protected_policy_failed"
+	policyInitialPending        = "initial_policy_pending"
 	policyMutationInProgress    = "protected_policy_mutation_in_progress"
 	policyMutationInterrupted   = "protected_policy_mutation_interrupted"
 	policyDegradedDenyAdd       = "incremental_deny_install_failed"
@@ -761,7 +762,11 @@ func (s *Server) Start() error {
 				candidate.PolicyDegradedReason = policyDegradedMissingDenies
 				needsPersist = true
 			}
-			interruptedJournal := state.info.PolicyDegradedReason == policyMutationInProgress
+			interruptedJournal := state.info.PolicyDegradedReason == policyMutationInProgress || state.info.PolicyDegradedReason == policyInitialPending
+			if state.info.PolicyDegradedReason == policyInitialPending {
+				// DNS staging may have saved a forwarding mode before activation.
+				candidate.DnsMode = apiv1.DnsMode_DNS_MODE_ALLOWLIST.String()
+			}
 			if interruptedJournal {
 				candidate.PolicyDegradedReason = policyMutationInterrupted
 				needsPersist = true
@@ -775,6 +780,7 @@ func (s *Server) Start() error {
 					return abortStart(fmt.Errorf("persisting restored degraded attachment %s BLOCK_ALL: %w", id, err))
 				}
 				state.info.Mode = candidate.Mode
+				state.info.DnsMode = candidate.DnsMode
 				state.info.PolicyDegradedReason = candidate.PolicyDegradedReason
 			}
 			if interruptedJournal {
@@ -1613,21 +1619,26 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 
 	dnsAddr := net.JoinHostPort(s.dnsListenIP, strconv.Itoa(port))
 
-	// Always start in DISABLED mode - the control plane provides the initial
-	// configuration via SubscribedAck
-	mode := apiv1.PolicyMode_POLICY_MODE_DISABLED
+	// Use the same client and staged policy for the row, resolver and
+	// declaration. A complete ack owns activation, even at zero timeout.
+	attachmentCP := s.cpClient.Load()
 
 	attachment := &store.Attachment{
 		ID:           id,
 		Target:       target,
 		Type:         attachType.String(),
-		Mode:         mode.String(),
+		Mode:         apiv1.PolicyMode_POLICY_MODE_DISABLED.String(),
 		DnsMode:      apiv1.DnsMode_DNS_MODE_DISABLED.String(),
 		DnsAddress:   dnsAddr,
 		Metadata:     req.Metadata,
 		AttachedAt:   time.Now(),
 		PinDir:       s.pinDirFor(id),
 		PinPathKnown: true,
+	}
+	if attachmentCP != nil {
+		attachment.Mode = apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL.String()
+		attachment.DnsMode = apiv1.DnsMode_DNS_MODE_ALLOWLIST.String()
+		attachment.PolicyDegradedReason = policyInitialPending
 	}
 	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC {
 		attachment.Direction = direction.String()
@@ -1882,14 +1893,17 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 		return nil, err
 	}
 	var proxyFunc DnsProxyFunc
-	if cpClient := s.cpClient.Load(); cpClient != nil {
-		proxyFunc = cpClient.MakeProxyFunc(id)
+	if attachmentCP != nil {
+		proxyFunc = attachmentCP.MakeProxyFunc(id)
 	}
 	dnsSink, err = s.newDNSFilterSink(id, ebpfFilter)
 	if err != nil {
 		return nil, fmt.Errorf("initializing DNS exact-tier ownership: %w", err)
 	}
 	dnsServer = NewDNSServer(id, dnsAddr, s.defaultDNSUpstream, s.logger, dnsSink, proxyFunc, dnsSink.LimitCeilings())
+	if attachmentCP != nil {
+		dnsServer.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
+	}
 	if err := s.bindDNSServer(dnsServer); err != nil {
 		return nil, fmt.Errorf("binding DNS server: %w", err)
 	}
@@ -1965,8 +1979,7 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	}
 	logEvent.Msg("attached filter")
 
-	var subscribedAck *apiv1.SubscribedAck
-	attachmentCP := s.cpClient.Load()
+	var subscribedAck *preparedBulkUpdate
 	if cpClient := attachmentCP; cpClient != nil {
 		sub := subscribedFromAttachment(attachment)
 
@@ -2018,7 +2031,7 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	registered.setupCommitted.Store(true)
 	s.mu.Unlock()
 	if subscribedAck != nil {
-		if err := attachmentCP.applySubscribedAck(id, subscribedAck); err != nil {
+		if err := s.applyPreparedRules(id, subscribedAck); err != nil {
 			if errors.Is(err, errProtectedPolicyDurablyDegraded) {
 				registered.finishSetup(true)
 				registered.reconcileMu.Unlock()
@@ -2969,7 +2982,7 @@ func (s *Server) enterPolicyDegradedAdmitted(id string, state *attachmentState, 
 	}
 	existingReason := state.info.PolicyDegradedReason
 	existingMode := state.info.Mode
-	wasDegraded := existingReason != "" && existingReason != policyMutationInProgress
+	wasDegraded := existingReason != "" && existingReason != policyMutationInProgress && existingReason != policyInitialPending
 	stableReason := reason
 	if wasDegraded {
 		// Preserve the first durable diagnosis until full authoritative recovery.
@@ -3049,7 +3062,7 @@ func (s *Server) commitAuthoritativePolicyAdmitted(id string, state *attachmentS
 		s.mu.RUnlock()
 		return fmt.Errorf("attachment changed while committing authoritative protected policy: %s", id)
 	}
-	wasDegraded := state.info.PolicyDegradedReason != "" && state.info.PolicyDegradedReason != policyMutationInProgress
+	wasDegraded := state.info.PolicyDegradedReason != "" && state.info.PolicyDegradedReason != policyMutationInProgress && state.info.PolicyDegradedReason != policyInitialPending
 	row := cloneAttachment(state.info)
 	s.mu.RUnlock()
 	row.Mode = mode.String()
