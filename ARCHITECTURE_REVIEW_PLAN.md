@@ -114,10 +114,10 @@ Before release, run `make check-docker`, `make test-docker`, `make test-docker-c
 
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 4A Install proxy dependencies before restore | Missing startup ordering and shared resolver construction in `start.go` and `server.go`. |
-| Incomplete | Work | 4B Deliver all unsent declarations on the current stream | Missing bounded dispatch, timer ownership and cancellation in `controlplane.go`. |
-| Incomplete | Test | 4T Exercise the binary and backpressured stream | Missing proxy restart and multi-batch tests beyond `TestRestoreResyncNoAckAndQueuePressureRetainFlag`. |
-| Incomplete | Gate | 4G Reconcile every responsive ID and serve PROXY | Missing 501/501 convergence and matching UDP/TCP outcomes across restart and reconnect. |
+| Complete | Work | 4A Install proxy dependencies before restore | `start.go` installs the client before `Start`. Both paths call `newAttachmentResolver`. |
+| Complete | Work | 4B Deliver all unsent declarations on the current stream | `sendLoop` sends from a bounded window of 32 after sync. `forgetPendingLocked` releases capacity and `armRestoreTimeout` handles the post-send timer. |
+| Complete | Test | 4T Exercise the binary and backpressured stream | `TestRestoreFleetConvergesOnOneStream`, `TestRestoreWindowLeavesRoomForOtherEvents` and `TestRestoreBlockedSendDoesNotStartTimeout` passed five times under race. |
+| Complete | Gate | 4G Reconcile every responsive ID and serve PROXY | The loopback peer received all 501 declarations once. `TestCgroupProxyAfterRestartAndReconnect` passed twice with the real daemon, including answers, refusals and disconnected failure. |
 
 ## Phase 5 — Serialize a complete CIDR removal
 

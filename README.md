@@ -592,7 +592,10 @@ Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative
   reconciliation. On each control-plane connection the daemon sends the
   `SyncRequest` first, then a complete `Subscribed` declaration for each
-  restored attachment still needing reconciliation. Reply with a fresh
+  restored attachment still needing reconciliation. The sender keeps up to
+  32 restore declarations outstanding and resumes as replies or timeouts
+  free slots. Ordinary event queue pressure cannot discard these declarations.
+  The response timer starts after the stream accepts the send. Reply with a fresh
   `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
   desired state. The daemon applies a delta (unchanged CIDRs are never
   removed), and clears the restore marker only after the entire ack applies.

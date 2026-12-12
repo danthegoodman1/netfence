@@ -33,6 +33,7 @@ const (
 	// ack-driven: otherwise their needsResync flag could never be cleared
 	// safely. Background restore attempts use this bounded timeout and retry
 	// on a later connection.
+	maxPendingRestores                = 32
 	defaultRestoreSubscribeAckTimeout = 5 * time.Second
 )
 
@@ -73,7 +74,8 @@ type pendingSubscription struct {
 	// Restore-only ownership. restoreEpoch scopes the attempt to one connection
 	// so disconnect cleanup cannot clobber a newer retry or a normal Attach
 	// subscription.
-	restoreEpoch uint64
+	restoreEpoch  uint64
+	restoreWindow chan struct{} // one slot held until removal under pendingAcksMu
 	// sentEpoch is the connection epoch on which this exact Subscribed was
 	// most recently dispatched. Ack claims must match it, preventing a delayed
 	// command from an older stream from consuming a newer retry. Guarded by
@@ -366,7 +368,7 @@ func (c *ControlPlaneClient) runStreamEpoch(
 ) error {
 	errCh := make(chan error, 2)
 	var workers sync.WaitGroup
-	workers.Add(4)
+	workers.Add(3)
 	go func() {
 		defer workers.Done()
 		c.sendLoop(ctx, stream, epoch, errCh)
@@ -379,14 +381,6 @@ func (c *ControlPlaneClient) runStreamEpoch(
 		defer workers.Done()
 		c.heartbeatLoop(ctx)
 	}()
-	// Restored subscriptions are scheduled only after the fresh SyncRequest
-	// above has been sent, and they run outside the liveness select. send/recv
-	// loops are already active, so a slow/missing ack never blocks ordinary
-	// commands/events or stream error detection.
-	go func() {
-		defer workers.Done()
-		c.startRestoreResyncs(ctx, epoch)
-	}()
 
 	var streamErr error
 	select {
@@ -396,9 +390,8 @@ func (c *ControlPlaneClient) runStreamEpoch(
 
 	// End restore attempts owned by this connection before returning. Their
 	// needsResync flags deliberately remain set; the next connection registers
-	// fresh exact attempts after its own SyncRequest. Cancel first so blocked
-	// Send/Recv calls unwind and a concurrently-starting scheduler cannot leave
-	// a dead-epoch entry behind. Do not CloseSend concurrently with sendLoop.
+	// fresh exact attempts after its own SyncRequest. Cancel first to unwind blocked Send/Recv.
+	// Registration checks cancellation under the same pending lock.
 	cancel()
 	c.cancelRestoreSubscriptions(epoch, fmt.Errorf("control plane disconnected"))
 	workers.Wait()
@@ -436,27 +429,45 @@ func (c *ControlPlaneClient) sendLoop(ctx context.Context, stream grpc.BidiStrea
 		}
 	}
 
+	// Required declarations never compete for space in the lossy event
+	// queue. A full window disables only the restore arm of the select.
+	candidates := c.server.restoreCandidates()
+	window := make(chan struct{}, maxPendingRestores)
 	for {
+		if len(candidates) == 0 {
+			window = nil
+		}
+		var outbound outboundEvent
 		select {
 		case <-ctx.Done():
 			return
-		case outbound := <-c.sendCh:
-			if outbound.pending != nil {
-				if !c.beginPendingSend(outbound.pending, epoch) {
-					c.logger.Debug().Str("id", outbound.pending.sub.Id).Msg("dropping stale or duplicate subscribed event")
-					continue
-				}
-			} else if outbound.epoch < epoch {
-				c.logger.Debug().Msg("dropping stale queued event superseded by sync")
+		case window <- struct{}{}:
+			candidate := candidates[0]
+			candidates = candidates[1:]
+			pending := c.registerRestore(ctx, epoch, candidate, window)
+			if pending == nil {
+				<-window
 				continue
 			}
-			if err := stream.Send(outbound.event); err != nil {
-				if outbound.pending != nil {
-					c.resetPendingSend(outbound.pending, epoch)
-				}
-				errCh <- err
-				return
+			outbound = subscriptionEvent(pending, epoch)
+		case outbound = <-c.sendCh:
+		}
+		if outbound.pending != nil {
+			if !c.beginPendingSend(outbound.pending, epoch) {
+				continue
 			}
+		} else if outbound.epoch < epoch {
+			continue
+		}
+		if err := stream.Send(outbound.event); err != nil {
+			if outbound.pending != nil {
+				c.resetPendingSend(outbound.pending, epoch)
+			}
+			errCh <- err
+			return
+		}
+		if outbound.pending != nil && outbound.pending.purpose == subscriptionPurposeRestore {
+			c.armRestoreTimeout(outbound.pending)
 		}
 	}
 }
@@ -511,6 +522,16 @@ func (c *ControlPlaneClient) hasPendingAck(id string) bool {
 	return ok
 }
 
+func subscriptionEvent(pending *pendingSubscription, epoch uint64) outboundEvent {
+	return outboundEvent{
+		event: &apiv1.DaemonEvent{
+			Event: &apiv1.DaemonEvent_Subscribed{Subscribed: pending.sub},
+		},
+		pending: pending,
+		epoch:   epoch,
+	}
+}
+
 // publishPendingSubscription makes the pending-map entry and its initial queue
 // item visible atomically with respect to sendLoop snapshots/beginPendingSend.
 // Holding pendingAcksMu across the non-blocking enqueue means sendLoop can
@@ -527,13 +548,7 @@ func (c *ControlPlaneClient) publishPendingSubscription(pending *pendingSubscrip
 		return errSubscriptionAlreadyPending
 	}
 	c.pendingAcks[pending.sub.Id] = pending
-	outbound := outboundEvent{
-		event: &apiv1.DaemonEvent{
-			Event: &apiv1.DaemonEvent_Subscribed{Subscribed: pending.sub},
-		},
-		pending: pending,
-		epoch:   c.sendEpoch.Load(),
-	}
+	outbound := subscriptionEvent(pending, c.sendEpoch.Load())
 	select {
 	case c.sendCh <- outbound:
 		return nil
@@ -543,16 +558,25 @@ func (c *ControlPlaneClient) publishPendingSubscription(pending *pendingSubscrip
 	}
 }
 
+// The caller owns pendingAcksMu and has checked exact ownership. Removal
+// returns a restore slot exactly once, including immediate acks racing Send.
+func (c *ControlPlaneClient) forgetPendingLocked(p *pendingSubscription) {
+	delete(c.pendingAcks, p.sub.Id)
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	if p.restoreWindow != nil {
+		<-p.restoreWindow
+	}
+}
+
 // takePendingSubscription atomically claims the only ack that may apply to an
 // attachment ID. A late/duplicate ack finds no entry and is ignored.
 func (c *ControlPlaneClient) takePendingSubscription(id string) *pendingSubscription {
 	c.pendingAcksMu.Lock()
 	pending := c.pendingAcks[id]
 	if pending != nil {
-		delete(c.pendingAcks, id)
-		if pending.timer != nil {
-			pending.timer.Stop()
-		}
+		c.forgetPendingLocked(pending)
 	}
 	c.pendingAcksMu.Unlock()
 	return pending
@@ -568,10 +592,7 @@ func (c *ControlPlaneClient) takePendingSubscriptionForEpoch(id string, epoch ui
 		c.pendingAcksMu.Unlock()
 		return nil
 	}
-	delete(c.pendingAcks, id)
-	if pending.timer != nil {
-		pending.timer.Stop()
-	}
+	c.forgetPendingLocked(pending)
 	c.pendingAcksMu.Unlock()
 	return pending
 }
@@ -587,10 +608,7 @@ func (c *ControlPlaneClient) removePendingSubscription(expected *pendingSubscrip
 	if c.pendingAcks[expected.sub.Id] != expected {
 		return false
 	}
-	delete(c.pendingAcks, expected.sub.Id)
-	if expected.timer != nil {
-		expected.timer.Stop()
-	}
+	c.forgetPendingLocked(expected)
 	return true
 }
 
@@ -618,14 +636,11 @@ func (c *ControlPlaneClient) cancelSubscription(id string, err error) {
 func (c *ControlPlaneClient) cancelRestoreSubscriptions(epoch uint64, err error) {
 	var canceled []*pendingSubscription
 	c.pendingAcksMu.Lock()
-	for id, pending := range c.pendingAcks {
+	for _, pending := range c.pendingAcks {
 		if pending.purpose != subscriptionPurposeRestore || pending.restoreEpoch != epoch {
 			continue
 		}
-		delete(c.pendingAcks, id)
-		if pending.timer != nil {
-			pending.timer.Stop()
-		}
+		c.forgetPendingLocked(pending)
 		canceled = append(canceled, pending)
 	}
 	c.pendingAcksMu.Unlock()
@@ -649,11 +664,8 @@ func (c *ControlPlaneClient) stopAdmission(err error) {
 
 	var pending []*pendingSubscription
 	c.pendingAcksMu.Lock()
-	for id, subscription := range c.pendingAcks {
-		delete(c.pendingAcks, id)
-		if subscription.timer != nil {
-			subscription.timer.Stop()
-		}
+	for _, subscription := range c.pendingAcks {
+		c.forgetPendingLocked(subscription)
 		pending = append(pending, subscription)
 	}
 	c.pendingAcksMu.Unlock()
@@ -669,56 +681,44 @@ func (c *ControlPlaneClient) restoreSubscribeAckTimeout() time.Duration {
 	return defaultRestoreSubscribeAckTimeout
 }
 
-// startRestoreResyncs registers one bounded background handshake for each
-// exact restored attachment still flagged. It never waits for acks itself;
-// recvLoop applies them, while timers/disconnect merely invalidate attempts
-// and leave needsResync set for a later connection.
-func (c *ControlPlaneClient) startRestoreResyncs(ctx context.Context, epoch uint64) {
-	timeout := c.restoreSubscribeAckTimeout()
-	for _, candidate := range c.server.GetRestoreResyncSubscriptions() {
-		if ctx.Err() != nil {
-			return
-		}
-		if candidate.sub == nil || !c.server.restoreResyncStillNeeded(candidate.sub.Id, candidate.state) {
-			continue
-		}
-
-		pending := &pendingSubscription{
-			sub:          candidate.sub,
-			purpose:      subscriptionPurposeRestore,
-			state:        candidate.state,
-			restoreEpoch: epoch,
-		}
-		if err := c.publishPendingSubscription(pending); err != nil {
-			if errors.Is(err, errSubscriptionAlreadyPending) {
-				c.logger.Debug().Str("id", candidate.sub.Id).Msg("restore resync already pending; skipping duplicate")
-			} else {
-				c.logger.Warn().Err(err).Str("id", candidate.sub.Id).
-					Msg("could not queue restored attachment resync; will retry after reconnect")
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			c.removePendingSubscription(pending)
-			return
-		}
-
-		// Arm the background timeout only while this exact entry is current.
-		timer := time.AfterFunc(timeout, func() {
-			if c.removePendingSubscription(pending) {
-				c.logger.Warn().Str("id", pending.sub.Id).Dur("timeout", timeout).
-					Msg("timeout waiting for restored attachment subscribed ack; will retry after reconnect")
-			}
-		})
-		c.pendingAcksMu.Lock()
-		if c.pendingAcks[pending.sub.Id] == pending {
-			pending.timer = timer
-		} else {
-			timer.Stop()
-		}
-		c.pendingAcksMu.Unlock()
-
+// The sender owns a window slot before registration. If registration
+// fails, the caller returns it. There is only one attempt per ID per epoch.
+func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, candidate restoreCandidate, window chan struct{}) *pendingSubscription {
+	sub := c.server.restoreDeclaration(candidate)
+	if sub == nil {
+		return nil
 	}
+	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window}
+	c.pendingAcksMu.Lock()
+	if ctx.Err() != nil || c.admissionStopped.Load() || c.pendingAcks[sub.Id] != nil {
+		c.pendingAcksMu.Unlock()
+		return nil
+	}
+	c.pendingAcks[sub.Id] = pending
+	c.pendingAcksMu.Unlock()
+	// Close the gap between inspecting the attachment and publishing its
+	// pending entry. Later detaches cancel the entry by identity.
+	if !c.server.restoreResyncStillNeeded(sub.Id, candidate.state) {
+		c.removePendingSubscription(pending)
+		// The slot has been returned. beginPendingSend rejects this token.
+	}
+	return pending
+}
+
+// A slow Send cannot consume the peer's response budget. An ack may
+// already have claimed this exact attempt by the time Send returns.
+func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
+	c.pendingAcksMu.Lock()
+	defer c.pendingAcksMu.Unlock()
+	if c.pendingAcks[pending.sub.Id] != pending {
+		return
+	}
+	timeout := c.restoreSubscribeAckTimeout()
+	pending.timer = time.AfterFunc(timeout, func() {
+		if c.removePendingSubscription(pending) {
+			c.logger.Warn().Str("id", pending.sub.Id).Dur("timeout", timeout).Msg("timeout waiting for restored attachment subscribed ack; will retry after reconnect")
+		}
+	})
 }
 
 func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.DaemonEvent, apiv1.ControlCommand], epoch uint64, errCh chan<- error) {

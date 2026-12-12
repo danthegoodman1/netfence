@@ -240,8 +240,13 @@ func connect4ProgCount(t *testing.T, cgroupPath string) int {
 // daemon process boundary). Returns the CP, its address, and a stopper.
 func startCP(t *testing.T) (*testControlPlane, string, func()) {
 	t.Helper()
+	return startCPAt(t, "127.0.0.1:0")
+}
+
+func startCPAt(t *testing.T, address string) (*testControlPlane, string, func()) {
+	t.Helper()
 	cp := newTestControlPlane()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := net.Listen("tcp", address)
 	require.NoError(t, err)
 	// Permit the daemon's keepalive ping cadence (the documented CP-side
 	// contract): the default gRPC enforcement policy (5min) would GOAWAY
@@ -798,4 +803,61 @@ func TestTCInitialPolicyWaitsForAck(t *testing.T) {
 			require.Equal(t, filter.ModeDenylist, filter.PolicyMode(live))
 		})
 	}
+}
+
+func TestCgroupProxyAfterRestartAndReconnect(t *testing.T) {
+	requireBpffs(t)
+	bin := buildDaemonBinary(t)
+	cp, addr, stop := startCP(t)
+	dir := t.TempDir()
+	cg, cleanup := setupTestCgroup(t, "nf-proxy")
+	defer cleanup()
+	root, err := os.MkdirTemp("/sys/fs/bpf", "nf-proxy-")
+	require.NoError(t, err)
+	defer os.RemoveAll(root)
+	socket, logs := filepath.Join(dir, "s"), filepath.Join(dir, "log")
+	cfg := writeDaemonConfig(t, dir, daemonConfig{socket: socket, dataDir: dir, cpURL: addr, pinRoot: root, portMin: 23530, portMax: 23538})
+	configure := func(cp *testControlPlane) {
+		cp.SetConfig(cg, &apiv1.SubscribedAck{Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST, Dns: &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_PROXY}})
+		cp.SetDnsResponse("app.example.", &dnsResponse{Allow: true, AddToFilter: true, IPs: []string{"192.0.2.1"}, TTLSeconds: 60})
+		cp.SetDnsResponse("blocked.example.", &dnsResponse{Allow: false})
+	}
+	configure(cp)
+	d := startDaemon(t, bin, cfg, socket, logs)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, err := d.client.Attach(ctx, &apiv1.AttachRequest{Target: &apiv1.AttachRequest_CgroupPath{CgroupPath: cg}})
+	require.NoError(t, err)
+	check := func() {
+		t.Helper()
+		for _, network := range []string{"udp", "tcp"} {
+			client := &dns.Client{Net: network}
+			reply, _, err := client.Exchange(new(dns.Msg).SetQuestion("app.example.", dns.TypeA), a.DnsAddress)
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+			require.Len(t, reply.Answer, 1)
+			require.Equal(t, "192.0.2.1", reply.Answer[0].(*dns.A).A.String())
+			reply, _, err = client.Exchange(new(dns.Msg).SetQuestion("blocked.example.", dns.TypeA), a.DnsAddress)
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeRefused, reply.Rcode)
+		}
+	}
+	check()
+	d.term(t)
+	d = startDaemon(t, bin, cfg, socket, logs)
+	defer d.term(t)
+	require.Eventually(t, func() bool {
+		r, e := d.client.GetRules(ctx, &apiv1.GetRulesRequest{Id: a.Id})
+		return e == nil && r.Dns.Mode == apiv1.DnsMode_DNS_MODE_PROXY && cp.SubscribedCount(a.Id) >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+	check()
+	stop()
+	require.Eventually(t, func() bool {
+		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion("app.example.", dns.TypeA), a.DnsAddress)
+		return err == nil && reply.Rcode == dns.RcodeServerFailure
+	}, 5*time.Second, 20*time.Millisecond)
+	next, _, _ := startCPAt(t, addr)
+	configure(next)
+	require.Eventually(t, func() bool { return next.HasStream(a.Id) }, 10*time.Second, 20*time.Millisecond)
+	check()
 }

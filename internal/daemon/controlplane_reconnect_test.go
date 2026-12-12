@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/danthegoodman1/netfence/internal/store"
 	"github.com/danthegoodman1/netfence/pkg/filter"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
@@ -484,7 +485,7 @@ func (s *blockingEpochStream) closeSnapshot() (calls int, raced bool) {
 
 // Stream cancellation, not CloseSend, must release blocked transport calls.
 // runStreamEpoch cannot return until both Send and Recv have observed that
-// cancellation and all four epoch workers have joined.
+// cancellation and all epoch workers have joined.
 func TestRunStreamEpochCancelsBlockedSendAndJoinsWithoutCloseSend(t *testing.T) {
 	server, _, id, _, _ := newTestServerWithAttachment(t)
 	client := NewControlPlaneClient("", server, zerolog.Nop(), nil, time.Second, nil)
@@ -588,13 +589,11 @@ func TestRestoreRetryIgnoresDelayedAckFromOlderEpoch(t *testing.T) {
 	server.mu.Unlock()
 	client := NewControlPlaneClient("", server, zerolog.Nop(), nil, time.Second, nil)
 
-	client.startRestoreResyncs(context.Background(), 1)
-	first := pendingSubscriptionFor(t, client, id)
+	first := registerTestRestore(t, client, 1)
 	require.True(t, client.beginPendingSend(first, 1))
 	client.cancelRestoreSubscriptions(1, errors.New("epoch 1 disconnected"))
 
-	client.startRestoreResyncs(context.Background(), 2)
-	second := pendingSubscriptionFor(t, client, id)
+	second := registerTestRestore(t, client, 2)
 	require.NotSame(t, first, second)
 	require.True(t, client.beginPendingSend(second, 2))
 
@@ -636,4 +635,90 @@ func TestRestoreSubscribedFollowsFreshSync(t *testing.T) {
 
 	cancel()
 	waitDone(t, done, "connect did not join all epoch workers after cancellation")
+}
+
+func restoreFleet(t *testing.T, n int) *Server {
+	t.Helper()
+	s, _, original, _, _ := newTestServerWithAttachment(t)
+	delete(s.attachments, original)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("restore-%03d", i)
+		s.attachments[id] = &attachmentState{
+			info:   &store.Attachment{ID: id, Target: id, Type: apiv1.AttachmentType_ATTACHMENT_TYPE_TC.String(), Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST.String(), DnsMode: apiv1.DnsMode_DNS_MODE_ALLOWLIST.String()},
+			filter: &fakeFilter{mode: filter.ModeAllowlist}, ttls: newTTLRegistry(), needsResync: true,
+		}
+	}
+	return s
+}
+
+func TestRestoreFleetConvergesOnOneStream(t *testing.T) {
+	const n = 501
+	s := restoreFleet(t, n)
+	cp := &testControlPlane{ackSubscribed: true}
+	c := newReconnectTestClient(t, startTestControlPlane(t, cp), s, 10*time.Second)
+	for i := 0; i < cap(c.sendCh); i++ {
+		require.True(t, c.enqueue(staleHeartbeat()))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startConnect(c, ctx)
+	defer func() { cancel(); waitDone(t, done, "restore connection did not stop") }()
+	require.Eventually(t, func() bool { return len(s.restoreCandidates()) == 0 }, 15*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, cp.connCount())
+	require.Empty(t, c.snapshotPendingSubscriptions())
+	events := cp.conn(0).snapshot()
+	require.NotEmpty(t, events)
+	require.NotNil(t, events[0].GetSync())
+	seen := make(map[string]bool)
+	for _, event := range events {
+		if sub := event.GetSubscribed(); sub != nil {
+			require.False(t, seen[sub.Id])
+			seen[sub.Id] = true
+		}
+	}
+	require.Len(t, seen, n)
+}
+
+func TestRestoreWindowLeavesRoomForOtherEvents(t *testing.T) {
+	s := restoreFleet(t, maxPendingRestores+1)
+	c := NewControlPlaneClient("", s, zerolog.Nop(), nil, time.Minute, nil)
+	c.sendEpoch.Store(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &scriptedBidiClient{ctx: ctx}
+	done := make(chan struct{})
+	go func() { defer close(done); c.sendLoop(ctx, stream, 1, make(chan error, 1)) }()
+	defer func() {
+		cancel()
+		waitDone(t, done, "sender did not stop")
+		c.cancelRestoreSubscriptions(1, errors.New("test cleanup"))
+	}()
+	require.Eventually(t, func() bool { return len(stream.snapshot()) == maxPendingRestores }, time.Second, time.Millisecond)
+	require.Len(t, c.snapshotPendingSubscriptions(), maxPendingRestores)
+	c.SendUnsubscribed(&apiv1.Unsubscribed{Id: "ordinary"})
+	require.Eventually(t, func() bool { return len(stream.snapshot()) == maxPendingRestores+1 }, time.Second, time.Millisecond)
+	events := stream.snapshot()
+	require.Equal(t, "ordinary", events[maxPendingRestores].GetUnsubscribed().Id)
+	c.cancelSubscription(events[0].GetSubscribed().Id, errors.New("removed"))
+	require.Eventually(t, func() bool { return len(stream.snapshot()) == maxPendingRestores+2 }, time.Second, time.Millisecond)
+	require.Len(t, c.snapshotPendingSubscriptions(), maxPendingRestores)
+}
+
+func TestRestoreBlockedSendDoesNotStartTimeout(t *testing.T) {
+	s := restoreFleet(t, 2)
+	c := NewControlPlaneClient("", s, zerolog.Nop(), nil, time.Millisecond, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &blockingEpochStream{ctx: ctx, sendEntered: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = c.runStreamEpoch(ctx, cancel, stream, 1) }()
+	waitDone(t, stream.sendEntered, "sender did not start")
+	c.pendingAcksMu.Lock()
+	for _, pending := range c.pendingAcks {
+		assert.Nil(t, pending.timer)
+	}
+	c.pendingAcksMu.Unlock()
+	require.Len(t, c.snapshotPendingSubscriptions(), 1)
+	cancel()
+	waitDone(t, done, "stream did not stop")
+	require.Empty(t, c.snapshotPendingSubscriptions())
+	require.Len(t, s.restoreCandidates(), 2)
 }

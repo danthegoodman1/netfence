@@ -83,14 +83,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := server.Start(); err != nil {
-		return err
-	}
-	defer server.Stop()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+	// Restored listeners capture their proxy callback during Start.
+	// Resolve and install the client first, but only run it on a ready server.
+	var cpClient *daemon.ControlPlaneClient
 	if cfg.ControlPlane.URL != "" {
 		// Resolve TLS/mTLS/token credentials once at startup so cert/key/CA
 		// problems fail the start with a clear error instead of surfacing on
@@ -104,9 +99,20 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if cfg.ControlPlane.Insecure && cfg.ControlPlane.AuthToken != "" {
 			logger.Warn().Msg("control_plane.auth_token is set with control_plane.insecure: true — the bearer token will be sent over an unencrypted connection")
 		}
-		cpClient := daemon.NewControlPlaneClient(cfg.ControlPlane.URL, server, logger, cfg.Metadata, cfg.ControlPlane.SubscribeAckTimeout, creds)
+		cpClient = daemon.NewControlPlaneClient(cfg.ControlPlane.URL, server, logger, cfg.Metadata, cfg.ControlPlane.SubscribeAckTimeout, creds)
 		cpClient.SetTransportTuning(cfg.ControlPlane.KeepaliveTime, cfg.ControlPlane.KeepaliveTimeout, cfg.ControlPlane.ReconnectBackoffMax)
 		server.SetControlPlaneClient(cpClient)
+	}
+
+	if err := server.Start(); err != nil {
+		return err
+	}
+	defer server.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if cpClient != nil {
 		go cpClient.Run(ctx)
 	}
 

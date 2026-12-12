@@ -624,6 +624,20 @@ func (s *Server) resetWatcher() {
 	s.stopWatcher = watcher.Stop
 }
 
+// Fresh and restored listeners must have the same proxy wiring. Only an
+// explicitly disabled resolver forwards before receiving authoritative rules.
+func (s *Server) newAttachmentResolver(id, address string, sink *dnsFilterSink, cp *ControlPlaneClient, mode apiv1.DnsMode) *DNSServer {
+	var proxy DnsProxyFunc
+	if cp != nil {
+		proxy = cp.MakeProxyFunc(id)
+	}
+	resolver := NewDNSServer(id, address, s.defaultDNSUpstream, s.logger, sink, proxy, sink.LimitCeilings())
+	if mode != apiv1.DnsMode_DNS_MODE_DISABLED {
+		resolver.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
+	}
+	return resolver
+}
+
 func (s *Server) SetControlPlaneClient(cp *ControlPlaneClient) {
 	s.cpClient.Store(cp)
 }
@@ -808,20 +822,7 @@ func (s *Server) Start() error {
 				return abortStart(fmt.Errorf("configuring restored resolver isolation for %s: %w", id, err))
 			}
 		}
-		var proxyFunc DnsProxyFunc
-		if cpClient := s.cpClient.Load(); cpClient != nil {
-			proxyFunc = cpClient.MakeProxyFunc(id)
-		}
-		dnsServer := NewDNSServer(id, canonicalDNSAddress, s.defaultDNSUpstream, s.logger,
-			dnsSink, proxyFunc, dnsSink.LimitCeilings())
-		// Domain rules and per-attachment upstream overrides are authoritative
-		// CP state and are not persisted. Restoring ALLOWLIST/DENYLIST/PROXY as
-		// constructor-default DISABLED would forward everything during an
-		// outage. Preserve explicit DISABLED, but hold every filtering mode in
-		// an empty ALLOWLIST (REFUSED) until the full SubscribedAck arrives.
-		if persistedDNSMode := parseDnsMode(state.info.DnsMode); persistedDNSMode != apiv1.DnsMode_DNS_MODE_DISABLED {
-			dnsServer.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
-		}
+		dnsServer := s.newAttachmentResolver(id, canonicalDNSAddress, dnsSink, s.cpClient.Load(), parseDnsMode(state.info.DnsMode))
 		resource.dns = dnsServer
 		if setupErr == nil {
 			setupErr = s.bindDNSServer(dnsServer)
@@ -1892,18 +1893,11 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 	if err := s.validateTargetIdentity(attachType, target, expectedIdentity); err != nil {
 		return nil, err
 	}
-	var proxyFunc DnsProxyFunc
-	if attachmentCP != nil {
-		proxyFunc = attachmentCP.MakeProxyFunc(id)
-	}
 	dnsSink, err = s.newDNSFilterSink(id, ebpfFilter)
 	if err != nil {
 		return nil, fmt.Errorf("initializing DNS exact-tier ownership: %w", err)
 	}
-	dnsServer = NewDNSServer(id, dnsAddr, s.defaultDNSUpstream, s.logger, dnsSink, proxyFunc, dnsSink.LimitCeilings())
-	if attachmentCP != nil {
-		dnsServer.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
-	}
+	dnsServer = s.newAttachmentResolver(id, dnsAddr, dnsSink, attachmentCP, parseDnsMode(attachment.DnsMode))
 	if err := s.bindDNSServer(dnsServer); err != nil {
 		return nil, fmt.Errorf("binding DNS server: %w", err)
 	}
@@ -2335,36 +2329,35 @@ func (s *Server) GetSyncAttachments() []*apiv1.Attachment {
 	return attachments
 }
 
-// restoreResyncSubscription binds a complete Subscribed snapshot to the exact
-// restored attachmentState it represents. The pointer is an ownership token:
-// success may clear needsResync only while that same state is still registered.
-type restoreResyncSubscription struct {
+// Snapshot identities once per connection. Copy metadata and build the
+// declaration only when the sender has room and the exact state is still live.
+type restoreCandidate struct {
+	id    string
 	state *attachmentState
-	sub   *apiv1.Subscribed
 }
 
-// GetRestoreResyncSubscriptions snapshots the restored attachments that still
-// need authoritative control-plane state. It performs no mutation and is safe
-// when no control plane is configured: the flags simply remain set while the
-// kernel continues enforcing the restored last-known policy.
-func (s *Server) GetRestoreResyncSubscriptions() []restoreResyncSubscription {
+func (s *Server) restoreCandidates() []restoreCandidate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	resyncs := make([]restoreResyncSubscription, 0)
-	if s.stopping {
-		return resyncs
-	}
-	for _, state := range s.attachments {
-		if state.cleanupNeeded || state.mutationsClosed || !state.needsResync {
-			continue
+	var candidates []restoreCandidate
+	if !s.stopping {
+		for id, state := range s.attachments {
+			if state.needsResync && !state.cleanupNeeded && !state.mutationsClosed {
+				candidates = append(candidates, restoreCandidate{id: id, state: state})
+			}
 		}
-		resyncs = append(resyncs, restoreResyncSubscription{
-			state: state,
-			sub:   subscribedFromAttachment(state.info),
-		})
 	}
-	return resyncs
+	return candidates
+}
+
+func (s *Server) restoreDeclaration(candidate restoreCandidate) *apiv1.Subscribed {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := s.attachments[candidate.id]
+	if s.stopping || state == nil || state != candidate.state || state.cleanupNeeded || state.mutationsClosed || !state.needsResync {
+		return nil
+	}
+	return subscribedFromAttachment(state.info)
 }
 
 func (s *Server) getAttachmentState(id string) *attachmentState {
