@@ -30,6 +30,6 @@ func TestMappedCIDROwnershipSurvivesBulkRemovalExpiryAndAdoption(t *testing.T) {
 	adopted := newTTLRegistry()
 	require.NoError(t, adopted.seedAdopted([]*net.IPNet{v4, v6}, nil))
 	require.Len(t, adopted.snapshotRules(), 2)
-	require.NoError(t, adopted.remove(nil, v6, listAllow))
+	require.NoError(t, adopted.remove(nil, ttlKey{cidr: filter.CIDRString(v6), list: listAllow}))
 	require.Equal(t, "192.0.2.1/32", adopted.snapshotRules()[0].cidr)
 }

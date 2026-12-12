@@ -460,14 +460,10 @@ func (r *ttlRegistry) protectedStatsWarningAllowed(now time.Time) bool {
 
 // remove drops CP ownership, preserving a system alias. Failure retains prior
 // CP exactly; unlike clear/expiry/system teardown it creates no janitor retry.
-func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
-		return err
-	}
+func (r *ttlRegistry) remove(f filter.Filter, key ttlKey) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := ttlKey{cidr: filter.CIDRString(cidr), list: list}
 	entry, ok := r.entries[key]
 	if !ok {
 		return nil
@@ -485,10 +481,10 @@ func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) er
 	// Explicit remove is the one owner-removal path whose failure retains
 	// prior CP ownership exactly. Clear, expiry, and removeSystem commit lost
 	// ownership and use a source-less retry instead.
-	if err := removeProtectedRule(f, cidr, list); err != nil {
+	if err := removeProtectedRule(f, entry.cidr, key.list); err != nil {
 		return err
 	}
-	r.decrementProtectedCurrentLocked(entry.cidr, list)
+	r.decrementProtectedCurrentLocked(entry.cidr, key.list)
 	delete(r.entries, key)
 	return nil
 }
@@ -496,13 +492,13 @@ func (r *ttlRegistry) remove(f filter.Filter, cidr *net.IPNet, list ruleList) er
 // needsPhysicalRemove reports whether remove will issue a map syscall. A
 // missing entry, a system-owned alias, or bookkeeping that never reached the
 // filter is an exact physical no-op and must not churn the crash journal.
-func (r *ttlRegistry) needsPhysicalRemove(cidr *net.IPNet, list ruleList) bool {
+func (r *ttlRegistry) needsPhysicalRemove(key ttlKey) bool {
 	if r == nil {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entry, ok := r.entries[ttlKey{cidr: filter.CIDRString(cidr), list: list}]
+	entry, ok := r.entries[key]
 	return ok && !entry.system && entry.registryPresent
 }
 

@@ -3128,10 +3128,29 @@ func (s *Server) DenyCIDR(id string, cidr *net.IPNet, ttl time.Duration) error {
 }
 
 func (s *Server) RemoveAllowedCIDR(id string, cidr *net.IPNet) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
+	return s.RemoveCIDRRule(id, cidr, apiv1.RuleList_RULE_LIST_ALLOW)
+}
+
+func (s *Server) RemoveDeniedCIDR(id string, cidr *net.IPNet) error {
+	return s.RemoveCIDRRule(id, cidr, apiv1.RuleList_RULE_LIST_DENY)
+}
+
+func (s *Server) RemoveCIDRRule(id string, cidr *net.IPNet, list apiv1.RuleList) error {
+	if err := validateRuleList(list); err != nil {
 		return err
 	}
-	state, ebpfFilter, reg, done, err := s.filterAndRegistry(id)
+	prefix, err := filter.CIDRPrefix(cidr)
+	if err != nil {
+		return err
+	}
+	return s.removeCIDRFromLists(id, prefix.String(), list)
+}
+
+// The caller has validated the selector and canonicalized the prefix.
+// BOTH and legacy UNSPECIFIED remove allow first and keep the same mutation
+// lease through deny removal. An allow failure can close policy admission.
+func (s *Server) removeCIDRFromLists(id, prefix string, list apiv1.RuleList) error {
+	state, f, reg, done, err := s.filterAndRegistry(id)
 	if err != nil {
 		return err
 	}
@@ -3139,68 +3158,32 @@ func (s *Server) RemoveAllowedCIDR(id string, cidr *net.IPNet) error {
 	if err := s.requirePolicyNotDegraded(id, state); err != nil {
 		return err
 	}
+	if list != apiv1.RuleList_RULE_LIST_DENY {
+		if err := s.removeAllowAdmitted(id, state, ttlKey{cidr: prefix, list: listAllow}); err != nil {
+			return fmt.Errorf("removing from allowlist: %w", err)
+		}
+	}
+	if list != apiv1.RuleList_RULE_LIST_ALLOW {
+		if err := reg.remove(f, ttlKey{cidr: prefix, list: listDeny}); err != nil {
+			return fmt.Errorf("removing from denylist: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) removeAllowAdmitted(id string, state *attachmentState, key ttlKey) error {
 	journaled := false
-	if reg.needsPhysicalRemove(cidr, listAllow) {
-		journaled, err = s.beginProtectedMutationJournalAdmitted(
-			id, state, policyDegradedAllowRemove, "removing protected allow rule")
+	if state.ttls.needsPhysicalRemove(key) {
+		var err error
+		journaled, err = s.beginProtectedMutationJournalAdmitted(id, state, policyDegradedAllowRemove, "removing protected allow rule")
 		if err != nil {
 			return err
 		}
 	}
-	if err := reg.remove(ebpfFilter, cidr, listAllow); err != nil {
+	if err := state.ttls.remove(state.filter, key); err != nil {
 		return errors.Join(err, s.enterPolicyDegradedAdmitted(id, state, policyDegradedAllowRemove, err))
 	}
 	return s.finishProtectedMutationJournalAdmitted(id, state, journaled, policyDegradedAllowRemove, "removing protected allow rule")
-}
-
-func (s *Server) RemoveDeniedCIDR(id string, cidr *net.IPNet) error {
-	if _, err := filter.CIDRPrefix(cidr); err != nil {
-		return err
-	}
-	state, ebpfFilter, reg, done, err := s.filterAndRegistry(id)
-	if err != nil {
-		return err
-	}
-	defer done()
-	if err := s.requirePolicyNotDegraded(id, state); err != nil {
-		return err
-	}
-	return reg.remove(ebpfFilter, cidr, listDeny)
-}
-
-// RemoveCIDRRule implements the shared control-plane/local remove selector.
-// UNSPECIFIED is intentionally the historical both-list operation. Selector
-// validation happens before the first attachment mutation so unknown enum
-// values are exact no-ops. The legacy both-list operation retains its
-// allow-then-deny ordering and reports every attempted removal.
-func (s *Server) RemoveCIDRRule(id string, cidr *net.IPNet, list apiv1.RuleList) error {
-	if cidr == nil {
-		return fmt.Errorf("CIDR is required")
-	}
-	switch list {
-	case apiv1.RuleList_RULE_LIST_ALLOW:
-		if err := s.RemoveAllowedCIDR(id, cidr); err != nil {
-			return fmt.Errorf("removing from allowlist: %w", err)
-		}
-		return nil
-	case apiv1.RuleList_RULE_LIST_DENY:
-		if err := s.RemoveDeniedCIDR(id, cidr); err != nil {
-			return fmt.Errorf("removing from denylist: %w", err)
-		}
-		return nil
-	case apiv1.RuleList_RULE_LIST_UNSPECIFIED, apiv1.RuleList_RULE_LIST_BOTH:
-		allowErr := s.RemoveAllowedCIDR(id, cidr)
-		if allowErr != nil {
-			allowErr = fmt.Errorf("removing from allowlist: %w", allowErr)
-		}
-		denyErr := s.RemoveDeniedCIDR(id, cidr)
-		if denyErr != nil {
-			denyErr = fmt.Errorf("removing from denylist: %w", denyErr)
-		}
-		return errors.Join(allowErr, denyErr)
-	default:
-		return fmt.Errorf("invalid CIDR rule list: %d", list)
-	}
 }
 
 // ReconcileCIDRs applies one complete protected policy projection. The filter

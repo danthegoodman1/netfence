@@ -135,9 +135,9 @@ Before release, run `make check-docker`, `make test-docker`, `make test-docker-c
 
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 5A Use one lease for all selected lists | Missing shared admitted removal helpers in `server.go`. |
-| Incomplete | Test | 5T Cover interleavings, selectors and failure semantics | Missing deterministic regressions alongside `TestLocalCIDRCanonicalTTLSelectorAndInspection`. |
-| Incomplete | Gate | 5G Preserve legal command order | Missing race-enabled registry, inspection and filter comparisons for both transports. |
+| Complete | Scope | 5A Use one lease for all selected lists | `removeCIDRFromLists` uses one admitted attachment, one canonical prefix, and the registry’s stored CIDR for both removals. |
+| Complete | Test | 5T Cover interleavings, selectors and failure semantics | `TestBothListRemovalSerializesWithBulkAndInspection` pauses after allow removal with both selectors and swaps local and stream roles. `TestBothListRemovalStopsAtDegradedAllow` verifies the error path. |
+| Complete | Gate | 5G Preserve legal command order | Docker daemon race tests passed. Each command acquired one lease. Inspection saw zero or two entries and both registry and filter finished with two. |
 
 ## Phase 6 — Reduce maintenance work under the mutation lock
 

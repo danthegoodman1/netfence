@@ -94,10 +94,10 @@ func TestProtectedCurrentCountersTrackPhysicalTransitionsAndFailures(t *testing.
 	assertProtectedCurrent(t, reg, 1, 1, 1, 1)
 
 	ff.removeDenyErr = errors.New("injected remove failure")
-	require.Error(t, reg.remove(ff, deny4, listDeny))
+	require.Error(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(deny4), list: listDeny}))
 	assertProtectedCurrent(t, reg, 1, 1, 1, 1)
 	ff.removeDenyErr = nil
-	require.NoError(t, reg.remove(ff, deny4, listDeny))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(deny4), list: listDeny}))
 	assertProtectedCurrent(t, reg, 1, 1, 0, 1)
 
 	ff.removeAllowErr = errors.New("injected clear failure")
@@ -184,11 +184,11 @@ func TestSystemOwnedDNSBootstrapSurvivesAuthoritativeStateTTLRemoveAndClear(t *t
 
 	require.NoError(t, reg.addSystem(ff, bootstrap, listAllow))
 	require.NoError(t, reg.addCP(ff, bootstrap, listAllow, time.Second, clock.Now()))
-	require.NoError(t, reg.remove(ff, bootstrap, listAllow))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(bootstrap), list: listAllow}))
 
 	clock.Advance(time.Hour)
 	assert.Empty(t, reg.expire(ff, clock.Now()))
-	require.NoError(t, reg.remove(ff, bootstrap, listAllow))
+	require.NoError(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(bootstrap), list: listAllow}))
 	_, allowed, _, _ := ff.snapshot()
 	assert.Equal(t, []string{testDNSBootstrapCIDR}, allowed)
 	removed, _ := ff.removeCalls()

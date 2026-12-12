@@ -75,9 +75,9 @@ func (s *Server) preparePolicyCommand(cmd *apiv1.ControlCommand) (*preparedPolic
 		if err != nil {
 			return nil, invalidPolicyCommandf("parsing remove CIDR %q: %v", value.RemoveCidr, err)
 		}
-		list := cmd.RemoveCidrList
+		prefix, list := filter.CIDRString(cidr), cmd.RemoveCidrList
 		prepared.apply = func(server *Server) error {
-			return server.RemoveCIDRRule(cmd.Id, cidr, list)
+			return server.removeCIDRFromLists(cmd.Id, prefix, list)
 		}
 
 	case *apiv1.ControlCommand_BulkUpdate:

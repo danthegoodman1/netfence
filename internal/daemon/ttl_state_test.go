@@ -95,7 +95,7 @@ func TestTTLProvisionalAndFailedExplicitRemove(t *testing.T) {
 	assert.Equal(t, cpPermanent, entry.cp, "finite add cannot demote an adopted pin")
 
 	ff.afterRemove = syscall.EIO
-	require.ErrorIs(t, reg.remove(ff, cidr, listAllow), syscall.EIO)
+	require.ErrorIs(t, reg.remove(ff, ttlKey{cidr: filter.CIDRString(cidr), list: listAllow}), syscall.EIO)
 	entry, ok = ttlEntryFor(t, reg, cidr, listAllow)
 	require.True(t, ok)
 	assert.Equal(t, cpPermanent, entry.cp, "failed explicit remove retains prior CP ownership")
