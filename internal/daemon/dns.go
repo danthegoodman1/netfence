@@ -634,6 +634,10 @@ func (s *DNSServer) currentConfigLocked() *apiv1.DnsConfig {
 func (s *DNSServer) mutateConfig(mut func(*apiv1.DnsConfig) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutateConfigLocked(mut)
+}
+
+func (s *DNSServer) mutateConfigLocked(mut func(*apiv1.DnsConfig) error) error {
 	cfg := s.currentConfigLocked()
 	if err := mut(cfg); err != nil {
 		return err
@@ -675,12 +679,69 @@ func (s *DNSServer) setModeForRestore(mode apiv1.DnsMode) {
 	s.generation++
 }
 
+// editDomain applies one rule edit: allow and deny upsert that list's entry,
+// and none removes the domain from both lists. mut is the same edit expressed
+// on the full config, for edits that must reconcile DNS ownership.
+func (s *DNSServer) editDomain(domain string, rule domainDecision, includeSubdomains bool, mut func(*apiv1.DnsConfig) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.editDomainInPlaceLocked(domain, rule, includeSubdomains) {
+		return nil
+	}
+	return s.mutateConfigLocked(mut)
+}
+
+// editDomainInPlaceLocked applies an edit that leaves the decision and owner of
+// every owned query unchanged, at a cost independent of the number of
+// configured domains. Otherwise it changes nothing and reports false. s.mu's
+// write lock covers the in-place map writes; every reader holds its read side.
+func (s *DNSServer) editDomainInPlaceLocked(domain string, rule domainDecision, includeSubdomains bool) bool {
+	if s.sink == nil {
+		return false
+	}
+	allowSubdomains, allowed := s.allowedDomains[domain]
+	denySubdomains, denied := s.deniedDomains[domain]
+	var changed bool
+	switch rule {
+	case domainDecisionAllow:
+		changed = !allowed || allowSubdomains != includeSubdomains
+	case domainDecisionDeny:
+		changed = !denied || denySubdomains != includeSubdomains
+	default:
+		changed = allowed || denied
+	}
+	scope := dnsEditNone
+	switch {
+	case s.mode != apiv1.DnsMode_DNS_MODE_ALLOWLIST && s.mode != apiv1.DnsMode_DNS_MODE_DENYLIST:
+		// Reconciliation releases all normal ownership in the other modes.
+		scope = dnsEditAll
+	case changed && (allowSubdomains || denySubdomains || includeSubdomains):
+		scope = dnsEditSubtree
+	case changed:
+		scope = dnsEditName
+	}
+	if !s.sink.EditPolicyDomain(s.limits, s.churnLimits, domain, rule != domainDecisionNone, scope) {
+		return false
+	}
+	switch rule {
+	case domainDecisionAllow:
+		s.allowedDomains[domain] = includeSubdomains
+	case domainDecisionDeny:
+		s.deniedDomains[domain] = includeSubdomains
+	default:
+		delete(s.allowedDomains, domain)
+		delete(s.deniedDomains, domain)
+	}
+	s.generation++
+	return true
+}
+
 func (s *DNSServer) AllowDomain(domain string, includeSubdomains bool) error {
 	normalized, err := validateAndNormalizeDomain(domain)
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.editDomain(normalized, domainDecisionAllow, includeSubdomains, func(cfg *apiv1.DnsConfig) error {
 		cfg.AllowDomains = upsertDomainEntry(cfg.AllowDomains, normalized, includeSubdomains)
 		return nil
 	})
@@ -691,7 +752,7 @@ func (s *DNSServer) DenyDomain(domain string, includeSubdomains bool) error {
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.editDomain(normalized, domainDecisionDeny, includeSubdomains, func(cfg *apiv1.DnsConfig) error {
 		cfg.DenyDomains = upsertDomainEntry(cfg.DenyDomains, normalized, includeSubdomains)
 		return nil
 	})
@@ -713,7 +774,7 @@ func (s *DNSServer) RemoveDomain(domain string) error {
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.editDomain(normalized, domainDecisionNone, false, func(cfg *apiv1.DnsConfig) error {
 		cfg.AllowDomains = removeDomainEntry(cfg.AllowDomains, normalized)
 		cfg.DenyDomains = removeDomainEntry(cfg.DenyDomains, normalized)
 		return nil

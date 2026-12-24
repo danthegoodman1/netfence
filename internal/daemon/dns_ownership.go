@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -1825,6 +1826,70 @@ func (m *dnsOwnershipManager) reconcileWithChurn(limits dnsAdmissionLimits, chur
 	m.policyDomains = cloneDomainSet(policyDomains)
 	m.rebuildOwnershipIndexes()
 	return nil
+}
+
+// dnsEditScope names the queries whose decision or owner one policy-domain
+// edit can change.
+type dnsEditScope uint8
+
+const (
+	dnsEditNone dnsEditScope = iota
+	dnsEditName
+	dnsEditSubtree
+	dnsEditAll
+)
+
+// editPolicyDomain records whether domain has a configured rule. It touches
+// only that domain, so it applies when the limits stay the same, the tracked
+// domains fit, and no owned query is in scope. Otherwise it changes nothing and
+// reports false; reconcile then remaps ownership, reclaims expired edges, or
+// returns the precise capacity error. Expired edges outside the scope stay
+// until the next expiry pass.
+func (m *dnsOwnershipManager) editPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool, scope dnsEditScope) bool {
+	if limits != m.limits || churn != m.churnLimits || m.ownsQueryInScope(domain, scope) {
+		return false
+	}
+	tracked := m.trackedDomains
+	if _, present := m.policyDomains[domain]; present != configured && m.queryRefs[domain] == 0 {
+		if configured {
+			tracked++
+		} else {
+			tracked--
+		}
+	}
+	if tracked > uint64(limits.maxTrackedDomains) {
+		return false
+	}
+	m.trackedDomains = tracked
+	if configured {
+		m.policyDomains[domain] = struct{}{}
+	} else {
+		delete(m.policyDomains, domain)
+	}
+	return true
+}
+
+// ownsQueryInScope reports whether an edit of domain can affect an owned query.
+// The subtree scan is bounded by maxTrackedDomains. An escaped dot inside a
+// label can match as a parent, which only selects the full reconciliation.
+func (m *dnsOwnershipManager) ownsQueryInScope(domain string, scope dnsEditScope) bool {
+	switch {
+	case scope == dnsEditNone:
+		return false
+	case scope == dnsEditAll || scope == dnsEditSubtree && domain == ".":
+		return len(m.queryRefs) != 0
+	case m.queryRefs[domain] != 0:
+		return true
+	case scope == dnsEditName:
+		return false
+	}
+	parent := "." + domain
+	for query := range m.queryRefs {
+		if strings.HasSuffix(query, parent) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *dnsOwnershipManager) preflightReconcile(limits dnsAdmissionLimits, policyDomains map[string]struct{}, resolve dnsOwnershipResolver, authoritative bool) error {
