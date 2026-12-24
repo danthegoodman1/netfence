@@ -61,7 +61,7 @@ func newFakeProtectedBackend(capacity uint32, mode PolicyMode, allowed, denied [
 	if err != nil {
 		panic(err)
 	}
-	for _, key := range keys {
+	for key := range keys {
 		b.entries[key] = struct{}{}
 	}
 	return b
@@ -131,6 +131,11 @@ func (b *fakeProtectedBackend) put(key protectedRuleKey) error {
 			b.entries[key] = struct{}{}
 		}
 		return syscall.EIO
+	}
+	if _, present := b.entries[key]; !present {
+		if entries, err := b.count(key.bucket); err == nil && entries >= b.caps[key.bucket] {
+			return syscall.ENOSPC
+		}
 	}
 	b.entries[key] = struct{}{}
 	return nil
@@ -204,7 +209,8 @@ func TestProtectedCanonicalUsesMaskWidthForIPv4MappedIPv6(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 1 || keys[0].bucket != protectedAllowedIPv6 || keys[0].prefixLen != 128 {
+	want := protectedRuleKey{bucket: protectedAllowedIPv6, prefixLen: 128, addr: [16]byte(cidr.IP)}
+	if _, ok := keys[want]; !ok || len(keys) != 1 {
 		t.Fatalf("mapped IPv6 /128 was misclassified: %+v", keys)
 	}
 }
@@ -664,10 +670,7 @@ func TestProtectedExactRollbackFinalModeReadbackMatrix(t *testing.T) {
 }
 
 func TestProtectedRollbackFinalInventoryCannotFalseProve(t *testing.T) {
-	oldKeys, err := canonicalProtectedRuleKeys(parseProtectedTestCIDRs([]string{"192.0.2.1/32"}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	oldKey := protectedRuleKey{bucket: protectedAllowedIPv4, prefixLen: 32, addr: [16]byte{192, 0, 2, 1}}
 	for _, tc := range []struct {
 		name string
 		prep func(*fakeProtectedBackend)
@@ -675,7 +678,7 @@ func TestProtectedRollbackFinalInventoryCannotFalseProve(t *testing.T) {
 		{name: "read_error", prep: func(b *fakeProtectedBackend) { b.keysErrAt[9] = syscall.EIO }},
 		{name: "mismatch", prep: func(b *fakeProtectedBackend) { b.keysOverrideAt[9] = nil }},
 		{name: "duplicate", prep: func(b *fakeProtectedBackend) {
-			b.keysOverrideAt[9] = []protectedRuleKey{oldKeys[0], oldKeys[0]}
+			b.keysOverrideAt[9] = []protectedRuleKey{oldKey, oldKey}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
