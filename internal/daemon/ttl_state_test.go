@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -260,4 +262,68 @@ func TestProtectedStatsInventoryInvalidatedByPhysicalWrites(t *testing.T) {
 	err = reg.reconcileAuthoritative(ff, filter.ModeAllowlist, []parsedCIDR{{cidr: cidr}}, nil, now)
 	require.ErrorIs(t, err, filter.ErrProtectedRuleRollback)
 	check(8, 1, 1)
+}
+
+// replaceRecorder accepts every replacement without allocating, so allocation
+// counts belong to the registry.
+type replaceRecorder struct {
+	filter.Filter
+	allowed, denied []*net.IPNet
+}
+
+func (f *replaceRecorder) ReplaceProtectedRules(allowed, denied []*net.IPNet, _ filter.PolicyMode) error {
+	f.allowed, f.denied = allowed, denied
+	return nil
+}
+
+func TestReconcileAuthoritativeOrdersRulesWithBoundedAllocations(t *testing.T) {
+	const n = 2048
+	desired := make([]parsedCIDR, n)
+	for i := range desired {
+		cidr, err := filter.ParseCIDR(fmt.Sprintf("10.%d.%d.0/24", i%256, i/256))
+		require.NoError(t, err)
+		desired[i].cidr = cidr
+	}
+	reg, f := newTTLRegistry(), &replaceRecorder{}
+	// One system rule is also desired; it keeps its system position.
+	system := []string{"10.7.0.0/24", "192.0.2.53/32", "192.0.2.7/32"}
+	for i := range system {
+		for _, list := range []ruleList{listAllow, listDeny} {
+			require.NoError(t, reg.addSystem(nil, mustCIDR(t, system[len(system)-1-i]), list))
+		}
+	}
+	allocs := testing.AllocsPerRun(3, func() {
+		require.NoError(t, reg.reconcileAuthoritative(f, filter.ModeAllowlist, desired, desired, time.Time{}))
+	})
+	assert.Less(t, allocs/(2*n), 5.0, "allocations per rule must not grow with the policy")
+
+	want := slices.Clone(system)
+	for _, d := range desired {
+		if cidr := filter.CIDRString(d.cidr); cidr != system[0] {
+			want = append(want, cidr)
+		}
+	}
+	for _, got := range [][]*net.IPNet{f.allowed, f.denied} {
+		require.Len(t, got, len(want))
+		for i, cidr := range got {
+			require.Equal(t, want[i], filter.CIDRString(cidr))
+		}
+	}
+}
+
+func TestReconcileAuthoritativeClaimsSystemPresenceOnlyOnSuccess(t *testing.T) {
+	system := mustCIDR(t, "192.0.2.53/32")
+	reg, ff := newTTLRegistry(), &fakeFilter{}
+	require.NoError(t, reg.addSystem(nil, system, listAllow))
+
+	ff.protectedReplaceErr = syscall.EIO
+	require.ErrorIs(t, reg.reconcileAuthoritative(ff, filter.ModeAllowlist, nil, nil, time.Time{}), syscall.EIO)
+	entry, ok := ttlEntryFor(t, reg, system, listAllow)
+	require.True(t, ok)
+	require.False(t, entry.registryPresent)
+
+	ff.protectedReplaceErr = nil
+	require.NoError(t, reg.reconcileAuthoritative(ff, filter.ModeAllowlist, nil, nil, time.Time{}))
+	entry, _ = ttlEntryFor(t, reg, system, listAllow)
+	require.True(t, entry.registryPresent && entry.system)
 }
