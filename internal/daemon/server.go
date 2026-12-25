@@ -151,10 +151,11 @@ type attachmentState struct {
 	// policy after the failed operation releases its lease.
 	mutationSerialMu sync.Mutex
 	mutationsClosed  bool // guarded by Server.mu
-	// policyCommands counts policy commands from both APIs. Each command counts
-	// itself before it takes mutationSerialMu, so an overdue restore ack that
-	// holds the lease sees every command that ran ahead of it.
-	policyCommands atomic.Uint64
+	// These count policy commands from both APIs, refused ones included. An
+	// overdue restore ack applies only if every command started so far had
+	// finished when its declaration was built. Two counts are needed because a
+	// command can start before the declaration and take the lease after it.
+	policyCommandsStarted, policyCommandsFinished atomic.Uint64
 
 	info    *store.Attachment
 	dns     *DNSServer

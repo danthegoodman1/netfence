@@ -37,10 +37,18 @@ func newLateAckEnv(t *testing.T, port int, timeout time.Duration) *lateAckEnv {
 	return &lateAckEnv{restoreEnv: env, client: client, addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 }
 
+// start restores the attachment. In PROXY mode the control plane allows only
+// cmd.test.
 func (e *lateAckEnv) start(t *testing.T) {
 	t.Helper()
 	require.NoError(t, e.server.Start())
 	t.Cleanup(e.server.Stop)
+	resolver := e.server.getAttachmentState(e.id).dns
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	resolver.proxyFunc = func(_ context.Context, domain, _ string) (DnsProxyDecision, error) {
+		return DnsProxyDecision{Allow: domain == "cmd.test.", AddToFilter: true}, nil
+	}
 }
 
 // declare sends the restore declaration for one epoch. The returned function
@@ -71,14 +79,20 @@ func (e *lateAckEnv) ack(epoch uint64) {
 
 func (e *lateAckEnv) send(t *testing.T, local bool, epoch uint64, cmd *apiv1.ControlCommand) {
 	t.Helper()
-	cmd = proto.Clone(cmd).(*apiv1.ControlCommand)
-	cmd.Id = e.id
 	if local {
-		_, err := e.server.ApplyCommand(context.Background(), cmd)
-		require.NoError(t, err)
+		require.NoError(t, e.sendLocal(context.Background(), cmd))
 		return
 	}
+	cmd = proto.Clone(cmd).(*apiv1.ControlCommand)
+	cmd.Id = e.id
 	e.client.handleCommandForEpoch(cmd, epoch)
+}
+
+func (e *lateAckEnv) sendLocal(ctx context.Context, cmd *apiv1.ControlCommand) error {
+	cmd = proto.Clone(cmd).(*apiv1.ControlCommand)
+	cmd.Id = e.id
+	_, err := e.server.ApplyCommand(ctx, cmd)
+	return err
 }
 
 func (e *lateAckEnv) rules(t *testing.T) *apiv1.GetRulesResponse {
@@ -113,6 +127,7 @@ var lateAckCommands = []struct {
 	{"remove_domain", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_RemoveDomain{RemoveDomain: "cmd.test"}}, "REFUSED", "REFUSED"},
 	{"dns_mode_allowlist", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_SetDnsMode{SetDnsMode: &apiv1.SetDnsMode{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST}}}, "REFUSED", "REFUSED"},
 	{"dns_mode_denylist", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_SetDnsMode{SetDnsMode: &apiv1.SetDnsMode{Mode: apiv1.DnsMode_DNS_MODE_DENYLIST}}}, "NOERROR", "NOERROR"},
+	{"dns_mode_proxy", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_SetDnsMode{SetDnsMode: &apiv1.SetDnsMode{Mode: apiv1.DnsMode_DNS_MODE_PROXY}}}, "REFUSED", "NOERROR"},
 	{"dns_mode_disabled", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_SetDnsMode{SetDnsMode: &apiv1.SetDnsMode{Mode: apiv1.DnsMode_DNS_MODE_DISABLED}}}, "NOERROR", "NOERROR"},
 	{"bulk_update", &apiv1.ControlCommand{Command: &apiv1.ControlCommand_BulkUpdate{BulkUpdate: &apiv1.BulkUpdate{
 		Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST, AllowCidrs: []*apiv1.CIDREntry{{Cidr: "203.0.113.0/24"}},
@@ -234,24 +249,115 @@ func TestRestoreAckRacesCommandAtTimeout(t *testing.T) {
 	require.NotZero(t, overdue)
 }
 
-// A degraded attachment rejects an incremental deny. The older ack lacks that
-// deny, so it must not open the attachment.
-func TestOverdueRestoreAckYieldsToRejectedCommand(t *testing.T) {
+// The daemon refuses each of these commands. The older ack lacks the change
+// they asked for, so it must not apply either.
+func TestOverdueRestoreAckYieldsToRefusedCommand(t *testing.T) {
+	deny := func(cidr string) *apiv1.ControlCommand {
+		return &apiv1.ControlCommand{Command: &apiv1.ControlCommand_DenyCidr{DenyCidr: &apiv1.CIDREntry{Cidr: cidr}}}
+	}
+	bulk := func(update *apiv1.BulkUpdate) *apiv1.ControlCommand {
+		update.Mode = apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL
+		return &apiv1.ControlCommand{Command: &apiv1.ControlCommand_BulkUpdate{BulkUpdate: update}}
+	}
+	correlated := proto.Clone(lateAckCommands[0].cmd).(*apiv1.ControlCommand)
+	correlated.CommandId = "command-1"
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tt := range []struct {
+		name      string
+		cmd       *apiv1.ControlCommand
+		degraded  bool
+		localOnly context.Context
+	}{
+		{name: "over_ceiling_bulk_update", cmd: bulk(&apiv1.BulkUpdate{Dns: &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST, MaxChurnUnits: 1 << 31}})},
+		{name: "duplicate_cidrs", cmd: bulk(&apiv1.BulkUpdate{DenyCidrs: []*apiv1.CIDREntry{{Cidr: "192.0.2.7/32"}, {Cidr: "192.0.2.7/32"}}})},
+		{name: "invalid_cidr", cmd: deny("invalid")},
+		{name: "unknown_variant", cmd: &apiv1.ControlCommand{}},
+		{name: "deny_while_degraded", cmd: deny("192.0.2.7/32"), degraded: true},
+		{name: "local_command_id", cmd: correlated, localOnly: context.Background()},
+		{name: "local_canceled", cmd: lateAckCommands[0].cmd, localOnly: canceled},
+	} {
+		for _, local := range []bool{false, true} {
+			if tt.localOnly != nil && !local {
+				continue
+			}
+			t.Run(tt.name+map[bool]string{false: "/stream", true: "/local"}[local], func(t *testing.T) {
+				env := newLateAckEnv(t, 12340, time.Millisecond)
+				env.start(t)
+				_, timeout := env.declare(t, 1)
+				timeout()
+				if tt.degraded {
+					env.server.mu.Lock()
+					env.server.attachments[env.id].info.PolicyDegradedReason = policyDegradedMissingDenies
+					env.server.mu.Unlock()
+				}
+				want := env.rules(t)
+				if local {
+					ctx := tt.localOnly
+					if ctx == nil {
+						ctx = context.Background()
+					}
+					require.Error(t, env.sendLocal(ctx, tt.cmd))
+				} else {
+					env.send(t, false, 1, tt.cmd)
+				}
+				env.ack(1)
+				assert.True(t, proto.Equal(want, env.rules(t)), "neither the command nor the older ack may apply")
+				assert.True(t, attachmentNeedsResync(t, env.server, env.id))
+			})
+		}
+	}
+}
+
+// A command that started before the declaration can finish after it. The ack
+// answers a declaration without that command's change.
+func TestOverdueRestoreAckYieldsToCommandRunningAtDeclaration(t *testing.T) {
 	env := newLateAckEnv(t, 12340, time.Millisecond)
+	var atLease atomic.Pointer[func()]
+	env.server.mutationAdmissionHook = func(string, *attachmentState) {
+		if run := atLease.Swap(nil); run != nil {
+			(*run)()
+		}
+	}
 	env.start(t)
-	_, timeout := env.declare(t, 1)
-	timeout()
-	env.server.mu.Lock()
-	env.server.attachments[env.id].info.PolicyDegradedReason = policyDegradedMissingDenies
-	env.server.mu.Unlock()
-	_, err := env.server.ApplyCommand(context.Background(), &apiv1.ControlCommand{
-		Id: env.id, Command: &apiv1.ControlCommand_DenyCidr{DenyCidr: &apiv1.CIDREntry{Cidr: "192.0.2.7/32"}},
-	})
-	require.Error(t, err)
-	want := env.rules(t)
+	declare := func() {
+		_, timeout := env.declare(t, 1)
+		timeout()
+	}
+	atLease.Store(&declare)
+	env.send(t, true, 1, lateAckCommands[0].cmd)
 	env.ack(1)
-	assert.True(t, proto.Equal(want, env.rules(t)))
+	assert.Equal(t, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, env.rules(t).Mode)
 	assert.True(t, attachmentNeedsResync(t, env.server, env.id))
+}
+
+// A command path that skips the count would let an overdue ack replace its
+// change. Every stream command except the two acks must count. ApplyCommand is
+// the only local RPC that changes policy on a live attachment; route a new one
+// through trackPolicyCommand before adding it here.
+func TestEveryPolicyCommandCountsAgainstOverdueAck(t *testing.T) {
+	var rpcs []string
+	for _, method := range apiv1.DaemonService_ServiceDesc.Methods {
+		rpcs = append(rpcs, method.MethodName)
+	}
+	assert.ElementsMatch(t, []string{"ApplyCommand", "Attach", "Detach", "GetRules", "GetStatus", "List"}, rpcs)
+
+	env := newLateAckEnv(t, 12340, time.Minute)
+	env.start(t)
+	state := env.server.getAttachmentState(env.id)
+	fields := (&apiv1.ControlCommand{}).ProtoReflect().Descriptor().Oneofs().ByName("command").Fields()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		if field.Name() == "sync_ack" || field.Name() == "subscribed_ack" {
+			continue
+		}
+		cmd := &apiv1.ControlCommand{Id: env.id}
+		cmd.ProtoReflect().Set(field, cmd.ProtoReflect().NewField(field))
+		before := state.policyCommandsStarted.Load()
+		env.client.handleCommandForEpoch(cmd, 1)
+		assert.Equal(t, before+1, state.policyCommandsStarted.Load(), "%s", field.Name())
+		assert.Equal(t, before+1, state.policyCommandsFinished.Load(), "%s", field.Name())
+	}
 }
 
 // Inside the timeout, stream order decides as it does for every other command.
@@ -265,8 +371,8 @@ func TestTimelyRestoreAckAppliesAfterCommand(t *testing.T) {
 	assert.False(t, attachmentNeedsResync(t, env.server, env.id))
 }
 
-// Reads, heartbeats, DNS queries, maintenance and invalid commands leave policy
-// alone, so the overdue ack still restores the attachment.
+// Reads, heartbeats, DNS queries and maintenance leave policy alone, so the
+// overdue ack still restores the attachment.
 func TestOverdueRestoreAckAppliesAfterNonPolicyWork(t *testing.T) {
 	env := newLateAckEnv(t, 12340, time.Millisecond)
 	env.start(t)
@@ -283,8 +389,6 @@ func TestOverdueRestoreAckAppliesAfterNonPolicyWork(t *testing.T) {
 		env.server.sweepExpiredTTLs(time.Now().Add(time.Hour))
 		require.Equal(t, "REFUSED", env.rcode(t, "ack.test."))
 		env.client.handleCommandForEpoch(&apiv1.ControlCommand{Command: &apiv1.ControlCommand_SyncAck{SyncAck: &apiv1.SyncAck{}}}, 1)
-		_, err = env.server.ApplyCommand(ctx, &apiv1.ControlCommand{Id: env.id, Command: &apiv1.ControlCommand_AllowCidr{AllowCidr: &apiv1.CIDREntry{Cidr: "invalid"}}})
-		require.Error(t, err)
 	}
 	work()
 	timeout()

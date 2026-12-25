@@ -83,10 +83,11 @@ type pendingSubscription struct {
 	sentEpoch uint64
 	timer     *time.Timer // guarded by pendingAcksMu
 	// overdue is set under pendingAcksMu when the response timeout passes
-	// first. An overdue ack applies only while the attachment has received no
-	// policy command since declaredAt, its command count at declaration.
-	overdue    bool
-	declaredAt uint64
+	// first. An overdue ack applies only if no policy command was running at
+	// the declaration or has started since. commandsAtDeclaration is the
+	// attachment's finished-command count from just before the declaration.
+	overdue               bool
+	commandsAtDeclaration uint64
 }
 
 type ControlPlaneClient struct {
@@ -696,12 +697,12 @@ func (c *ControlPlaneClient) restoreSubscribeAckTimeout() time.Duration {
 // The sender owns a window slot before registration. If registration
 // fails, the caller returns it. There is only one attempt per ID per epoch.
 func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, candidate restoreCandidate, window chan struct{}) *pendingSubscription {
-	declaredAt := candidate.state.policyCommands.Load()
+	commands := candidate.state.policyCommandsFinished.Load()
 	sub := c.server.restoreDeclaration(candidate)
 	if sub == nil {
 		return nil
 	}
-	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window, declaredAt: declaredAt}
+	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window, commandsAtDeclaration: commands}
 	c.pendingAcksMu.Lock()
 	if ctx.Err() != nil || c.admissionStopped.Load() || c.pendingAcks[sub.Id] != nil {
 		c.pendingAcksMu.Unlock()
@@ -1060,7 +1061,9 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 	}
 
 	if pending.overdue && prepared != nil {
-		prepared.stillCurrent = func() bool { return pending.state.policyCommands.Load() == pending.declaredAt }
+		prepared.stillCurrent = func() bool {
+			return pending.state.policyCommandsStarted.Load() == pending.commandsAtDeclaration
+		}
 	}
 	if err := c.server.applyPreparedRules(id, prepared); err != nil {
 		if zeroTimeoutAttach {

@@ -589,6 +589,27 @@ func TestRestoreResyncNoAckAndQueuePressureRetainFlag(t *testing.T) {
 		assert.Equal(t, filter.ModeAllowlist, mode, "one declaration consumes one ack")
 	})
 
+	t.Run("late_ack_keeps_other_slots", func(t *testing.T) {
+		env := newRestoreEnv(t, 12314, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+		require.NoError(t, env.server.Start())
+		t.Cleanup(env.server.Stop)
+		client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 10*time.Millisecond, nil)
+		pending := registerTestRestore(t, client, 1)
+		window := pending.restoreWindow
+		require.True(t, client.beginPendingSend(pending, 1))
+		client.armRestoreTimeout(pending)
+		require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, time.Millisecond)
+		for range maxPendingRestores {
+			window <- struct{}{}
+		}
+		client.handleCommandForEpoch(&apiv1.ControlCommand{
+			Id:      env.id,
+			Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{Mode: apiv1.PolicyMode_POLICY_MODE_ALLOWLIST}},
+		}, 1)
+		assert.False(t, attachmentNeedsResync(t, env.server, env.id))
+		assert.Len(t, window, maxPendingRestores, "the timeout already returned this declaration's slot")
+	})
+
 	t.Run("invalid_late_ack", func(t *testing.T) {
 		env := newRestoreEnv(t, 12327, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
 		require.NoError(t, env.server.Start())

@@ -21,14 +21,15 @@ type preparedPolicyCommand struct {
 	apply func(*Server) error
 }
 
-// run is the only way to execute a prepared command. It counts every attempt,
-// including one the server then rejects, because the sender's intent is newer
-// than any overdue restore ack.
-func (p *preparedPolicyCommand) run(s *Server) error {
-	if state := s.getAttachmentState(p.id); state != nil {
-		state.policyCommands.Add(1)
+// trackPolicyCommand counts a command against overdue restore acks from its
+// arrival until the returned function runs, whatever its outcome.
+func (s *Server) trackPolicyCommand(cmd *apiv1.ControlCommand) (finish func()) {
+	state := s.getAttachmentState(cmd.GetId())
+	if state == nil {
+		return func() {}
 	}
-	return p.apply(s)
+	state.policyCommandsStarted.Add(1)
+	return func() { state.policyCommandsFinished.Add(1) }
 }
 
 func invalidPolicyCommandf(format string, args ...any) error {
@@ -177,6 +178,7 @@ func validateRuleList(list apiv1.RuleList) error {
 // acks, epochs, admission shutdown, result events, and logging stay in the
 // control-plane client; this method only validates and applies policy.
 func (s *Server) ApplyPolicyCommand(cmd *apiv1.ControlCommand) error {
+	defer s.trackPolicyCommand(cmd)()
 	prepared, err := s.preparePolicyCommand(cmd)
 	if err != nil {
 		return err
@@ -184,7 +186,7 @@ func (s *Server) ApplyPolicyCommand(cmd *apiv1.ControlCommand) error {
 	if err := s.requireAttachmentReady(prepared.id, true); err != nil {
 		return err
 	}
-	return prepared.run(s)
+	return prepared.apply(s)
 }
 
 func (s *Server) requireAttachmentReady(id string, mutation bool) error {
@@ -218,6 +220,7 @@ func (s *Server) requireAttachmentReady(id string, mutation bool) error {
 // CommandResult exists only on the control-plane stream; unary RPC status is
 // the local caller's exact outcome.
 func (s *Server) ApplyCommand(ctx context.Context, cmd *apiv1.ControlCommand) (*emptypb.Empty, error) {
+	defer s.trackPolicyCommand(cmd)()
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -242,7 +245,7 @@ func (s *Server) ApplyCommand(ctx context.Context, cmd *apiv1.ControlCommand) (*
 		return nil, status.Error(codes.Unavailable, "daemon is stopping")
 	}
 	defer done()
-	if err := prepared.run(s); err != nil {
+	if err := prepared.apply(s); err != nil {
 		if errors.Is(err, errPolicyDegraded) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
