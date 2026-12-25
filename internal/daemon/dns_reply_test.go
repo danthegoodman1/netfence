@@ -110,12 +110,26 @@ var strayPackets = []struct {
 	{name: "error without a question, query instead of response", change: func(resp *dns.Msg) {
 		resp.Question, resp.Rcode, resp.Response = nil, dns.RcodeRefused, false
 	}},
+	{name: "unlisted error without a question", change: func(resp *dns.Msg) { resp.Question, resp.Rcode = nil, dns.RcodeNotAuth }},
+	{name: "extended error without a question, low bits of REFUSED", change: func(resp *dns.Msg) {
+		resp.SetEdns0(dns.DefaultMsgSize, false)
+		resp.Question, resp.Rcode = nil, 1<<4|dns.RcodeRefused
+	}},
+	{name: "error without a question that does not parse", change: func(resp *dns.Msg) {
+		resp.Question, resp.Rcode = nil, dns.RcodeRefused
+	}, size: func(whole int) int { return whole - 2 }},
+	{name: "error with two questions", change: func(resp *dns.Msg) {
+		resp.Question, resp.Rcode = append(resp.Question, resp.Question[0]), dns.RcodeRefused
+	}},
 	{name: "error for another name", change: func(resp *dns.Msg) {
 		resp.Question[0].Name, resp.Rcode = "attacker.test.", dns.RcodeRefused
 	}},
 	{name: "truncated without a question, wrong ID", change: func(resp *dns.Msg) {
 		resp.Question, resp.Truncated = nil, true
 		resp.Id++
+	}},
+	{name: "truncated without a question, query instead of response", change: func(resp *dns.Msg) {
+		resp.Question, resp.Truncated, resp.Response = nil, true, false
 	}},
 	{name: "truncated for another name", change: func(resp *dns.Msg) {
 		resp.Question[0].Name, resp.Truncated = "attacker.test.", true
