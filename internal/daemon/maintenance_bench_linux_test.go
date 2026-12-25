@@ -56,6 +56,7 @@ func expiryFixture(b *testing.B, f filter.Filter, n, due int, now time.Time) (*d
 		b.Fatal(err)
 	}
 	return m, func() {
+		m.expiry = expiryBound{} // these deadlines bypass the TTL floor
 		if handled, units, err := m.tryAdmitWithoutPressure(deadlines, edge, now); err != nil || !handled || units != uint64(due) {
 			b.Fatalf("restoring expired keys: %d, %v", units, err)
 		}

@@ -70,12 +70,29 @@ func (e protectedEntry) pending() bool {
 	return !e.system && (e.cp == cpNone || e.cp == cpFinite)
 }
 
+// expiryMutex guards a registry and its expiryBound. Lock forgets the bound, so
+// the janitor scans on the tick after any mutation. lockKeepingBound is for
+// callers that leave every entry as it is, and for the scan itself.
+type expiryMutex struct {
+	mu     sync.Mutex
+	expiry expiryBound
+}
+
+func (m *expiryMutex) Lock() {
+	m.mu.Lock()
+	m.expiry = expiryBound{}
+}
+
+func (m *expiryMutex) lockKeepingBound() { m.mu.Lock() }
+
+func (m *expiryMutex) Unlock() { m.mu.Unlock() }
+
 // ttlRegistry owns control-plane/system LPM bookkeeping; DNS exact-host state
 // is separate. Every operation holds this leaf mutex across its filter syscall
 // and publication, after callers have released Server.mu. Finite incremental
 // adds extend monotonically; authoritative reconcile replaces lifetimes.
 type ttlRegistry struct {
-	mu      sync.Mutex
+	mu      expiryMutex
 	entries map[ttlKey]protectedEntry
 	seeded  bool
 
@@ -433,7 +450,7 @@ func (r *ttlRegistry) protectedStats(f filter.Filter) (protectedRuleStats, error
 	if r == nil || f == nil {
 		return protectedRuleStats{}, fmt.Errorf("protected rule registry/filter is unavailable")
 	}
-	r.mu.Lock()
+	r.mu.lockKeepingBound()
 	defer r.mu.Unlock()
 	var err error
 	if !r.occupancyValid {
@@ -606,20 +623,30 @@ func (r *ttlRegistry) hasRemovableAllow() bool {
 }
 
 // hasExpiredRemovableAllow includes due CP and source-less retry entries; its
-// caller holds mutationSerialMu through the following sweep.
+// caller holds mutationSerialMu through the following sweep. If it finds no work
+// of any kind, it sets the bound and the sweep skips its own scan.
 func (r *ttlRegistry) hasExpiredRemovableAllow(now time.Time) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.Lock()
+	r.mu.lockKeepingBound()
 	defer r.mu.Unlock()
+	if !r.mu.expiry.due(now) {
+		return false
+	}
+	bound := r.mu.expiry // a copy, so the sweep still knows the last skipped tick
+	scan := bound.scan(now)
+	work := false
 	for key, entry := range r.entries {
-		if key.list != listAllow || entry.system || !entry.registryPresent {
-			continue
+		if entry.cp == cpNone && !entry.system || entry.cp == cpFinite && entry.deadline.Before(scan.next) && scan.expired(entry.deadline) {
+			if key.list == listAllow && !entry.system && entry.registryPresent {
+				return true
+			}
+			work = true
 		}
-		if entry.cp == cpNone || entry.cp == cpFinite && !entry.deadline.After(now) {
-			return true
-		}
+	}
+	if !work {
+		r.mu.expiry = scan.bound()
 	}
 	return false
 }
@@ -630,7 +657,7 @@ func (r *ttlRegistry) mapFullCount() uint64 {
 	if r == nil {
 		return 0
 	}
-	r.mu.Lock()
+	r.mu.lockKeepingBound()
 	defer r.mu.Unlock()
 	return r.mapFullDrops
 }
@@ -639,22 +666,30 @@ func (r *ttlRegistry) mapFullCount() uint64 {
 type sweptEntry struct {
 	cidr string
 	list ruleList
+	late bool // an earlier tick skipped this entry after its deadline
 	err  error
 }
 
 // expire removes due finite CP state. Permanent/provisional/system owners
 // survive; failed removals become source-less retries. DNS expiry is separate.
+// A tick before the bound returns without scanning.
 func (r *ttlRegistry) expire(f filter.Filter, now time.Time) []sweptEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
+	r.mu.lockKeepingBound()
 	defer r.mu.Unlock()
+	if !r.mu.expiry.due(now) {
+		return nil
+	}
 
+	scan := r.mu.expiry.scan(now)
+	retry := false
 	var swept []sweptEntry
 	for key, entry := range r.entries {
-		changed := false
-		if entry.cp == cpFinite && !entry.deadline.After(now) {
+		changed, late := false, false
+		if entry.cp == cpFinite && entry.deadline.Before(scan.next) && scan.expired(entry.deadline) {
+			late = !entry.deadline.After(scan.seen)
 			entry.cp, entry.deadline = cpNone, time.Time{}
 			changed = true
 		}
@@ -666,12 +701,16 @@ func (r *ttlRegistry) expire(f filter.Filter, now time.Time) []sweptEntry {
 		}
 		if !entry.registryPresent {
 			delete(r.entries, key)
-			swept = append(swept, sweptEntry{cidr: key.cidr, list: key.list})
+			swept = append(swept, sweptEntry{cidr: key.cidr, list: key.list, late: late})
 			continue
 		}
 
 		err := r.removeUnownedLocked(f, key, entry)
-		swept = append(swept, sweptEntry{cidr: key.cidr, list: key.list, err: err})
+		retry = retry || err != nil
+		swept = append(swept, sweptEntry{cidr: key.cidr, list: key.list, late: late, err: err})
+	}
+	if !retry {
+		r.mu.expiry = scan.bound()
 	}
 	return swept
 }

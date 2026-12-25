@@ -181,7 +181,11 @@ func (s *dnsFilterSink) PreflightPolicy(limits dnsAdmissionLimits, churn dnsChur
 }
 
 func (s *dnsFilterSink) Expire(now time.Time) error {
-	return s.manager.expire(now)
+	err := s.manager.expire(now)
+	if late := s.manager.lateEdges; late != 0 {
+		s.logger.Error().Int("edges", late).Msg("DNS allows outlived their TTL because an expiry check skipped them")
+	}
+	return err
 }
 
 func (s *dnsFilterSink) SeedPinned() error {

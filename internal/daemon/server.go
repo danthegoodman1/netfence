@@ -1481,6 +1481,13 @@ func (s *Server) sweepExpiredTTLs(now time.Time) {
 			protectedSweeps = state.ttls.expire(state.filter, now)
 		}
 		for _, swept := range protectedSweeps {
+			if swept.late {
+				s.logger.Error().
+					Str("id", id).
+					Str("cidr", swept.cidr).
+					Str("list", swept.list.String()).
+					Msg("CIDR outlived its TTL because an expiry check skipped it")
+			}
 			if swept.err != nil {
 				s.logger.Warn().Err(swept.err).
 					Str("id", id).
