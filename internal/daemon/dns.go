@@ -118,6 +118,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		logger:          logger.With().Str("component", "dns").Str("addr", listenAddr).Logger(),
 		sink:            sink,
 		proxyFunc:       proxyFunc,
+		globalResources: dnsResources{turnQueue: new(dnsTurnQueue)},
 		mode:            apiv1.DnsMode_DNS_MODE_DISABLED,
 		allowedDomains:  make(map[string]bool),
 		deniedDomains:   make(map[string]bool),
@@ -127,7 +128,6 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
-		globalResources: dnsResources{turnQueue: new(dnsTurnQueue)},
 	}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
