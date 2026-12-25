@@ -26,7 +26,7 @@ func (b *expiryBound) due(now time.Time) bool {
 }
 
 // observe forgets the bound if the clock stepped back, because new deadlines can
-// then fall before next.
+// then fall before next. The caller must hold the lock that guards the registry.
 func (b *expiryBound) observe(now time.Time) {
 	if now.Before(b.seen) {
 		*b = expiryBound{}

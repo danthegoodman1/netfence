@@ -695,11 +695,6 @@ func newDNSOwnershipManagerWithChurn(f filter.Filter, limits dnsAdmissionLimits,
 		churnLimits:   churn,
 		churnBudget:   newDNSChurnBudget(churn),
 	}
-	m.now = func() time.Time {
-		t := now()
-		m.expiry.observe(t)
-		return t
-	}
 	if f == nil {
 		m.capacity = filter.DNSAllowOccupancy{
 			IPv4Capacity: limits.maxIPsPerFamily,
@@ -866,6 +861,7 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	// decision. Duplicate records consume one response slot/edge and extend to
 	// the deterministic maximum effective deadline.
 	now := m.now()
+	m.expiry.observe(now) // these deadlines may fall before next if the clock stepped back
 	deadlines := make(map[netip.Addr]time.Time, len(req.records))
 	for _, record := range req.records {
 		addr, err := canonicalDNSAddr(record.ip)
@@ -1889,9 +1885,10 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 // returns early leaves the graph due.
 //
 // The scan limit is at most minTTL. Every edge admitted after a scan lives for
-// at least minTTL, so it expires no earlier than the next scan and admissions
-// leave the bound alone. Code that replaces the graph rebuilds its indexes, which
-// forgets the bound, so a replacement may hold any deadline.
+// at least minTTL, so it expires no earlier than the next scan and an admission
+// keeps the bound. If the clock stepped back, the admission forgets it. Code that
+// replaces the graph rebuilds its indexes, which also forgets the bound, so a
+// replacement may hold any deadline.
 func (m *dnsOwnershipManager) expire(now time.Time) error {
 	m.lateEdges = 0
 	if !m.expiry.due(now) {

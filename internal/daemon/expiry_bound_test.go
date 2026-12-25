@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -399,4 +400,48 @@ func TestDNSGraphReplacementForgetsExpiryBound(t *testing.T) {
 	assert.Empty(t, m.entries)
 	open, _ := ff.dnsSnapshot()
 	assert.Empty(t, open)
+}
+
+// Query goroutines may read the manager's clock without its mutation lane. The
+// race detector covers the first half. An admission holds the lane, so it alone
+// forgets the bound when the clock steps back.
+func TestDNSClockReadsLeaveExpiryBoundAlone(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1700000000)
+	m, err := newDNSOwnershipManager(&fakeFilter{}, dnsAdmissionLimits{4096, 64, 4096, 64, 4096}, time.Minute,
+		func() time.Time { return time.Unix(clock.Load(), 0) })
+	require.NoError(t, err)
+	admit := func() {
+		require.NoError(t, m.admit(dnsAdmissionRequest{
+			queryDomain: "a.example", owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: "a.example"},
+			records: []dnsAdmissionRecord{{ip: net.ParseIP("192.0.2.1"), ttl: time.Hour}},
+		}))
+	}
+
+	stop, reader := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(reader)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				m.now()
+			}
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		admit()
+		require.NoError(t, m.expire(time.Unix(clock.Add(1), 0)))
+	}
+	close(stop)
+	<-reader
+
+	bound := m.expiry
+	require.False(t, bound.next.IsZero())
+	clock.Add(-10)
+	m.now()
+	require.Equal(t, bound, m.expiry)
+	admit()
+	require.Zero(t, m.expiry)
 }
