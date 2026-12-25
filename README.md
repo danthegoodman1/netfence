@@ -532,9 +532,10 @@ dials also pass gRPC's 20s connect timeout and repeat. With one core that spends
 | 1,400 | 11.7s | 33.4s | 3 |
 | 2,000 | 16.4s | 62.0s | 4 |
 
-Keep one instance's full accept time well under 10s. Stagger drains (gRPC's
-`MaxConnectionAge` adds its own ±10% jitter), and give the listener an accept
-queue sized for the daemons one instance serves.
+Keep one instance's full accept time well under 10s, or set
+`disable_early_reconnect: true` to follow the backoff alone. Stagger drains
+(gRPC's `MaxConnectionAge` adds its own ±10% jitter), and give the listener an
+accept queue sized for the daemons one instance serves.
 
 ```yaml
 control_plane:
@@ -545,6 +546,8 @@ control_plane:
   keepalive_timeout: 10s
   # Cap on the jittered exponential reconnect backoff (default 30s).
   reconnect_backoff_max: 30s
+  # Follow the backoff alone, without the early dial (default false).
+  disable_early_reconnect: false
 ```
 
 Zero/unset values mean the defaults — they do **not** disable keepalive or

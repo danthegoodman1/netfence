@@ -2,6 +2,8 @@ package config
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +216,34 @@ func TestValidate_ControlPlaneSecurityCombinations(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %q", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestDisableEarlyReconnect(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("control_plane:\n  disable_early_reconnect: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, path, env string
+		want            bool
+	}{
+		{name: "unset"},
+		{name: "file", path: path, want: true},
+		{name: "environment", env: "true", want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.env != "" {
+				t.Setenv("NETFENCE_CONTROL_PLANE_DISABLE_EARLY_RECONNECT", tt.env)
+			}
+			cfg, err := Load(tt.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.ControlPlane.DisableEarlyReconnect; got != tt.want {
+				t.Fatalf("DisableEarlyReconnect = %v, want %v", got, tt.want)
 			}
 		})
 	}

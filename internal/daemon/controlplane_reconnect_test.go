@@ -836,6 +836,7 @@ func TestControlPlaneEarlyDial(t *testing.T) {
 		mode       apiv1.DnsMode // while the stream ages
 		modeAtDrop apiv1.DnsMode // set just before the close
 		silent     time.Duration // the address accepts and says nothing this long after the close
+		disabled   bool
 		early      bool
 	}{
 		{name: "proxy attachment", mode: proxy, modeAtDrop: proxy, early: true},
@@ -843,6 +844,7 @@ func TestControlPlaneEarlyDial(t *testing.T) {
 		{name: "enters proxy just before the close", mode: allowlist, modeAtDrop: proxy, early: true},
 		{name: "leaves proxy just before the close", mode: proxy, modeAtDrop: allowlist},
 		{name: "address silent past the early window", mode: proxy, modeAtDrop: proxy, silent: 500 * time.Millisecond},
+		{name: "proxy attachment with the early dial disabled", mode: proxy, modeAtDrop: proxy, disabled: true},
 	}
 
 	type daemon struct {
@@ -860,6 +862,9 @@ func TestControlPlaneEarlyDial(t *testing.T) {
 		daemons[i] = daemon{server, id, cp, silent}
 
 		c := newReconnectTestClient(t, addr, server, time.Second)
+		if tt.disabled {
+			c.DisableEarlyReconnect()
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {

@@ -102,6 +102,8 @@ type ControlPlaneClient struct {
 	keepaliveTime       time.Duration
 	keepaliveTimeout    time.Duration
 	reconnectBackoffMax time.Duration
+	// earlyReconnectDisabled keeps Run on the backoff schedule alone.
+	earlyReconnectDisabled bool
 
 	mu     sync.RWMutex
 	state  apiv1.ConnectionState
@@ -202,6 +204,13 @@ func (c *ControlPlaneClient) SetTransportTuning(keepaliveTime, keepaliveTimeout,
 	}
 }
 
+// DisableEarlyReconnect makes Run follow the backoff schedule alone after a
+// healthy connection closes, even with a PROXY-mode attachment. Must be called
+// before Run.
+func (c *ControlPlaneClient) DisableEarlyReconnect() {
+	c.earlyReconnectDisabled = true
+}
+
 func (c *ControlPlaneClient) State() apiv1.ConnectionState {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -238,7 +247,7 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 			}
 			now := time.Now()
 			backoff.noteOutcome(connectedAt, now)
-			backoff.early = backoff.early && c.server.hasProxyAttachment()
+			backoff.early = backoff.early && !c.earlyReconnectDisabled && c.server.hasProxyAttachment()
 			var delay time.Duration
 			delay, dialBy = backoff.next(now)
 			c.logger.Debug().Dur("delay", delay).Msg("waiting before control plane reconnect")

@@ -101,6 +101,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		cpClient = daemon.NewControlPlaneClient(cfg.ControlPlane.URL, server, logger, cfg.Metadata, cfg.ControlPlane.SubscribeAckTimeout, creds)
 		cpClient.SetTransportTuning(cfg.ControlPlane.KeepaliveTime, cfg.ControlPlane.KeepaliveTimeout, cfg.ControlPlane.ReconnectBackoffMax)
+		if cfg.ControlPlane.DisableEarlyReconnect {
+			cpClient.DisableEarlyReconnect()
+		}
 		server.SetControlPlaneClient(cpClient)
 	}
 
