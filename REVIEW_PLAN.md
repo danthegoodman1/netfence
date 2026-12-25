@@ -76,7 +76,7 @@ regressions asserting corrected behavior, as recorded in the phase ledgers.
 The requested post-implementation simplification pass (`83e7fbb`) removed duplicate
 exact-transaction normalization, redundant inventory state, obsolete orphan
 classification, and duplicate bulk-apply branches. Existing recovery mechanisms
-and simple nonblocking resource slots remain. Final review also clarified pin
+and simple channel-based resource slots remain. Final review also clarified pin
 upgrade diagnostics; the focused pinned/migration/resolver race suite passed
 again after that text-only change (`cc21dd3`).
 
@@ -279,9 +279,10 @@ existing mutation lease, response-write deadlines, and dispatch architecture.
 
 Scope:
 - 6A: Use simple per-attachment and daemon ceilings for active upstream/proxy work
-  and accepted TCP connections, including idle clients. Admission must not create
-  an unbounded waiting queue. Drop overloaded UDP work or close/reject excess TCP
-  work promptly; overload responses must not create a new blocking backlog.
+  and accepted TCP connections, including idle clients. A burst of plain queries
+  may wait up to 500 ms for an active slot, within per-attachment and daemon
+  ceilings on waiting queries. Drop UDP queries and close TCP connections beyond
+  those bounds, or during sustained overload, at once.
 - 6B: Apply one query deadline across failover/TCP retries/proxy work, derived from
   the existing shutdown context. Release admission slots on every completion path.
 - 6C: Use existing error counters to surface overload; retain the existing
@@ -303,7 +304,7 @@ Status ledger:
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Complete | Work | 6A: Simple admission and connection ceilings | Per-attachment/global nonblocking query and accepted-TCP limits; idle connection and cross-attachment tests pass. |
+| Complete | Work | 6A: Simple admission and connection ceilings | Per-attachment/global active-query, waiting-query, and accepted-TCP limits; idle connection and cross-attachment tests pass. |
 | Complete | Work | 6B: Total deadline and slot cleanup | One context deadline spans proxy and upstream attempts; cancellation/deadline/overload release tests pass. |
 | Complete | Work | 6C: Minimal overload diagnostics | `dns.go` increments existing dns_queries_errors on query/connection rejection; resource tests check overload counters and README documents their meaning. |
 | Complete | Test | 6T: Bounds, cleanup, and accounting overhead | `dns_resources_test.go` passes query/TCP ceilings, deadline, overload, cancellation, and slot reuse; real-resolver warm means do not regress, proxy diagnostic costs +0.463 µs (+2.7%) as explicitly reported. |

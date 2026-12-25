@@ -212,18 +212,56 @@ Resolver resources are bounded independently of DNS map ownership:
 
 ```yaml
 dns:
-  max_concurrent_queries: 128        # per attachment
-  max_global_queries: 4096           # across this daemon
+  max_concurrent_queries: 128        # active, per attachment
+  max_global_queries: 4096           # active, across this daemon
+  max_waiting_queries: 384           # waiting for an active slot, per attachment
+  max_global_waiting_queries: 4096   # waiting, across this daemon
+  disable_query_waiting: false       # true rejects queries beyond the active limits at once
   max_tcp_connections: 32            # per attachment, including idle connections
   max_global_tcp_connections: 1024
-  query_timeout: 5s                  # shared across proxy and upstream attempts
+  query_timeout: 5s                  # shared across the wait, proxy, and upstream attempts
 ```
 
-Zero/unset selects these defaults. Admission never waits for capacity: overload
-drops a UDP query or closes a TCP connection. The existing `dns_queries_errors`
-counter also includes these rejections (including TCP accept rejection before a
-query exists). Shutdown cancels active queries and releases connection slots.
-Client socket writes retain their separate five-second bound.
+Zero/unset selects these defaults.
+
+The waiting room absorbs query bursts. A query that finds every active slot of
+its attachment busy waits up to 500 ms for one, or half of `query_timeout` if
+that is shorter. A freed slot goes to the newest waiter, whose client is the
+likeliest to still want the answer. The slot of a query slower than that limit
+goes to the next arrival instead, so waiters can expire while slots stand free.
+Waiters also leave a quarter of `max_global_queries` free, 1,024 at the default,
+for new queries from any attachment. When more than 24 attachments burst at once,
+these can run out and queries are dropped.
+Only plain queries wait: one question and at most an OPT record with eight
+options.
+
+The room closes when waiting stops helping, and Netfence then rejects excess
+queries at once:
+
+- after a wait expires, until the attachment has gone 500 ms without an excess
+  query;
+- for 500 ms after a query slower than 500 ms finishes while every active slot is
+  busy;
+- while the daemon-wide active limit is exhausted or a waiting limit is full.
+
+A query that cannot wait or waits too long gets no response: Netfence drops it
+over UDP and closes its connection over TCP. TCP connections above their own
+limits close on accept. The `dns_queries_errors` counter includes all of these
+rejections, and debug logs name the reason. Shutdown and detach cancel active
+and waiting queries and release connection slots. Client socket writes retain
+their separate five-second bound.
+
+The default room and the active slots absorb a burst of 256 lookups, each asking
+for A and AAAA. A full default room holds about 2 MB per attachment and 23 MB
+across the daemon. The kernel holds a burst until Netfence reads it, so each
+attachment's UDP listener also requests a receive buffer of 480 bytes per active
+slot and waiting place, up to 1 MiB. Linux doubles the request: at the defaults,
+unread packets can take 0.5 MB of kernel memory per attachment, or 0.5 GB across
+1,000 flooded attachments, against 0.2 MB and 0.2 GB with the usual kernel
+default. `net.core.rmem_max` limits the request. A limit of 208 KiB, the default
+on many kernels, holds about 220 lookups; larger bursts need at least 240 KiB,
+and more when you raise `max_waiting_queries`. `disable_query_waiting: true`
+keeps the kernel's default buffer.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,

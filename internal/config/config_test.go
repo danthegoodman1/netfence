@@ -86,6 +86,32 @@ func TestValidateDNSOwnershipFieldOrderIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestValidateDNSWaitingRoomLimits(t *testing.T) {
+	for knob, set := range map[string]func(*Config){
+		"dns.max_waiting_queries":        func(c *Config) { c.DNS.MaxWaitingQueries = -1 },
+		"dns.max_global_waiting_queries": func(c *Config) { c.DNS.MaxGlobalWaitingQueries = -1 },
+	} {
+		cfg := validBase()
+		set(cfg)
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), knob) {
+			t.Errorf("a negative limit should name %s, got %v", knob, err)
+		}
+	}
+}
+
+func TestLoadDisablesQueryWaiting(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "true": true} {
+		t.Setenv("NETFENCE_DNS_DISABLE_QUERY_WAITING", value)
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DNS.DisableQueryWaiting != want {
+			t.Errorf("%q: disable_query_waiting = %v, want %v", value, cfg.DNS.DisableQueryWaiting, want)
+		}
+	}
+}
+
 func TestDNSChurnDefaultsAndValidation(t *testing.T) {
 	cfg, err := Load("")
 	if err != nil {

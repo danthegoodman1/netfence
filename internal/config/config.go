@@ -28,10 +28,16 @@ type Config struct {
 }
 
 type DNSConfig struct {
-	// Zero selects the defaults: 128/4096 active queries and 32/1024
-	// accepted TCP connections per attachment/daemon, with a 5s query deadline.
-	MaxConcurrentQueries    int           `mapstructure:"max_concurrent_queries"`
-	MaxGlobalQueries        int           `mapstructure:"max_global_queries"`
+	// Zero selects the defaults: 128/4096 active queries, 384/4096 queries
+	// waiting for an active slot, and 32/1024 accepted TCP connections per
+	// attachment/daemon, with a 5s query deadline that covers the wait.
+	MaxConcurrentQueries    int `mapstructure:"max_concurrent_queries"`
+	MaxGlobalQueries        int `mapstructure:"max_global_queries"`
+	MaxWaitingQueries       int `mapstructure:"max_waiting_queries"`
+	MaxGlobalWaitingQueries int `mapstructure:"max_global_waiting_queries"`
+	// DisableQueryWaiting rejects queries beyond the active limits at once and
+	// keeps the kernel's default receive buffer.
+	DisableQueryWaiting     bool          `mapstructure:"disable_query_waiting"`
 	MaxTCPConnections       int           `mapstructure:"max_tcp_connections"`
 	MaxGlobalTCPConnections int           `mapstructure:"max_global_tcp_connections"`
 	QueryTimeout            time.Duration `mapstructure:"query_timeout"`
@@ -180,6 +186,7 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("dns.min_filter_ttl", 60*time.Second)
 	v.SetDefault("dns.max_churn_units", 8192)
 	v.SetDefault("dns.churn_window", time.Minute)
+	v.SetDefault("dns.disable_query_waiting", false)
 	v.SetDefault("filter.max_rule_entries", 4096)
 	v.SetDefault("filter.max_dns_rule_entries", 4096)
 	v.SetDefault("filter.bpf_pin_dir", "/sys/fs/bpf/netfence")
@@ -241,6 +248,8 @@ func (c *Config) Validate() error {
 	}{
 		{"dns.max_concurrent_queries", c.DNS.MaxConcurrentQueries},
 		{"dns.max_global_queries", c.DNS.MaxGlobalQueries},
+		{"dns.max_waiting_queries", c.DNS.MaxWaitingQueries},
+		{"dns.max_global_waiting_queries", c.DNS.MaxGlobalWaitingQueries},
 		{"dns.max_tcp_connections", c.DNS.MaxTCPConnections},
 		{"dns.max_global_tcp_connections", c.DNS.MaxGlobalTCPConnections},
 		{"dns.max_ips_per_family", c.DNS.MaxIPsPerFamily},
