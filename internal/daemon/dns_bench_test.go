@@ -501,6 +501,7 @@ func BenchmarkDNSOwnershipNearCapacityNoopExpiry(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		manager.expiry = expiryBound{} // scan on every run
 		if err := manager.expire(now); err != nil {
 			b.Fatal(err)
 		}

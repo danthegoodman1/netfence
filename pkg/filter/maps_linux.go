@@ -8,6 +8,7 @@ package filter
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -109,70 +110,82 @@ func (b bpfProtectedRuleBackend) mapFor(bucket protectedRuleBucket) (*ebpf.Map, 
 	return m, nil
 }
 
+// lpmBatchSize is the most keys one batch lookup copies out of the kernel.
+const lpmBatchSize = 128
+
+// lpmBatchLookup is a variable so tests can fail individual batch calls.
+var lpmBatchLookup = (*ebpf.Map).BatchLookup
+
+// readLPMKeys lists every key of an LPM map. Batch lookups need Linux 5.13 for
+// LPM tries. On any batch error it discards the partial listing and walks the
+// map one key at a time. The listing is complete only if nothing writes the map
+// meanwhile; the kernel's walk can skip live keys while the trie changes.
+func readLPMKeys[K, T any](m *ebpf.Map, convert func(K) T) ([]T, error) {
+	if out, err := batchLPMKeys(m, convert); err == nil {
+		return out, nil
+	}
+	var out []T
+	var key K
+	var value uint8
+	iter := m.Iterate()
+	for iter.Next(&key, &value) {
+		out = append(out, convert(key))
+	}
+	if err := iter.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func batchLPMKeys[K, T any](m *ebpf.Map, convert func(K) T) ([]T, error) {
+	size := min(m.MaxEntries(), lpmBatchSize)
+	keys, values := make([]K, size), make([]uint8, size)
+	var cursor ebpf.MapBatchCursor
+	var out []T
+	for {
+		n, err := lpmBatchLookup(m, &cursor, keys, values, nil)
+		done := errors.Is(err, ebpf.ErrKeyNotExist)
+		if err != nil && !done {
+			return nil, err
+		}
+		for _, key := range keys[:n] {
+			out = append(out, convert(key))
+		}
+		if done {
+			return out, nil
+		}
+		if n == 0 || uint64(len(out)) > uint64(m.MaxEntries()) {
+			return nil, fmt.Errorf("batch lookup did not reach the end of the map")
+		}
+	}
+}
+
 func (b bpfProtectedRuleBackend) keys(bucket protectedRuleBucket) ([]protectedRuleKey, error) {
 	m, err := b.mapFor(bucket)
 	if err != nil {
 		return nil, err
 	}
-	var value uint8
-	var out []protectedRuleKey
 	if bucket == protectedAllowedIPv4 || bucket == protectedDeniedIPv4 {
-		var raw IPv4LPMKey
-		iter := m.Iterate()
-		for iter.Next(&raw, &value) {
+		return readLPMKeys(m, func(raw IPv4LPMKey) protectedRuleKey {
 			key := protectedRuleKey{bucket: bucket, prefixLen: raw.Prefixlen}
 			copy(key.addr[:4], raw.Addr[:])
-			out = append(out, key)
-		}
-		if err := iter.Err(); err != nil {
-			return nil, err
-		}
-	} else {
-		var raw IPv6LPMKey
-		iter := m.Iterate()
-		for iter.Next(&raw, &value) {
-			key := protectedRuleKey{bucket: bucket, prefixLen: raw.Prefixlen}
-			copy(key.addr[:], raw.Addr[:])
-			out = append(out, key)
-		}
-		if err := iter.Err(); err != nil {
-			return nil, err
-		}
+			return key
+		})
 	}
-	sortProtectedRuleKeys(out)
-	return out, nil
+	return readLPMKeys(m, func(raw IPv6LPMKey) protectedRuleKey {
+		return protectedRuleKey{bucket: bucket, prefixLen: raw.Prefixlen, addr: raw.Addr}
+	})
 }
 
 func (b bpfProtectedRuleBackend) count(bucket protectedRuleBucket) (uint32, error) {
-	m, err := b.mapFor(bucket)
+	keys, err := b.keys(bucket)
 	if err != nil {
 		return 0, err
 	}
-	var value uint8
-	var count uint64
-	if bucket == protectedAllowedIPv4 || bucket == protectedDeniedIPv4 {
-		var key IPv4LPMKey
-		iter := m.Iterate()
-		for iter.Next(&key, &value) {
-			count++
-		}
-		if err := iter.Err(); err != nil {
-			return 0, err
-		}
-	} else {
-		var key IPv6LPMKey
-		iter := m.Iterate()
-		for iter.Next(&key, &value) {
-			count++
-		}
-		if err := iter.Err(); err != nil {
-			return 0, err
-		}
-	}
-	if count > uint64(^uint32(0)) {
+	if uint64(len(keys)) > math.MaxUint32 {
 		return 0, fmt.Errorf("%s entry count overflows uint32", bucket)
 	}
-	return uint32(count), nil
+	return uint32(len(keys)), nil
 }
 
 func (b bpfProtectedRuleBackend) capacity(bucket protectedRuleBucket) (uint32, error) {
