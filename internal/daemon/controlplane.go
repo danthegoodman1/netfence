@@ -82,6 +82,11 @@ type pendingSubscription struct {
 	// pendingAcksMu; zero means not dispatched in production (epochs start at 1).
 	sentEpoch uint64
 	timer     *time.Timer // guarded by pendingAcksMu
+	// overdue is set under pendingAcksMu when the response timeout passes
+	// first. An overdue ack applies only while the attachment has received no
+	// policy command since declaredAt, its command count at declaration.
+	overdue    bool
+	declaredAt uint64
 }
 
 type ControlPlaneClient struct {
@@ -151,6 +156,7 @@ type outboundEvent struct {
 var (
 	errSubscriptionAlreadyPending = errors.New("subscription already pending")
 	errSubscriptionQueueFull      = errors.New("send channel full")
+	errOverdueAckSuperseded       = errors.New("ignoring overdue ack: a policy command followed the declaration; send a complete BulkUpdate or reconnect")
 )
 
 // enqueue stamps the event with the current connection epoch and queues it
@@ -690,11 +696,12 @@ func (c *ControlPlaneClient) restoreSubscribeAckTimeout() time.Duration {
 // The sender owns a window slot before registration. If registration
 // fails, the caller returns it. There is only one attempt per ID per epoch.
 func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, candidate restoreCandidate, window chan struct{}) *pendingSubscription {
+	declaredAt := candidate.state.policyCommands.Load()
 	sub := c.server.restoreDeclaration(candidate)
 	if sub == nil {
 		return nil
 	}
-	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window}
+	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window, declaredAt: declaredAt}
 	c.pendingAcksMu.Lock()
 	if ctx.Err() != nil || c.admissionStopped.Load() || c.pendingAcks[sub.Id] != nil {
 		c.pendingAcksMu.Unlock()
@@ -715,9 +722,10 @@ func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, 
 // already have claimed this exact attempt by the time Send returns.
 //
 // The timeout frees the slot so the remaining restores can proceed. The
-// attempt itself stays pending: its ack applies whenever it arrives on this
-// stream, and a disconnect, teardown or stop still removes it. Each restored
-// attachment has at most one entry, which bounds the pending map.
+// attempt itself stays pending: its ack still applies on this stream unless a
+// policy command reaches the attachment first. A disconnect, teardown or stop
+// removes it. Each restored attachment has at most one entry, which bounds the
+// pending map.
 func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 	c.pendingAcksMu.Lock()
 	defer c.pendingAcksMu.Unlock()
@@ -729,6 +737,7 @@ func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 		c.pendingAcksMu.Lock()
 		waiting := c.pendingAcks[pending.sub.Id] == pending
 		if waiting {
+			pending.overdue = true
 			pending.releaseRestoreSlotLocked()
 		}
 		c.pendingAcksMu.Unlock()
@@ -1050,6 +1059,9 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 		return errors.Join(validationErr, quarantineErr)
 	}
 
+	if pending.overdue && prepared != nil {
+		prepared.stillCurrent = func() bool { return pending.state.policyCommands.Load() == pending.declaredAt }
+	}
 	if err := c.server.applyPreparedRules(id, prepared); err != nil {
 		if zeroTimeoutAttach {
 			if errors.Is(err, errProtectedPolicyDurablyDegraded) {
@@ -1115,6 +1127,8 @@ type preparedBulkUpdate struct {
 	preparedDNS *preparedDNSRules
 	allowCIDRs  []parsedCIDR
 	denyCIDRs   []parsedCIDR
+	// stillCurrent, when set, runs under the mutation lease before any change.
+	stillCurrent func() bool
 }
 
 // prepareBulkUpdate validates every nested field before attachment mutation
@@ -1173,6 +1187,9 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 		if preflightErr := state.dns.preflightPreparedRules(preparedDNS); preflightErr != nil {
 			return fmt.Errorf("preflighting DNS configuration: %w", preflightErr)
 		}
+	}
+	if prepared.stillCurrent != nil && !prepared.stillCurrent() {
+		return errOverdueAckSuperseded
 	}
 
 	degradedActivationHeld, holdErr := s.holdAuthoritativeRecoveryIfNeededAdmitted(id, state)

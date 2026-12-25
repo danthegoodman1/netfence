@@ -602,12 +602,12 @@ Notes on re-adopted state:
   `subscribe_ack_timeout` (5s when set to 0), so a silent control plane receives
   at most 32 declarations per timeout. Ordinary event queue pressure cannot
   discard these declarations. The response timer starts after the stream accepts
-  the send. The daemon declares each attachment once per connection and applies
-  the ack whenever it arrives on that connection, in stream order with your other
-  commands. Reply with a fresh `SubscribedAck`: its mode, CIDRs, TTLs, and DNS
-  config are the complete desired state. The daemon applies a delta (unchanged
-  CIDRs are never removed), and clears the restore marker only after the entire
-  ack applies.
+  the send. The daemon declares each attachment once per connection, and an ack
+  that arrives after the timeout still applies on that connection unless a policy
+  command from either API followed the declaration. Reply with a fresh
+  `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
+  desired state. The daemon applies a delta (unchanged CIDRs are never removed),
+  and clears the restore marker only after the entire ack applies.
   A timeout, disconnect, or validation failure leaves enforcement unchanged.
   A disconnect or failed ack ends the attempt, and the next connection declares
   the attachment again.
@@ -706,11 +706,11 @@ cgroup attachments.
 - With `subscribe_ack_timeout: 0`, a new `Attach` returns after queuing
   `Subscribed`; a later ack is still validated and applied. This zero value
   does not disable restored-attachment reconciliation, which runs in the
-  background and accepts its ack for as long as the connection lasts. If a new
-  attachment's later ack hits protected pressure, that attachment is
-  retained in `BLOCK_ALL`; `SubscribedAck` emits neither `CommandResult` nor
-  error `Unsubscribed`, and the daemon does not automatically re-drive the
-  declaration before restart. Detect `policy_degraded` plus its reason,
+  background and accepts a late ack unless a policy command followed the
+  declaration. If a new attachment's later ack hits protected pressure, that
+  attachment is retained in `BLOCK_ALL`; `SubscribedAck` emits neither
+  `CommandResult` nor error `Unsubscribed`, and the daemon does not
+  automatically re-drive the declaration before restart. Detect `policy_degraded` plus its reason,
   occupancy/capacity, and `map_full_drops` in `Heartbeat`, then send a complete
   `BulkUpdate` with `command_id` to obtain an explicit recovery result.
 - Daemon watches for target removal and sends `Unsubscribed` automatically

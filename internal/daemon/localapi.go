@@ -21,6 +21,16 @@ type preparedPolicyCommand struct {
 	apply func(*Server) error
 }
 
+// run is the only way to execute a prepared command. It counts every attempt,
+// including one the server then rejects, because the sender's intent is newer
+// than any overdue restore ack.
+func (p *preparedPolicyCommand) run(s *Server) error {
+	if state := s.getAttachmentState(p.id); state != nil {
+		state.policyCommands.Add(1)
+	}
+	return p.apply(s)
+}
+
 func invalidPolicyCommandf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errInvalidPolicyCommand, fmt.Sprintf(format, args...))
 }
@@ -174,7 +184,7 @@ func (s *Server) ApplyPolicyCommand(cmd *apiv1.ControlCommand) error {
 	if err := s.requireAttachmentReady(prepared.id, true); err != nil {
 		return err
 	}
-	return prepared.apply(s)
+	return prepared.run(s)
 }
 
 func (s *Server) requireAttachmentReady(id string, mutation bool) error {
@@ -232,7 +242,7 @@ func (s *Server) ApplyCommand(ctx context.Context, cmd *apiv1.ControlCommand) (*
 		return nil, status.Error(codes.Unavailable, "daemon is stopping")
 	}
 	defer done()
-	if err := prepared.apply(s); err != nil {
+	if err := prepared.run(s); err != nil {
 		if errors.Is(err, errPolicyDegraded) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
