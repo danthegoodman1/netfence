@@ -486,43 +486,46 @@ func TestDNSReclaimIndexLifetime(t *testing.T) {
 		require.NoError(t, checkDNSReclaimIndex(m))
 		return m
 	}
-	// expire lets n edges expire and runs one expiry pass at once.
-	expire := func(t *testing.T, m *dnsOwnershipManager, n int) {
-		for addr, entry := range m.entries {
-			if n == 0 {
-				break
-			}
-			entry.owners.inlineDeadline = now
-			m.entries[addr] = entry
-			n--
-		}
-		require.NoError(t, m.expire(now))
-	}
-
-	t.Run("policy change", func(t *testing.T) {
+	t.Run("policy change drops it", func(t *testing.T) {
 		m := start(t)
 		require.NoError(t, m.reconcile(m.limits, nil, func(query string) (dnsPolicyOwner, bool) {
 			return dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}, true
 		}, true))
 		require.Nil(t, m.reclaim)
 	})
-	t.Run("backlog", func(t *testing.T) {
-		m := start(t)
-		expire(t, m, dnsReclaimMaxExpired)
-		require.NotNil(t, m.reclaim)
-		require.Equal(t, shape.fill-dnsReclaimMaxExpired, m.reclaim.domains.Len())
-		expire(t, m, dnsReclaimMaxExpired+1)
-		require.Nil(t, m.reclaim)
-	})
-	t.Run("idle", func(t *testing.T) {
-		m := start(t)
-		now = now.Add(dnsReclaimIdle)
-		expire(t, m, 1)
-		require.NotNil(t, m.reclaim)
-		now = now.Add(time.Second)
-		expire(t, m, 1)
-		require.Nil(t, m.reclaim)
-	})
+	for _, test := range []struct {
+		name    string
+		expired int
+		idle    time.Duration
+		kept    bool
+	}{
+		{"small expiry pass follows it", dnsReclaimMaxExpired, 0, true},
+		{"large expiry pass drops it", dnsReclaimMaxExpired + 1, 0, false},
+		{"minute without a plan keeps it", 1, dnsReclaimIdle, true},
+		{"longer without a plan drops it", 1, dnsReclaimIdle + 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := start(t)
+			now = now.Add(test.idle)
+			left := test.expired
+			for addr, entry := range m.entries {
+				if left == 0 {
+					break
+				}
+				entry.owners.inlineDeadline = now
+				m.entries[addr] = entry
+				left--
+			}
+			require.NoError(t, m.expire(now))
+			require.Len(t, m.queryRefs, shape.fill-test.expired)
+			if !test.kept {
+				require.Nil(t, m.reclaim)
+				return
+			}
+			require.NotNil(t, m.reclaim)
+			require.Equal(t, shape.fill-test.expired, m.reclaim.domains.Len())
+		})
+	}
 }
 
 // TestDNSReclaimAuditStopsAWrongIndex hides the next victim from the index. The
