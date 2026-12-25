@@ -25,6 +25,7 @@ type decisionModel struct {
 	*proxyAttachment
 	grants map[string]*modelGrant // by name and query type
 	change int                    // policy changes and new streams so far
+	edits  int                    // changes to the DNS policy so far
 	mode   apiv1.DnsMode
 	open   map[string]time.Duration // address -> latest moment an answer allows
 }
@@ -101,6 +102,12 @@ func modelTTL(decision DnsProxyDecision) time.Duration {
 // modelRemainingTTL is the whole seconds left of the answer's own TTL.
 func modelRemainingTTL(grant *modelGrant, now modelInstant) int64 {
 	return int64((modelTTL(grant.decision) - now.since(grant.asked)) / time.Second)
+}
+
+// editDNS records a change to the DNS policy, which drops every address.
+func (m *decisionModel) editDNS() {
+	m.edits++
+	clear(m.open)
 }
 
 func (m *decisionModel) keepOpen(ip string, until time.Duration) {
@@ -335,6 +342,24 @@ func (w *decisionWorld) silence(m *decisionModel) {
 	w.lookup(m, name, dns.TypeA)
 }
 
+// readmit evicts every address late in a decision's life and looks its name up
+// again. An address that reuse admits anew must still close on time.
+func (w *decisionWorld) readmit(m *decisionModel) {
+	name := pick(w.r, "a.example.", "b.example.", "c.b.example.")
+	w.lookup(m, name, dns.TypeA)
+	w.advance(pick(w.r, 9*time.Second, 35*time.Second, 50*time.Second))
+	w.sweep()
+	for ip := range m.open {
+		evictDNSAddress(w.t, m.proxyAttachment, ip)
+		delete(m.open, ip)
+	}
+	w.lookup(m, name, dns.TypeA)
+	for range 5 {
+		w.sweep()
+		w.advance(pick(w.r, time.Second, 5*time.Second, 9*time.Second))
+	}
+}
+
 // endSilence delivers what the network held back.
 func (w *decisionWorld) endSilence() {
 	w.link.state = linkWorks
@@ -369,9 +394,16 @@ func (w *decisionWorld) step() {
 		w.disturb(m)
 	case 11:
 		w.silence(m)
+	case 12:
+		w.readmit(m)
 	default:
 		w.lookup(m, pick(w.r, "a.example.", "b.example.", "c.b.example."), pick(w.r, dns.TypeA, dns.TypeTXT))
 	}
+	w.sweep()
+}
+
+// sweep runs the janitor and compares the open addresses with the model's.
+func (w *decisionWorld) sweep() {
 	w.server.sweepExpiredTTLs(w.server.now())
 	for _, m := range w.models {
 		var want []string
@@ -391,7 +423,7 @@ func (w *decisionWorld) step() {
 
 func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 	key := name + dns.TypeToString[qtype]
-	started, change, before := w.now, m.change, m.asked.Load()
+	started, edits, before := w.now, m.edits, m.asked.Load()
 	previous := m.grants[key]
 	inProxy := m.mode == apiv1.DnsMode_DNS_MODE_PROXY
 	mayReuse := inProxy && m.live(previous, w.now) && w.inTouch(previous)
@@ -431,8 +463,9 @@ func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 			require.Equal(w.t, dns.RcodeServerFailure, resp.Rcode)
 			return
 		}
-		if resp.Rcode == dns.RcodeServerFailure && m.change != change {
-			return // a DNS policy change rejects answers in flight
+		if m.edits != edits { // a DNS policy change rejects answers in flight
+			require.Equal(w.t, dns.RcodeServerFailure, resp.Rcode)
+			return
 		}
 	} else {
 		w.reuses++
@@ -521,7 +554,7 @@ func (w *decisionWorld) disturb(m *decisionModel) {
 			command(&apiv1.ControlCommand{Id: m.id, Command: &apiv1.ControlCommand_SetDnsMode{SetDnsMode: &apiv1.SetDnsMode{Mode: mode}}})
 		}
 		m.mode = mode
-		clear(m.open)
+		m.editDNS()
 	}
 	switch w.r.IntN(22) {
 	case 0, 1, 2, 3, 4:
@@ -551,7 +584,7 @@ func (w *decisionWorld) disturb(m *decisionModel) {
 		} else {
 			command(&apiv1.ControlCommand{Id: m.id, Command: &apiv1.ControlCommand_RemoveDomain{RemoveDomain: "unrelated.example"}})
 		}
-		clear(m.open)
+		m.editDNS()
 	case 12:
 		w.newStream()
 	case 13: // the wall clock is set, or the host was suspended
@@ -580,5 +613,5 @@ func (w *decisionWorld) bulk(m *decisionModel) {
 	}))
 	m.change++
 	m.mode = apiv1.DnsMode_DNS_MODE_PROXY
-	clear(m.open)
+	m.editDNS()
 }
