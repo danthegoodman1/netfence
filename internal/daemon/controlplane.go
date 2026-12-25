@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,9 @@ const (
 	// grpc-go clamps the ping interval to a 10s minimum client-side.
 	defaultKeepaliveTime    = 30 * time.Second
 	defaultKeepaliveTimeout = 10 * time.Second
+	// outboundQueueSize holds the results of a command burst that applies
+	// faster than sendLoop can report it. A full queue drops events.
+	outboundQueueSize = 8192
 	// A configured subscribe_ack_timeout of zero deliberately lets a new
 	// Attach return without waiting, but restored attachments must still be
 	// ack-driven: otherwise their needsResync flag could never be cleared
@@ -179,7 +183,7 @@ func NewControlPlaneClient(url string, server *Server, logger zerolog.Logger, me
 		keepaliveTimeout:    defaultKeepaliveTimeout,
 		reconnectBackoffMax: defaultReconnectBackoffMax,
 		state:               apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED,
-		sendCh:              make(chan outboundEvent, 100),
+		sendCh:              make(chan outboundEvent, outboundQueueSize),
 		pendingAcks:         make(map[string]*pendingSubscription),
 	}
 }
@@ -730,6 +734,11 @@ func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.Daem
 		}
 
 		c.handleCommandForEpoch(cmd, epoch)
+		// Give sendLoop a turn before a burst of commands fills the queue. A
+		// yield never waits for the peer.
+		if len(c.sendCh) > cap(c.sendCh)/2 {
+			runtime.Gosched()
+		}
 	}
 }
 

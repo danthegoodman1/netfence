@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -183,6 +184,35 @@ func TestDomainEditsLoadPolicyWithoutReconciling(t *testing.T) {
 	require.NoError(t, f.server.AllowDomain(f.id, "over.example", false))
 	require.Zero(t, f.sink.reconciles)
 	assertDNSOwnershipIndexes(t, f.sink.manager)
+}
+
+// The daemon can apply a burst of edits before its send loop runs once, and
+// still reports every outcome. A full queue drops results; it never delays an
+// edit.
+func TestDomainEditBurstReportsEveryResult(t *testing.T) {
+	f := newDomainEditFixture(t, newFakeClock())
+	require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST}))
+	client := NewControlPlaneClient("", f.server, zerolog.Nop(), nil, 0, nil)
+	allow := func(commandID, domain string) {
+		client.handleCommand(&apiv1.ControlCommand{Id: f.id, CommandId: commandID,
+			Command: &apiv1.ControlCommand_AllowDomain{AllowDomain: &apiv1.DomainEntry{Domain: domain}}})
+	}
+	const burst = 5000
+	for i := 0; i < burst; i++ {
+		allow(fmt.Sprint(i), [...]string{"a.example", "bad..name"}[i%2])
+	}
+	client.SendUnsubscribed(&apiv1.Unsubscribed{Id: f.id})
+	require.Len(t, client.sendCh, burst+1)
+	for i, result := range drainCommandResults(t, client) {
+		require.Equal(t, fmt.Sprint(i), result.CommandId)
+		require.Equal(t, i%2 == 0, result.Success)
+	}
+
+	for client.enqueue(outboundEvent{event: &apiv1.DaemonEvent{}}) {
+	}
+	allow("dropped", "b.example")
+	require.Contains(t, f.dns.allowedDomains, "b.example")
+	require.Empty(t, drainCommandResults(t, client))
 }
 
 // Every edit closes an expired allow at once, whichever domain it names.
