@@ -7,8 +7,23 @@ import (
 	"time"
 )
 
-// dnsReclaimRank orders reclamation candidates: the fewest physical keys lost,
-// then the least recently observed, then the lowest address and query.
+const (
+	// dnsReclaimMaxExpired is how many expired edges the index follows at once.
+	// A larger backlog takes the full plan, and a larger expiry pass drops the
+	// index.
+	dnsReclaimMaxExpired = 256
+	// dnsReclaimRestPlans is how many plans skip the index after it could not
+	// finish one, so failed attempts add little to the cost of full plans.
+	dnsReclaimRestPlans = 8
+	// dnsReclaimAuditPeriod is how many indexed plans one audit covers.
+	dnsReclaimAuditPeriod = 1024
+	// dnsReclaimIdle is how long an unused index outlives its last plan.
+	dnsReclaimIdle = time.Minute
+)
+
+// dnsReclaimRank orders reclamation candidates as selectDNSLRUEvictions does:
+// the fewest physical keys lost, then the least recently observed, then the
+// lowest address and query. The zero rank precedes every candidate.
 type dnsReclaimRank struct {
 	collateral int
 	stamp      time.Time
@@ -33,35 +48,17 @@ type dnsReclaimItem[K comparable] struct {
 	key  K
 	rank dnsReclaimRank
 	pos  int
-	plan uint64 // the plan which last ranked it exactly
+	pick uint64 // the pick which last ranked it
 }
 
-// dnsReclaimQueue is a heap of the candidates for one limit. A nil queue
-// ignores every change, so the graph can report to queues no plan has needed.
-//
-// Ranks are lower bounds. A resolver refresh moves a candidate later, so it
-// leaves the queue alone; a change which may move one earlier lowers its rank
-// at once. A plan reranks the front before taking it.
+// dnsReclaimQueue is a heap of the candidates for one limit. Ranks are lower
+// bounds: a change which may move a candidate earlier calls touch, a change
+// which can only move it later does nothing, and pick ranks the front again
+// before it takes it. A nil queue ignores every change.
 type dnsReclaimQueue[K comparable] struct {
-	idx   *dnsReclaimIndex
 	items []*dnsReclaimItem[K]
 	byKey map[K]*dnsReclaimItem[K]
-	// exact ranks one key, or reports that it is no candidate.
-	exact func(K) (dnsReclaimRank, bool)
-}
-
-// newDNSReclaimQueue files the candidates among the keys which each yields.
-func newDNSReclaimQueue[K comparable](idx *dnsReclaimIndex, size int, each func(func(K)), exact func(K) (dnsReclaimRank, bool)) *dnsReclaimQueue[K] {
-	q := &dnsReclaimQueue[K]{idx: idx, items: make([]*dnsReclaimItem[K], 0, size), byKey: make(map[K]*dnsReclaimItem[K], size), exact: exact}
-	each(func(key K) {
-		if rank, ok := exact(key); ok {
-			item := &dnsReclaimItem[K]{key: key, rank: rank, pos: len(q.items), plan: idx.plan}
-			q.items = append(q.items, item)
-			q.byKey[key] = item
-		}
-	})
-	heap.Init(q)
-	return q
+	picks uint64
 }
 
 func (q *dnsReclaimQueue[K]) Len() int           { return len(q.items) }
@@ -83,90 +80,69 @@ func (q *dnsReclaimQueue[K]) Pop() any {
 	return item
 }
 
-func (q *dnsReclaimQueue[K]) has(key K) bool { return q != nil && q.byKey[key] != nil }
-
-// lower files key no later than rank.
-func (q *dnsReclaimQueue[K]) lower(key K, rank dnsReclaimRank) {
+// touch moves key to the front, where the next pick ranks it.
+func (q *dnsReclaimQueue[K]) touch(key K) {
 	if q == nil {
 		return
 	}
 	item := q.byKey[key]
 	if item == nil {
-		item = &dnsReclaimItem[K]{key: key, rank: rank}
+		item = &dnsReclaimItem[K]{key: key}
 		q.byKey[key] = item
 		heap.Push(q, item)
 		return
 	}
-	item.plan = 0
-	old := item.rank
-	item.rank.collateral = min(old.collateral, rank.collateral)
-	if rank.stamp.Before(old.stamp) {
-		item.rank.stamp = rank.stamp
-	}
-	if rank.addr.Less(old.addr) {
-		item.rank.addr = rank.addr
-	}
-	if item.rank.less(old) {
-		heap.Fix(q, item.pos)
-	}
+	item.rank, item.pick = dnsReclaimRank{}, 0
+	heap.Fix(q, item.pos)
 }
 
 func (q *dnsReclaimQueue[K]) remove(key K) {
-	if q.has(key) {
+	if q != nil && q.byKey[key] != nil {
 		heap.Remove(q, q.byKey[key].pos)
 		delete(q.byKey, key)
 	}
 }
 
-// rerank moves one item to its exact rank.
-func (q *dnsReclaimQueue[K]) rerank(item *dnsReclaimItem[K]) {
-	rank, ok := q.exact(item.key)
-	if !ok {
-		q.remove(item.key)
-		return
-	}
-	item.rank, item.plan = rank, q.idx.plan
-	heap.Fix(q, item.pos)
-}
-
-// reclaim takes the need lowest-ranked candidates and returns how many it could
-// not find. take reports false for one which the response protects.
-func (q *dnsReclaimQueue[K]) reclaim(need uint64, take func(K) bool) uint64 {
-	var held []dnsReclaimItem[K]
-	for need != 0 && len(q.items) != 0 {
+// pick returns up to need candidates in rank order and leaves all of them
+// queued. rank reports false for a key which the plan protects.
+func (q *dnsReclaimQueue[K]) pick(need uint64, rank func(K) (dnsReclaimRank, bool)) (picked []K) {
+	q.picks++
+	var taken []*dnsReclaimItem[K]
+	for uint64(len(picked)) < need && len(q.items) != 0 {
 		front := q.items[0]
-		if front.plan != q.idx.plan {
-			q.rerank(front)
-		} else if take(front.key) {
-			need--
+		if front.pick != q.picks {
+			exact, eligible := rank(front.key)
+			if eligible {
+				front.rank, front.pick = exact, q.picks
+				heap.Fix(q, 0)
+				continue
+			}
 		} else {
-			held = append(held, *front)
-			q.remove(front.key)
+			picked = append(picked, front.key)
 		}
+		taken = append(taken, heap.Pop(q).(*dnsReclaimItem[K]))
 	}
-	for _, item := range held {
-		q.lower(item.key, item.rank)
+	for _, item := range taken {
+		item.rank, item.pick = dnsReclaimRank{}, 0
+		heap.Push(q, item)
 	}
-	return need
+	return picked
 }
 
-// dnsReclaimIndex keeps the ownership graph in reclamation order. Each queue
-// fills when a plan first needs it, and every edge change maintains it from
-// then on. An attachment below its limits has no index.
+// dnsReclaimIndex finds the next hosts to evict without scanning the graph. It
+// serves the tracked-domain and policy-owner limits. Each queue fills when a
+// plan first needs it, and every edge change maintains it from then on. Ranks
+// assume that the plan which made them commits, so a plan which fails drops the
+// index. An attachment below its limits has none.
 type dnsReclaimIndex struct {
 	m    *dnsOwnershipManager
-	plan uint64
-
-	// keys and restored hold whole addresses by family. A provisional edge pins
-	// a restored address, whose normal edges alone are reclaimable.
-	keys, restored [2]*dnsReclaimQueue[netip.Addr]
-	edges          *dnsReclaimQueue[netip.Addr] // addresses by oldest edge, shared ones first
-	expiry         *dnsReclaimQueue[netip.Addr] // addresses by earliest deadline
-	owners         map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
-	domains        *dnsReclaimQueue[string]
-	// queries holds the edges of each live domain which no policy rule
+	due  time.Time // no finite deadline is earlier; zero without one
+	used time.Time
+	// queries holds the edges of each live query which no policy rule
 	// configures. It fills with domains.
 	queries map[string]map[dnsQueryEdge]struct{}
+	domains *dnsReclaimQueue[string]
+	owners  map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
 }
 
 type dnsQueryEdge struct {
@@ -174,8 +150,150 @@ type dnsQueryEdge struct {
 	owner dnsPolicyOwner
 }
 
-func newDNSReclaimIndex(m *dnsOwnershipManager) *dnsReclaimIndex {
-	return &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
+func newDNSReclaimQueue[K comparable](keys []K, rank func(K) (dnsReclaimRank, bool)) *dnsReclaimQueue[K] {
+	q := &dnsReclaimQueue[K]{items: make([]*dnsReclaimItem[K], 0, len(keys)), byKey: make(map[K]*dnsReclaimItem[K], len(keys))}
+	for _, key := range keys {
+		item := &dnsReclaimItem[K]{key: key}
+		if exact, eligible := rank(key); eligible {
+			item.rank = exact
+		}
+		q.byKey[key] = item
+		q.Push(item)
+	}
+	heap.Init(q)
+	return q
+}
+
+func (idx *dnsReclaimIndex) domainQueue(p *dnsReclaimPlan) *dnsReclaimQueue[string] {
+	if idx.domains == nil {
+		idx.queries = make(map[string]map[dnsQueryEdge]struct{})
+		for addr, entry := range idx.m.entries {
+			entry.owners.each(func(key dnsOwnershipKey, _ time.Time) { idx.file(addr, key) })
+		}
+		queries := make([]string, 0, len(idx.queries))
+		for query := range idx.queries {
+			queries = append(queries, query)
+		}
+		idx.domains = newDNSReclaimQueue(queries, p.rankQuery)
+	}
+	return idx.domains
+}
+
+func (idx *dnsReclaimIndex) ownerQueue(p *dnsReclaimPlan) *dnsReclaimQueue[netip.Addr] {
+	owner := p.edge.owner
+	if idx.owners[owner] == nil {
+		refs := idx.m.ownerIPRefs[owner]
+		addrs := make([]netip.Addr, 0, refs.uniqueLen())
+		if refs.firstCount != 0 {
+			addrs = append(addrs, refs.firstAddr)
+		}
+		for addr := range refs.overflow {
+			addrs = append(addrs, addr)
+		}
+		idx.owners[owner] = newDNSReclaimQueue(addrs, p.rankOwned)
+	}
+	return idx.owners[owner]
+}
+
+func (idx *dnsReclaimIndex) note(deadline time.Time) {
+	if idx.due.IsZero() || deadline.Before(idx.due) {
+		idx.due = deadline
+	}
+}
+
+// file records one edge of a query which no policy rule configures.
+func (idx *dnsReclaimIndex) file(addr netip.Addr, key dnsOwnershipKey) {
+	edges := idx.queries[key.query]
+	if edges == nil {
+		if _, configured := idx.m.policyDomains[key.query]; configured {
+			return
+		}
+		edges = make(map[dnsQueryEdge]struct{})
+		idx.queries[key.query] = edges
+	}
+	edges[dnsQueryEdge{addr, key.owner}] = struct{}{}
+}
+
+// inserted follows an admitted edge. first is the inline edge of addr. If one
+// query or owner held addr alone until now, first names it, and losing addr
+// costs that holder one physical key fewer.
+func (idx *dnsReclaimIndex) inserted(addr netip.Addr, first, key dnsOwnershipKey, deadline time.Time) {
+	if idx == nil {
+		return
+	}
+	idx.note(deadline)
+	if idx.domains != nil {
+		idx.file(addr, key)
+		for _, query := range []string{first.query, key.query} {
+			if idx.queries[query] != nil {
+				idx.domains.touch(query)
+			}
+		}
+	}
+	idx.owners[first.owner].touch(addr)
+	idx.owners[key.owner].touch(addr)
+}
+
+// released follows a removed edge. owned reports whether another query still
+// binds addr to the same owner.
+func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned bool) {
+	if idx == nil {
+		return
+	}
+	if edges := idx.queries[key.query]; edges != nil {
+		if delete(edges, dnsQueryEdge{addr, key.owner}); len(edges) != 0 {
+			idx.domains.touch(key.query)
+		} else {
+			delete(idx.queries, key.query)
+			idx.domains.remove(key.query)
+		}
+	}
+	if owned {
+		idx.owners[key.owner].touch(addr)
+	} else if q := idx.owners[key.owner]; q != nil {
+		if q.remove(addr); len(q.items) == 0 {
+			delete(idx.owners, key.owner)
+		}
+	}
+}
+
+// refreshed follows a resolver refresh. A refresh moves a query earlier only
+// while the clock stands still, when a lower address can tie its newest
+// observation.
+func (idx *dnsReclaimIndex) refreshed(query string, observed time.Time) {
+	if idx != nil && idx.queries[query] != nil && !idx.domains.byKey[query].rank.stamp.Before(observed) {
+		idx.domains.touch(query)
+	}
+}
+
+func (idx *dnsReclaimIndex) idle(now time.Time) bool {
+	return idx != nil && now.Sub(idx.used) > dnsReclaimIdle
+}
+
+// dnsReclaimPlan works out one admission under pressure and leaves the graph
+// alone. Its counters start from the manager's and follow the response, the
+// expired edges and the victims.
+type dnsReclaimPlan struct {
+	m        *dnsOwnershipManager
+	idx      *dnsReclaimIndex
+	now      time.Time
+	edge     dnsOwnershipKey
+	incoming map[netip.Addr]time.Time
+	victim   string // the query which loses every edge
+
+	keys                     [2]uint64 // per family
+	edges, domains, ownerIPs uint64
+	drops                    []dnsDroppedEdge
+	addrLeft                 map[netip.Addr]int // edges left on each changed address
+	queryLeft                map[string]uint64
+	ownerLeft                map[netip.Addr]uint64 // references left from edge.owner
+	added, removed           []net.IP
+	evicted                  int
+}
+
+type dnsDroppedEdge struct {
+	addr netip.Addr
+	key  dnsOwnershipKey
 }
 
 func dnsFamily(addr netip.Addr) int {
@@ -185,502 +303,334 @@ func dnsFamily(addr netip.Addr) int {
 	return 0
 }
 
-func (idx *dnsReclaimIndex) eachAddress(fn func(netip.Addr)) {
-	for addr := range idx.m.entries {
-		fn(addr)
-	}
+func dnsDeadlineExpired(deadline, now time.Time) bool {
+	return !deadline.IsZero() && !deadline.After(now)
 }
 
-func (idx *dnsReclaimIndex) expiryQueue() *dnsReclaimQueue[netip.Addr] {
-	if idx.expiry == nil {
-		idx.expiry = newDNSReclaimQueue(idx, len(idx.m.entries), idx.eachAddress, func(addr netip.Addr) (dnsReclaimRank, bool) {
-			rank := dnsReclaimRank{addr: addr}
-			idx.m.entries[addr].owners.each(func(_ dnsOwnershipKey, deadline time.Time) {
-				if !deadline.IsZero() && (rank.stamp.IsZero() || deadline.Before(rank.stamp)) {
-					rank.stamp = deadline
-				}
-			})
-			return rank, !rank.stamp.IsZero()
-		})
+// planIndexed plans an admission which exceeds the tracked-domain or the
+// policy-owner limit. It returns nil whenever the full plan must decide:
+// another limit binds, restored keys remain, many edges have expired, too few
+// victims exist, or the index disagrees with the aggregates.
+func (m *dnsOwnershipManager) planIndexed(edge dnsOwnershipKey, deadlines map[netip.Addr]time.Time, now time.Time) *dnsReclaimPlan {
+	if m.reclaimOff {
+		return nil
 	}
-	return idx.expiry
-}
-
-func (idx *dnsReclaimIndex) edgeQueue() *dnsReclaimQueue[netip.Addr] {
-	if idx.edges == nil {
-		idx.edges = newDNSReclaimQueue(idx, len(idx.m.entries), idx.eachAddress, func(addr netip.Addr) (dnsReclaimRank, bool) {
-			rank, found := dnsReclaimRank{addr: addr}, false
-			owners := idx.m.entries[addr].owners
-			if owners.len() == 1 {
-				rank.collateral = 1
-			}
-			owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
-				if key.owner.kind != dnsOwnerProvisional && (!found || observed.Before(rank.stamp)) {
-					rank.stamp, found = observed, true
-				}
-			})
-			return rank, found
-		})
+	p := &dnsReclaimPlan{
+		m: m, now: now, edge: edge,
+		// The plan escapes. Copying keeps the caller's map on its stack, where a
+		// refresh allocates nothing.
+		incoming: make(map[netip.Addr]time.Time, len(deadlines)),
+		keys:     [2]uint64{m.physicalIPv4, m.physicalIPv6},
+		edges:    m.edgeCount, domains: m.trackedDomains,
 	}
-	return idx.edges
-}
-
-// addressQueues returns the keys and restored queues of one family.
-func (idx *dnsReclaimIndex) addressQueues(family int) (keys, restored *dnsReclaimQueue[netip.Addr]) {
-	if idx.keys[family] == nil {
-		fill := func(pinned bool) *dnsReclaimQueue[netip.Addr] {
-			return newDNSReclaimQueue(idx, 0, func(file func(netip.Addr)) {
-				for addr, entry := range idx.m.entries {
-					if dnsFamily(addr) == family && entryHasNormalOwner(entry) && entryHasProvisionalOwner(entry) == pinned {
-						file(addr)
-					}
-				}
-			}, func(addr netip.Addr) (dnsReclaimRank, bool) {
-				return dnsReclaimRank{stamp: idx.m.entries[addr].lastObserved, addr: addr}, true
-			})
-		}
-		idx.keys[family], idx.restored[family] = fill(false), fill(true)
+	p.count(deadlines)
+	maxDomains, maxOwned := uint64(m.limits.maxTrackedDomains), uint64(m.limits.maxIPsPerPolicyDomain)
+	if (p.domains <= maxDomains && p.ownerIPs <= maxOwned) || uint64(len(deadlines)) > maxOwned {
+		return nil
 	}
-	return idx.keys[family], idx.restored[family]
-}
-
-// ownerQueue ranks the addresses of one policy owner by its newest edge there.
-func (idx *dnsReclaimIndex) ownerQueue(owner dnsPolicyOwner) *dnsReclaimQueue[netip.Addr] {
-	if idx.owners[owner] == nil {
-		refs := idx.m.ownerIPRefs[owner]
-		idx.owners[owner] = newDNSReclaimQueue(idx, refs.uniqueLen(), refs.each, func(addr netip.Addr) (dnsReclaimRank, bool) {
-			rank := dnsReclaimRank{collateral: 1, addr: addr}
-			idx.m.entries[addr].owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
-				if key.owner != owner {
-					rank.collateral = 0
-				} else if rank.stamp.Before(observed) {
-					rank.stamp = observed
-				}
-			})
-			return rank, true
-		})
+	if m.reclaimRest != 0 {
+		m.reclaimRest--
+		return nil
 	}
-	return idx.owners[owner]
-}
-
-// domainQueue ranks each query by its newest edge. This avoids partially
-// destroying a multi-address query merely because its first member is older
-// than a complete, more-useful single-address query.
-func (idx *dnsReclaimIndex) domainQueue() *dnsReclaimQueue[string] {
-	if idx.domains == nil {
-		idx.queries = make(map[string]map[dnsQueryEdge]struct{})
-		for addr, entry := range idx.m.entries {
-			entry.owners.each(func(key dnsOwnershipKey, _ time.Time) { idx.fileQueryEdge(addr, key) })
-		}
-		idx.domains = newDNSReclaimQueue(idx, len(idx.queries), func(file func(string)) {
-			for query := range idx.queries {
-				file(query)
-			}
-		}, func(query string) (dnsReclaimRank, bool) {
-			rank := dnsReclaimRank{query: query}
-			freed := make(map[netip.Addr]struct{})
-			for edge := range idx.queries[query] {
-				owners := idx.m.entries[edge.addr].owners
-				observed := owners.observed(dnsOwnershipKey{query: query, owner: edge.owner})
-				if !rank.addr.IsValid() || rank.stamp.Before(observed) || (rank.stamp.Equal(observed) && edge.addr.Less(rank.addr)) {
-					rank.stamp, rank.addr = observed, edge.addr
-				}
-				if owners.len() == 1 {
-					rank.collateral++
-				} else if _, sole := owners.soleQuery(dnsOwnershipKey{}); sole {
-					freed[edge.addr] = struct{}{}
-				}
-			}
-			rank.collateral += len(freed)
-			return rank, true
-		})
-	}
-	return idx.domains
-}
-
-// fileQueryEdge files one edge of a query which no policy rule configures.
-func (idx *dnsReclaimIndex) fileQueryEdge(addr netip.Addr, key dnsOwnershipKey) {
-	if _, configured := idx.m.policyDomains[key.query]; configured || key.owner.kind == dnsOwnerProvisional {
-		return
-	}
-	edges := idx.queries[key.query]
-	if edges == nil {
-		edges = make(map[dnsQueryEdge]struct{})
-		idx.queries[key.query] = edges
-	}
-	edges[dnsQueryEdge{addr, key.owner}] = struct{}{}
-}
-
-// inserted files one new edge of entry.
-func (idx *dnsReclaimIndex) inserted(addr netip.Addr, entry dnsOwnedIP, key dnsOwnershipKey, deadline, observed time.Time) {
-	if idx == nil {
-		return
-	}
-	normal := key.owner.kind != dnsOwnerProvisional
-	if idx.domains != nil {
-		// Whoever held addr alone now shares it, so its removal frees one key fewer.
-		if query, sole := entry.owners.soleQuery(key); sole && idx.queries[query] != nil {
-			idx.domains.lower(query, dnsReclaimRank{query: query})
-		}
-		if idx.fileQueryEdge(addr, key); idx.queries[key.query] != nil {
-			idx.domains.lower(key.query, dnsReclaimRank{stamp: observed, query: key.query})
-		}
-	}
-	// If one owner held every earlier edge, the inline edge names it.
-	idx.owners[entry.owners.inlineKey.owner].lower(addr, dnsReclaimRank{addr: addr})
-	idx.owners[key.owner].lower(addr, dnsReclaimRank{addr: addr})
-
-	if normal && !deadline.IsZero() {
-		idx.expiry.lower(addr, dnsReclaimRank{stamp: deadline, addr: addr})
-	}
-	if normal || idx.edges.has(addr) {
-		rank := dnsReclaimRank{stamp: observed, addr: addr}
-		if entry.owners.len() == 1 {
-			rank.collateral = 1
-		}
-		idx.edges.lower(addr, rank)
-	}
-	if !normal {
-		idx.unfile(addr)
-	}
-	idx.file(addr, entry)
-}
-
-// removed unfiles one edge. owned reports whether another query still binds
-// addr to the same owner.
-func (idx *dnsReclaimIndex) removed(addr netip.Addr, key dnsOwnershipKey, owned bool) {
-	if idx == nil {
-		return
-	}
-	if key.owner.kind == dnsOwnerProvisional {
-		idx.unfile(addr)
-		return
-	}
-	if edges := idx.queries[key.query]; edges != nil {
-		delete(edges, dnsQueryEdge{addr, key.owner})
-		if len(edges) != 0 {
-			idx.domains.lower(key.query, dnsReclaimRank{query: key.query})
-		} else {
-			idx.domains.remove(key.query)
-			delete(idx.queries, key.query)
-		}
-	}
-	if owned {
-		idx.owners[key.owner].lower(addr, dnsReclaimRank{addr: addr})
-	} else if owner := idx.owners[key.owner]; owner != nil {
-		owner.remove(addr)
-		if len(owner.items) == 0 {
-			delete(idx.owners, key.owner)
-		}
-	}
-}
-
-// settle refiles an address which lost edges.
-func (idx *dnsReclaimIndex) settle(addr netip.Addr, entry dnsOwnedIP) {
-	if idx == nil {
-		return
-	}
-	if !entryHasNormalOwner(entry) {
-		idx.expiry.remove(addr)
-		idx.edges.remove(addr)
-		idx.unfile(addr)
-		return
-	}
-	if idx.edges.has(addr) {
-		idx.edges.byKey[addr].plan = 0
-	}
-	idx.file(addr, entry)
-}
-
-// file puts an address in keys, or in restored while a provisional edge pins it.
-func (idx *dnsReclaimIndex) file(addr netip.Addr, entry dnsOwnedIP) {
-	queue, restored := idx.keys[dnsFamily(addr)], idx.restored[dnsFamily(addr)]
-	if queue == nil || !entryHasNormalOwner(entry) {
-		return
-	}
-	if !queue.has(addr) && (restored.has(addr) || entryHasProvisionalOwner(entry)) {
-		queue = restored
-	}
-	queue.lower(addr, dnsReclaimRank{stamp: entry.lastObserved, addr: addr})
-}
-
-func (idx *dnsReclaimIndex) unfile(addr netip.Addr) {
-	idx.keys[dnsFamily(addr)].remove(addr)
-	idx.restored[dnsFamily(addr)].remove(addr)
-}
-
-// refreshed follows a resolver refresh. A refresh moves a query earlier only
-// while the clock stands still, when a lower address can tie its newest
-// observation.
-func (idx *dnsReclaimIndex) refreshed(query string, observed time.Time) {
-	if idx != nil && idx.domains.has(query) && !idx.domains.byKey[query].rank.stamp.Before(observed) {
-		idx.domains.lower(query, dnsReclaimRank{stamp: observed, query: query})
-	}
-}
-
-// expiryBacklogLimit bounds the expired edges worth unlinking from the index one
-// by one.
-func (m *dnsOwnershipManager) expiryBacklogLimit() uint64 { return 8 + m.edgeCount/8 }
-
-// expiredAddresses returns the addresses which hold an expired edge and counts
-// those edges. It stops once the count exceeds limit.
-func (m *dnsOwnershipManager) expiredAddresses(now time.Time, limit uint64) (addrs []netip.Addr, count uint64) {
 	if m.reclaim == nil {
-		for addr, entry := range m.entries {
-			if edges := entry.owners.countExpired(now); edges != 0 {
-				count += uint64(edges)
-				addrs = append(addrs, addr)
-				if count > limit {
-					break
-				}
-			}
-		}
-		return addrs, count
+		m.reclaim = &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
 	}
-	q := m.reclaim.expiryQueue()
-	var extended []*dnsReclaimItem[netip.Addr]
-	for next := []int{0}; len(next) != 0 && count <= limit; {
-		i := next[len(next)-1]
-		next = next[:len(next)-1]
-		if i >= len(q.items) || q.items[i].rank.stamp.After(now) {
-			continue
-		}
-		next = append(next, 2*i+1, 2*i+2)
-		if edges := m.entries[q.items[i].key].owners.countExpired(now); edges != 0 {
-			count += uint64(edges)
-			addrs = append(addrs, q.items[i].key)
-		} else {
-			extended = append(extended, q.items[i])
-		}
+	p.idx = m.reclaim
+	p.idx.used = now
+	if !p.reclaim(maxDomains, maxOwned) {
+		m.reclaim, m.reclaimRest = nil, dnsReclaimRestPlans
+		return nil
 	}
-	for _, item := range extended {
-		q.rerank(item)
-	}
-	return addrs, count
+	m.reclaimPlans++
+	return p
 }
 
-// dnsReclaimPlan applies one response to the graph in place. It keeps what a
-// failure needs to restore the graph until the exact-map transaction commits.
-type dnsReclaimPlan struct {
-	m        *dnsOwnershipManager
-	edge     dnsOwnershipKey
-	incoming map[netip.Addr]time.Time
-	undo     []dnsEdgeChange    // the inverse of every edge change
-	replaced *dnsOwnershipGraph // the whole graph, if the plan edits a copy
-	added    []net.IP
-	gone     []net.IP // expired and evicted addresses; a copy omits the expired
-	evicted  int
-}
-
-func (m *dnsOwnershipManager) newReclaimPlan(edge dnsOwnershipKey, incoming map[netip.Addr]time.Time) *dnsReclaimPlan {
-	// The plan escapes. Copying keeps the caller's map on its stack, where a
-	// refresh allocates nothing; maps.Clone would let it escape too.
-	plan := &dnsReclaimPlan{m: m, edge: edge, incoming: make(map[netip.Addr]time.Time, len(incoming))}
-	for addr, deadline := range incoming {
-		plan.incoming[addr] = deadline
-		if _, exists := m.entries[addr]; !exists {
-			plan.added = append(plan.added, net.IP(addr.AsSlice()))
-		}
-	}
-	return plan
-}
-
-func (p *dnsReclaimPlan) drop(addr netip.Addr, keys ...dnsOwnershipKey) {
-	p.undo = p.m.dropEdges(p.undo, addr, keys)
-	p.noteGone(addr)
-}
-
-func (p *dnsReclaimPlan) noteGone(addr netip.Addr) {
-	_, incoming := p.incoming[addr]
-	if _, alive := p.m.entries[addr]; !alive && !incoming {
-		p.gone = append(p.gone, net.IP(addr.AsSlice()))
-	}
-}
-
-func (p *dnsReclaimPlan) rollback() {
-	if p.replaced != nil {
-		p.m.dnsOwnershipGraph = *p.replaced
-		return
-	}
-	for i := len(p.undo) - 1; i >= 0; i-- {
-		change := p.undo[i]
-		if _, present := p.m.entries[change.addr].owners.get(change.key); present {
-			p.m.dropEdges(nil, change.addr, []dnsOwnershipKey{change.key})
-		}
-		if change.existed {
-			p.m.putEdge(change.addr, change.key, change.before.deadline, change.before.observed)
-		}
-	}
-}
-
-// expire removes every expired edge. A large backlog costs less to leave behind
-// in a copy than to unlink edge by edge, and a failure then restores it at once.
-func (p *dnsReclaimPlan) expire(now time.Time) {
+// reclaim selects the expired edges and the victims, and reports whether the
+// result meets every limit.
+func (p *dnsReclaimPlan) reclaim(maxDomains, maxOwned uint64) bool {
 	m := p.m
-	limit := m.expiryBacklogLimit()
-	addrs, count := m.expiredAddresses(now, limit)
-	if count <= limit {
-		if m.reclaim == nil {
-			// Recount first, so that an aggregate which drifted high cannot evict.
-			m.rebuildOwnershipIndexes()
-			m.reclaim = newDNSReclaimIndex(m)
-		}
-		for _, addr := range addrs {
-			p.drop(addr, m.entries[addr].owners.expired(now)...)
-		}
-		return
-	}
-	graph := m.dnsOwnershipGraph
-	p.replaced = &graph
-	m.entries = make(map[netip.Addr]dnsOwnedIP, len(graph.entries))
-	for addr, entry := range graph.entries {
-		var owners dnsOwnerEdgeSet
-		entry.owners.eachObserved(func(key dnsOwnershipKey, deadline, observed time.Time) {
-			if !dnsDeadlineExpired(deadline, now) {
-				owners.putMaxObserved(key, deadline, observed)
-			}
-		})
-		if owners.len() != 0 {
-			entry.owners = owners
-			entry.lastObserved = dnsEntryLastObserved(entry)
-			m.entries[addr] = entry
-		}
-	}
-	m.recountOwnership()
-	m.reclaim = newDNSReclaimIndex(m)
-}
-
-// run applies expiry, then the response, then reclaims whatever exceeds each
-// limit in turn. A valid graph plus one response exceeds the domain limit by at
-// most one, and the address limit of no owner but the response's.
-func (p *dnsReclaimPlan) run(now, observedAt time.Time) error {
-	p.expire(now)
-	expired := len(p.gone)
-	m, idx, limits := p.m, p.m.reclaim, p.m.limits
-	idx.plan++
-	for addr, deadline := range p.incoming {
-		change := dnsEdgeChange{addr: addr, key: p.edge}
-		change.before.deadline, change.existed = m.entries[addr].owners.get(p.edge)
-		change.before.observed = m.entries[addr].owners.observed(p.edge)
-		p.undo = append(p.undo, change)
-		m.putEdge(addr, p.edge, deadline, observedAt)
-	}
-
-	if need := excessUint64(m.trackedDomains, uint64(limits.maxTrackedDomains)); need != 0 {
-		if need > 1 || idx.domainQueue().reclaim(need, p.takeQuery) != 0 {
-			return m.capacityError(p.edge.owner)
-		}
-	}
-	if need := excessUint64(uint64(m.ownerIPRefs[p.edge.owner].uniqueLen()), uint64(limits.maxIPsPerPolicyDomain)); need != 0 {
-		if uint64(len(p.incoming)) > uint64(limits.maxIPsPerPolicyDomain) {
-			return m.capacityError(p.edge.owner)
-		}
-		idx.ownerQueue(p.edge.owner).reclaim(need, p.takeOwner)
-	}
-	if need := excessUint64(m.edgeCount, uint64(limits.maxOwnershipEdges)); need != 0 {
-		if idx.edgeQueue().reclaim(need, p.takeEdge) != 0 {
-			return m.capacityError(p.edge.owner)
-		}
-	}
-	var unmet uint64
-	for family := range idx.keys {
-		physical, normal, capacity := &m.physicalIPv4, &m.normalIPv4, m.capacity.IPv4Capacity
-		if family == 1 {
-			physical, normal, capacity = &m.physicalIPv6, &m.normalIPv6, m.capacity.IPv6Capacity
-		}
-		perFamily := uint64(limits.maxIPsPerFamily)
-		if *normal <= perFamily && *physical <= uint64(capacity) {
-			continue
-		}
-		// Normal ownership of a restored key counts toward the logical limit and
-		// costs no physical key, so it goes first.
-		keys, restored := idx.addressQueues(family)
-		restored.reclaim(excessUint64(*normal, perFamily), p.takeAddress)
-		unmet += keys.reclaim(max(excessUint64(*normal, perFamily), excessUint64(*physical, uint64(capacity))), p.takeAddress)
-	}
-	if unmet != 0 {
-		return m.capacityError(p.edge.owner)
-	}
-	p.evicted = len(p.gone) - expired
-	return nil
-}
-
-// removals lists the expired and evicted addresses.
-func (p *dnsReclaimPlan) removals() []net.IP {
-	if p.replaced != nil {
-		p.gone = nil
-		for addr := range p.replaced.entries {
-			p.noteGone(addr)
-		}
-	}
-	return p.gone
-}
-
-func (p *dnsReclaimPlan) takeQuery(query string) bool {
-	if query == p.edge.query {
+	if !p.now.Before(p.idx.due) && !p.scan() {
 		return false
 	}
-	for edge := range p.m.reclaim.queries[query] {
-		p.drop(edge.addr, dnsOwnershipKey{query: query, owner: edge.owner})
-		// A live query with the name of the restored edge also takes that edge.
-		if _, pinned := p.m.entries[edge.addr].owners.get(dnsRestoredEdge); pinned && query == dnsRestoredEdge.query {
-			p.drop(edge.addr, dnsRestoredEdge)
+	if p.domains > maxDomains {
+		q := p.idx.domainQueue(p)
+		if uint64(len(p.idx.queries)+len(m.policyDomains)) != m.trackedDomains {
+			return false
+		}
+		for addr := range p.incoming {
+			// Whoever holds addr alone is about to share it.
+			if first := m.entries[addr].owners.inlineKey.query; p.idx.queries[first] != nil {
+				q.touch(first)
+			}
+		}
+		if victims := q.pick(1, p.rankQuery); len(victims) != 0 {
+			p.victim = victims[0]
+			if _, configured := m.policyDomains[p.victim]; configured {
+				return false
+			}
+			for edge := range p.idx.queries[p.victim] {
+				key := dnsOwnershipKey{query: p.victim, owner: edge.owner}
+				if deadline, _ := m.entries[edge.addr].owners.get(key); !dnsDeadlineExpired(deadline, p.now) {
+					p.evict(edge.addr, key)
+				}
+			}
+		}
+	}
+	if p.ownerIPs > maxOwned {
+		q := p.idx.ownerQueue(p)
+		if refs := m.ownerIPRefs[p.edge.owner]; q.Len() != refs.uniqueLen() {
+			return false
+		}
+		for _, addr := range q.pick(p.ownerIPs-maxOwned, p.rankOwned) {
+			m.entries[addr].owners.each(func(key dnsOwnershipKey, deadline time.Time) {
+				if key.owner == p.edge.owner && p.keeps(key, deadline) {
+					p.evict(addr, key)
+				}
+			})
+		}
+	}
+	return p.domains <= maxDomains && p.ownerIPs <= maxOwned && p.edges <= uint64(m.limits.maxOwnershipEdges) &&
+		p.keys[0] <= uint64(min(m.limits.maxIPsPerFamily, m.capacity.IPv4Capacity)) &&
+		p.keys[1] <= uint64(min(m.limits.maxIPsPerFamily, m.capacity.IPv6Capacity))
+}
+
+// count adds the response to the counters.
+func (p *dnsReclaimPlan) count(deadlines map[netip.Addr]time.Time) {
+	refs := p.m.ownerIPRefs[p.edge.owner]
+	p.ownerIPs = uint64(refs.uniqueLen())
+	if _, configured := p.m.policyDomains[p.edge.query]; !configured && p.m.queryRefs[p.edge.query] == 0 {
+		p.domains++
+	}
+	for addr, deadline := range deadlines {
+		p.incoming[addr] = deadline
+		entry, exists := p.m.entries[addr]
+		if !exists {
+			p.added = append(p.added, net.IP(addr.AsSlice()))
+			p.keys[dnsFamily(addr)]++
+		}
+		if _, owned := entry.owners.get(p.edge); !owned {
+			p.edges++
+			if refs.count(addr) == 0 {
+				p.ownerIPs++
+			}
+		}
+	}
+}
+
+// scan drops every expired edge and finds the earliest deadline among the
+// others. It reports false on a large backlog or a restored key.
+func (p *dnsReclaimPlan) scan() bool {
+	expired := 0
+	p.idx.due = time.Time{}
+	for addr, entry := range p.m.entries {
+		if entryHasProvisionalOwner(entry) {
+			return false
+		}
+		entry.owners.each(func(key dnsOwnershipKey, deadline time.Time) {
+			if deadline.IsZero() {
+				return
+			}
+			if deadline.After(p.now) {
+				p.idx.note(deadline)
+				return
+			}
+			expired++
+			if _, incoming := p.incoming[addr]; !incoming || key != p.edge {
+				p.drop(addr, key)
+			}
+		})
+		if expired > dnsReclaimMaxExpired {
+			return false
 		}
 	}
 	return true
 }
 
-func (p *dnsReclaimPlan) takeOwner(addr netip.Addr) bool {
+// drop takes one edge from the counters and reports whether addr leaves the
+// exact map.
+func (p *dnsReclaimPlan) drop(addr netip.Addr, key dnsOwnershipKey) bool {
+	if p.addrLeft == nil {
+		p.addrLeft, p.queryLeft, p.ownerLeft = make(map[netip.Addr]int), make(map[string]uint64), make(map[netip.Addr]uint64)
+	}
+	if _, changed := p.addrLeft[addr]; !changed {
+		p.addrLeft[addr] = p.m.entries[addr].owners.len()
+	}
+	if _, changed := p.queryLeft[key.query]; !changed {
+		p.queryLeft[key.query] = p.m.queryRefs[key.query]
+	}
+	p.drops = append(p.drops, dnsDroppedEdge{addr, key})
+	_, incoming := p.incoming[addr]
+	p.edges--
+	p.queryLeft[key.query]--
+	if _, configured := p.m.policyDomains[key.query]; !configured && p.queryLeft[key.query] == 0 && key.query != p.edge.query {
+		p.domains--
+	}
+	if key.owner == p.edge.owner && !incoming {
+		if _, changed := p.ownerLeft[addr]; !changed {
+			p.ownerLeft[addr] = p.m.ownerIPRefs[key.owner].count(addr)
+		}
+		if p.ownerLeft[addr]--; p.ownerLeft[addr] == 0 {
+			p.ownerIPs--
+		}
+	}
+	if p.idx.queries[key.query] != nil {
+		p.idx.domains.touch(key.query)
+	}
+	p.idx.owners[key.owner].touch(addr)
+	p.addrLeft[addr]--
+	if incoming || p.addrLeft[addr] != 0 {
+		return false
+	}
+	p.keys[dnsFamily(addr)]--
+	p.removed = append(p.removed, net.IP(addr.AsSlice()))
+	return true
+}
+
+func (p *dnsReclaimPlan) evict(addr netip.Addr, key dnsOwnershipKey) {
+	if p.drop(addr, key) {
+		p.evicted++
+	}
+}
+
+// keeps reports whether an edge outlives the expiry and the victim so far.
+func (p *dnsReclaimPlan) keeps(key dnsOwnershipKey, deadline time.Time) bool {
+	return !dnsDeadlineExpired(deadline, p.now) && (p.victim == "" || key.query != p.victim)
+}
+
+// rankQuery ranks a query by its newest edge. This avoids partially destroying
+// a multi-address query merely because its first member is older than a
+// complete, more-useful single-address query.
+func (p *dnsReclaimPlan) rankQuery(query string) (rank dnsReclaimRank, eligible bool) {
+	if query == p.edge.query {
+		return rank, false
+	}
+	for edge := range p.idx.queries[query] {
+		key := dnsOwnershipKey{query: query, owner: edge.owner}
+		owners := p.m.entries[edge.addr].owners
+		if deadline, _ := owners.get(key); !p.keeps(key, deadline) {
+			continue
+		}
+		observed := owners.observed(key)
+		if !eligible || rank.stamp.Before(observed) || (rank.stamp.Equal(observed) && edge.addr.Less(rank.addr)) {
+			rank.stamp, rank.addr = observed, edge.addr
+		}
+		eligible = true
+		if p.freedWith(edge.addr, owners, key) {
+			rank.collateral++
+		}
+	}
+	rank.query = query
+	return rank, eligible
+}
+
+// freedWith reports whether addr leaves the exact map with the query of key. If
+// that query holds addr through several owners, only the lowest reports true.
+func (p *dnsReclaimPlan) freedWith(addr netip.Addr, owners dnsOwnerEdgeSet, key dnsOwnershipKey) bool {
 	if _, incoming := p.incoming[addr]; incoming {
 		return false
 	}
-	p.drop(addr, p.m.entries[addr].owners.keys(func(key dnsOwnershipKey, _ time.Time) bool { return key.owner == p.edge.owner })...)
+	stays := func(other dnsOwnershipKey, deadline time.Time) bool {
+		return other != key && p.keeps(other, deadline) && (other.query != key.query || lessDNSPolicyOwner(other.owner, key.owner))
+	}
+	if stays(owners.inlineKey, owners.inlineDeadline) {
+		return false
+	}
+	for other, state := range owners.overflow {
+		if stays(other, state.deadline) {
+			return false
+		}
+	}
 	return true
 }
 
-func (p *dnsReclaimPlan) takeEdge(addr netip.Addr) bool {
-	_, incoming := p.incoming[addr]
-	var victim dnsEdgeCandidate
-	found := false
-	p.m.entries[addr].owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
-		candidate := dnsEdgeCandidate{addr: addr, edge: key, observed: observed}
-		if key.owner.kind == dnsOwnerProvisional || (incoming && key == p.edge) || (found && !lessDNSEdgeCandidate(candidate, victim)) {
+func lessDNSPolicyOwner(a, b dnsPolicyOwner) bool {
+	return a.kind < b.kind || (a.kind == b.kind && a.domain < b.domain)
+}
+
+// rankOwned ranks an address by its newest edge from edge.owner.
+func (p *dnsReclaimPlan) rankOwned(addr netip.Addr) (rank dnsReclaimRank, eligible bool) {
+	if _, incoming := p.incoming[addr]; incoming {
+		return rank, false
+	}
+	rank = dnsReclaimRank{collateral: 1, addr: addr}
+	p.m.entries[addr].owners.eachObserved(func(key dnsOwnershipKey, deadline, observed time.Time) {
+		if !p.keeps(key, deadline) {
 			return
 		}
-		victim, found = candidate, true
+		if key.owner != p.edge.owner {
+			rank.collateral = 0
+			return
+		}
+		eligible = true
+		if rank.stamp.Before(observed) {
+			rank.stamp = observed
+		}
 	})
-	if found {
-		p.drop(addr, victim.edge)
-	}
-	return found
+	return rank, eligible
 }
 
-func (p *dnsReclaimPlan) takeAddress(addr netip.Addr) bool {
-	if _, incoming := p.incoming[addr]; incoming {
-		return false
+// matches reports whether the full plan reached the same graph.
+func (p *dnsReclaimPlan) matches(projected map[netip.Addr]dnsOwnedIP) bool {
+	edges := uint64(0)
+	for _, entry := range projected {
+		edges += uint64(entry.owners.len())
 	}
-	p.drop(addr, p.m.entries[addr].owners.keys(func(key dnsOwnershipKey, _ time.Time) bool { return key.owner.kind != dnsOwnerProvisional })...)
-	return true
+	for _, drop := range p.drops {
+		if _, kept := projected[drop.addr].owners.get(drop.key); kept {
+			return false
+		}
+	}
+	return edges == p.edges && uint64(len(projected)) == p.keys[0]+p.keys[1]
 }
 
-func excessUint64(value, limit uint64) uint64 {
-	if value > limit {
-		return value - limit
+// commitIndexed applies a plan once the churn ledger and the exact map accept
+// it. A rejection leaves the graph as it was.
+func (m *dnsOwnershipManager) commitIndexed(p *dnsReclaimPlan, observedAt time.Time) (dnsAdmissionOutcome, error) {
+	units := uint64(len(p.added) + p.evicted)
+	reservation, err := m.churnBudget.reserve(observedAt, m.churnLimits.maxUnits, units)
+	if err == nil && m.filter != nil {
+		sortIPs(p.added)
+		sortIPs(p.removed)
+		switch {
+		case len(p.removed) != 0:
+			err = m.filter.ReplaceDNSAllowedIPs(p.removed, p.added)
+		case len(p.added) != 0:
+			err = m.filter.AddDNSAllowedIPs(p.added)
+		}
 	}
-	return 0
+	if err != nil {
+		m.reclaim = nil
+		return dnsAdmissionOutcome{}, err
+	}
+	for _, drop := range p.drops {
+		m.dropEdge(drop.addr, drop.key)
+	}
+	m.insertEdges(p.incoming, p.edge, observedAt)
+	m.lruEvictions = saturatingAddUint64(m.lruEvictions, uint64(p.evicted))
+	m.lastClock = observedAt
+	m.churnBudget.commit(reservation)
+	m.publishStats()
+	resolved := dnsCapacityPressure | dnsWorkPressure
+	if units != 0 {
+		resolved |= dnsBudgetPressure
+	}
+	return dnsAdmissionOutcome{changed: true, committedUnits: units, resolvedPressure: resolved}, nil
 }
 
-func (m *dnsOwnershipManager) capacityError(owner dnsPolicyOwner) error {
-	limits, capacity := m.limits, m.capacity
-	switch {
-	case m.physicalIPv4 > uint64(capacity.IPv4Capacity) || m.physicalIPv6 > uint64(capacity.IPv6Capacity):
-		return dnsCapacityError("exact maps would use IPv4=%d/%d IPv6=%d/%d and no eligible DNS key can be reclaimed", m.physicalIPv4, capacity.IPv4Capacity, m.physicalIPv6, capacity.IPv6Capacity)
-	case m.normalIPv4 > uint64(limits.maxIPsPerFamily) || m.normalIPv6 > uint64(limits.maxIPsPerFamily):
-		return dnsCapacityError("exact working set would use IPv4=%d IPv6=%d, per-family limit is %d, and no eligible DNS key can be reclaimed", m.normalIPv4, m.normalIPv6, limits.maxIPsPerFamily)
-	case m.trackedDomains > uint64(limits.maxTrackedDomains):
-		return dnsCapacityError("ownership would track %d total policy/query domains, limit is %d, and no complete query owner can be reclaimed", m.trackedDomains, limits.maxTrackedDomains)
-	case m.edgeCount > uint64(limits.maxOwnershipEdges):
-		return dnsCapacityError("ownership would use %d edges, limit is %d, and no eligible DNS key can be reclaimed", m.edgeCount, limits.maxOwnershipEdges)
+// dropEdge removes one edge from the graph and its aggregates.
+func (m *dnsOwnershipManager) dropEdge(addr netip.Addr, key dnsOwnershipKey) {
+	entry, _ := removeDNSOwnershipEdges(m.entries[addr], func(edge dnsOwnershipKey) bool { return edge == key })
+	m.releaseEdge(addr, key)
+	if entry.owners.len() != 0 {
+		m.entries[addr] = entry
+		return
 	}
-	return dnsCapacityError("policy owner %q would own %d unique addresses, limit is %d, and no eligible DNS key can be reclaimed", owner.domain, m.ownerIPRefs[owner].uniqueLen(), limits.maxIPsPerPolicyDomain)
+	delete(m.entries, addr)
+	if addr.Is4() {
+		m.physicalIPv4--
+		m.normalIPv4--
+	} else {
+		m.physicalIPv6--
+		m.normalIPv6--
+	}
 }

@@ -1,15 +1,13 @@
 package daemon
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
-	"maps"
-	"math"
 	"math/rand"
 	"net"
 	"net/netip"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 
@@ -90,7 +88,9 @@ func (f *dnsSetFilter) ReplaceDNSAllowedIPs(remove, add []net.IP) error {
 }
 
 // dnsReclaimHistory decodes a byte string into one random history of
-// admissions, expiry, policy changes, clock steps and injected map failures.
+// admissions, expiry, policy changes, clock steps and injected map failures. It
+// runs the history twice: the reference takes the full plan every time, and the
+// other manager plans from the index whenever it can.
 type dnsReclaimHistory struct {
 	data                []byte
 	reference, indexed  *dnsOwnershipManager
@@ -181,9 +181,9 @@ func (h *dnsReclaimHistory) start(capacity, churn uint32, restored []net.IP) err
 		if err := manager.seedPinned(); err != nil {
 			return err
 		}
-		oracleRebuildOwnershipIndexes(manager)
 		*side.manager = manager
 	}
+	h.reference.reclaimOff = true
 	return nil
 }
 
@@ -213,9 +213,6 @@ func (h *dnsReclaimHistory) step() (string, error) {
 		}
 		before := len(h.reference.entries)
 		_, _, err := h.both(injected, func(m *dnsOwnershipManager) (dnsAdmissionOutcome, error) {
-			if m == h.reference {
-				return dnsAdmissionOutcome{}, oracleExpire(m, h.now)
-			}
 			return dnsAdmissionOutcome{}, m.expire(h.now)
 		})
 		if len(h.reference.entries) < before {
@@ -238,17 +235,13 @@ func (h *dnsReclaimHistory) reconcile() error {
 	limits.maxOwnershipEdges += h.between(0, 4)
 	salt, authoritative := h.pick(5), h.pick(4) == 0
 	_, err, mismatch := h.both(nil, func(m *dnsOwnershipManager) (dnsAdmissionOutcome, error) {
-		err := m.reconcile(limits, policy, func(query string) (dnsPolicyOwner, bool) {
+		return dnsAdmissionOutcome{}, m.reconcile(limits, policy, func(query string) (dnsPolicyOwner, bool) {
 			hash := int(query[1]) + salt
 			if hash%3 == 0 {
 				return dnsPolicyOwner{kind: dnsOwnerRule, domain: "example"}, hash%5 != 0
 			}
 			return dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}, hash%5 != 0
 		}, authoritative)
-		if m == h.reference {
-			oracleRebuildOwnershipIndexes(m)
-		}
-		return dnsAdmissionOutcome{}, err
 	})
 	if err == nil {
 		h.reached["reconciled"]++
@@ -265,7 +258,7 @@ func (h *dnsReclaimHistory) admit() (string, error) {
 	req := dnsAdmissionRequest{queryDomain: query, owner: owner}
 	if h.pick(24) == 0 {
 		// A host may resolve under the name of the restored edge.
-		req.queryDomain = dnsRestoredEdge.query
+		req.queryDomain = "__netfence_restored__"
 		if len(h.restored) != 0 {
 			req.records = []dnsAdmissionRecord{{ip: h.restored[h.pick(len(h.restored))], ttl: time.Hour}}
 		}
@@ -277,55 +270,49 @@ func (h *dnsReclaimHistory) admit() (string, error) {
 	if h.pick(12) == 0 {
 		injected = filter.ErrDNSAllowCapacity
 	}
+	// Short histories meet the index, and its audit, far more often than an
+	// attachment does.
+	if h.pick(4) != 0 {
+		h.indexed.reclaimRest = 0
+	}
+	if h.pick(16) == 0 {
+		h.indexed.reclaimPlans = dnsReclaimAuditPeriod - 1
+	}
 	return fmt.Sprintf("admit %+v", req), h.request(req, injected)
 }
 
 func (h *dnsReclaimHistory) request(req dnsAdmissionRequest, injected error) error {
 	m := h.reference
-	usage, evictions := analyzeDNSOwnedState(m.entries, m.policyDomains), m.lruEvictions
-	backlog := usage.edges - analyzeDNSOwnedState(projectUnexpiredDNSOwnedEntries(m.entries, h.now), nil).edges
-	pins := func() (pinned, shared int) {
-		for _, entry := range m.entries {
-			if entryHasProvisionalOwner(entry) {
-				pinned++
-				if entryHasNormalOwner(entry) {
-					shared++
-				}
-			}
-		}
-		return pinned, shared
-	}
-	pinned, restored := pins()
-	index, limit := h.indexed.reclaim, m.expiryBacklogLimit()
+	expired := len(m.entries) != 0 && !reflect.DeepEqual(m.entries, projectUnexpiredDNSOwnedEntries(m.entries, h.now))
+	domains, owned, evictions := m.trackedDomains, m.ownerIPRefs[req.owner], m.lruEvictions
+	plans := h.indexed.reclaimPlans
 	outcome, err, mismatch := h.both(injected, func(m *dnsOwnershipManager) (dnsAdmissionOutcome, error) {
-		if m == h.reference {
-			return oracleAdmitDetailed(m, req)
-		}
 		return m.admitDetailed(req)
 	})
-	left, _ := pins()
 	mark := func(name string, reached bool) {
 		if reached {
 			h.reached[name]++
 		}
 	}
+	indexed := h.indexed.reclaimPlans != plans
+	audited := indexed && h.indexed.reclaimPlans%dnsReclaimAuditPeriod == 0
 	planned := err == nil && outcome.resolvedPressure&dnsWorkPressure != 0
-	family := usage.normal4 == uint64(m.limits.maxIPsPerFamily) || usage.normal6 == uint64(m.limits.maxIPsPerFamily)
+	domain := domains == uint64(m.limits.maxTrackedDomains)
+	owner := owned.uniqueLen() == int(m.limits.maxIPsPerPolicyDomain)
+	mark("audit", audited)
+	mark("index after expiry", indexed && !audited && err == nil && expired)
+	mark("index at the domain limit", indexed && !audited && err == nil && domain && !owner)
+	mark("index at the owner limit", indexed && !audited && err == nil && !domain && owner)
+	mark("index at both limits", indexed && !audited && err == nil && domain && owner)
+	mark("index evicts", indexed && !audited && m.lruEvictions != evictions)
+	mark("index meets a churn error", indexed && !audited && errors.Is(err, errDNSAdmissionBudget))
+	mark("index meets a map error", indexed && !audited && errors.Is(err, filter.ErrDNSAllowCapacity))
+	mark("full plan", !indexed && planned)
+	mark("full plan rejects", !indexed && errors.Is(err, errDNSAdmissionCapacity))
 	mark("work error", errors.Is(err, errDNSAdmissionWorkBudget))
-	mark("churn error", errors.Is(err, errDNSAdmissionBudget))
-	mark("capacity error", errors.Is(err, errDNSAdmissionCapacity))
-	mark("map error", errors.Is(err, filter.ErrDNSAllowCapacity))
-	mark("rollback of expiry", err != nil && backlog != 0 && !errors.Is(err, errDNSAdmissionWorkBudget))
-	mark("rollback of a backlog", errors.Is(err, filter.ErrDNSAllowCapacity) && backlog > limit)
-	mark("expiry in place", planned && backlog != 0 && index != nil && h.indexed.reclaim == index)
-	mark("expiry in a copy", planned && backlog != 0 && index != nil && h.indexed.reclaim != index)
-	mark("restored name evicted", planned && left < pinned)
-	mark("domain pressure", planned && uint64(len(usage.domains)) == uint64(m.limits.maxTrackedDomains))
-	mark("owner pressure", planned && uint64(len(usage.ownerIPs[req.owner])) == uint64(m.limits.maxIPsPerPolicyDomain))
-	mark("edge pressure", planned && usage.edges+uint64(len(req.records)) > uint64(m.limits.maxOwnershipEdges))
-	mark("family pressure", planned && family)
-	mark("restored pressure", planned && family && restored != 0)
-	mark("eviction", m.lruEvictions != evictions)
+	if h.indexed.reclaimOff {
+		return errors.Join(mismatch, errors.New("the audit switched the index off"))
+	}
 	return mismatch
 }
 
@@ -379,33 +366,32 @@ func checkDNSReclaimIndex(m *dnsOwnershipManager) error {
 	if idx == nil {
 		return nil
 	}
-	exact := newDNSReclaimIndex(m)
 	var errs []error
-	if idx.expiry != nil {
-		errs = append(errs, checkDNSReclaimQueue("expiry", idx.expiry, exact.expiryQueue()))
+	fresh := &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
+	graph := func(owner dnsPolicyOwner) *dnsReclaimPlan {
+		return &dnsReclaimPlan{m: m, idx: fresh, edge: dnsOwnershipKey{owner: owner}}
 	}
-	if idx.edges != nil {
-		errs = append(errs, checkDNSReclaimQueue("edges", idx.edges, exact.edgeQueue()))
-	}
-	for family := range idx.keys {
-		if idx.keys[family] != nil {
-			keys, restored := exact.addressQueues(family)
-			errs = append(errs, checkDNSReclaimQueue("keys", idx.keys[family], keys),
-				checkDNSReclaimQueue("restored", idx.restored[family], restored))
-		}
+	for _, entry := range m.entries {
+		entry.owners.each(func(key dnsOwnershipKey, deadline time.Time) {
+			if deadline.Before(idx.due) || idx.due.IsZero() {
+				errs = append(errs, fmt.Errorf("%+v expires at %v, before %v", key, deadline, idx.due))
+			}
+		})
 	}
 	for owner, queue := range idx.owners {
-		errs = append(errs, checkDNSReclaimQueue(owner.domain, queue, exact.ownerQueue(owner)))
+		errs = append(errs, checkDNSReclaimQueue(owner.domain, queue, fresh.ownerQueue(graph(owner))))
 	}
 	if idx.domains != nil {
-		errs = append(errs, checkDNSReclaimQueue("domains", idx.domains, exact.domainQueue()))
-		if !reflect.DeepEqual(idx.queries, exact.queries) {
-			errs = append(errs, fmt.Errorf("query edges: got %v, want %v", idx.queries, exact.queries))
+		errs = append(errs, checkDNSReclaimQueue("domains", idx.domains, fresh.domainQueue(graph(dnsPolicyOwner{}))))
+		if !reflect.DeepEqual(idx.queries, fresh.queries) {
+			errs = append(errs, fmt.Errorf("query edges: got %v, want %v", idx.queries, fresh.queries))
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// checkDNSReclaimQueue requires the same keys, ranks which are lower bounds, and
+// heap order.
 func checkDNSReclaimQueue[K comparable](name string, kept, want *dnsReclaimQueue[K]) error {
 	if len(kept.items) != len(want.items) || len(kept.byKey) != len(want.items) {
 		return fmt.Errorf("%s: %d queued under %d keys, want %d", name, len(kept.items), len(kept.byKey), len(want.items))
@@ -428,68 +414,51 @@ func dnsReclaimSeed(seed int64) []byte {
 	return data
 }
 
-func TestDNSReclaimMatchesOracle(t *testing.T) {
+func TestDNSReclaimMatchesFullPlan(t *testing.T) {
 	reached := map[string]int{}
-	for seed := range int64(200) {
+	for seed := range int64(300) {
 		require.NoError(t, runDNSReclaimHistory(dnsReclaimSeed(seed), reached), "seed %d", seed)
 	}
 	t.Logf("reached: %v", reached)
 	for _, name := range []string{
-		"eviction", "domain pressure", "owner pressure", "edge pressure", "family pressure", "restored pressure",
-		"capacity error", "work error", "churn error", "map error", "reconciled", "expired", "rollback of expiry",
-		"rollback of a backlog", "expiry in place", "expiry in a copy", "restored name evicted",
+		"index evicts", "index at the domain limit", "index at the owner limit", "index at both limits",
+		"index after expiry", "index meets a churn error", "index meets a map error", "audit",
+		"full plan", "full plan rejects", "work error", "reconciled", "expired",
 	} {
-		require.NotZero(t, reached[name], "no history reached %s", name)
+		require.NotZero(t, reached[name], "no history reached %q", name)
 	}
 }
 
-// TestDNSReclaimMatchesOracleOnRareOrders directs two orders which random
-// histories seldom reach.
-func TestDNSReclaimMatchesOracleOnRareOrders(t *testing.T) {
-	failure := filter.ErrDNSAllowCapacity
-	start := func(t *testing.T, restored ...net.IP) (admit func(query string, injected error, hosts ...byte), h *dnsReclaimHistory) {
-		h = &dnsReclaimHistory{reached: map[string]int{}, limits: dnsAdmissionLimits{8, 8, 8, 2, 16}}
-		require.NoError(t, h.start(8, 1<<20, restored))
-		return func(query string, injected error, hosts ...byte) {
-			t.Helper()
-			req := dnsAdmissionRequest{queryDomain: query, owner: dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}}
-			for _, host := range hosts {
-				req.records = append(req.records, dnsAdmissionRecord{ip: net.IPv4(192, 0, 2, host).To4(), ttl: time.Hour})
-			}
-			require.NoError(t, h.request(req, injected))
-			require.NoError(t, h.compare())
-		}, h
+// TestDNSReclaimMatchesFullPlanWhenTheClockStandsStill directs an order which
+// random histories seldom reach: a refresh at the instant of the newest edge
+// gives a query a lower address, which moves the query earlier.
+func TestDNSReclaimMatchesFullPlanWhenTheClockStandsStill(t *testing.T) {
+	h := &dnsReclaimHistory{reached: map[string]int{}, limits: dnsAdmissionLimits{8, 8, 8, 2, 16}}
+	require.NoError(t, h.start(8, 1<<20, nil))
+	admit := func(query string, hosts ...byte) {
+		t.Helper()
+		req := dnsAdmissionRequest{queryDomain: query, owner: dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}}
+		for _, host := range hosts {
+			req.records = append(req.records, dnsAdmissionRecord{ip: net.IPv4(192, 0, 2, host).To4(), ttl: time.Hour})
+		}
+		require.NoError(t, h.request(req, nil))
+		require.NoError(t, h.compare())
 	}
-
-	t.Run("a live query named like the restored edge takes its pins", func(t *testing.T) {
-		admit, h := start(t, net.IPv4(192, 0, 2, 1).To4(), net.IPv4(192, 0, 2, 2).To4())
-		admit(dnsRestoredEdge.query, nil, 1)
-		h.now = h.now.Add(time.Second)
-		admit("shared.example", nil, 1, 2)
-		admit(dnsRestoredEdge.query, nil, 2)
-		h.now = h.now.Add(time.Second)
-		admit("shared.example", nil, 1, 2, 3)
-		fillDNSReclaimIndex(h.indexed)
-		admit("new.example", failure, 4)
-		admit("new.example", nil, 4)
-		admit("next.example", failure, 5)
-		admit("next.example", nil, 5)
-		require.NotZero(t, h.reached["restored name evicted"])
-	})
-	t.Run("a refresh while the clock stands still moves a query earlier", func(t *testing.T) {
-		admit, h := start(t)
-		admit("wide.example", nil, 5, 20)
-		h.now = h.now.Add(time.Second)
-		admit("near.example", nil, 10, 11)
-		admit("wide.example", nil, 20)
-		admit("new.example", failure, 30)
-		admit("wide.example", nil, 5)
-		admit("new.example", nil, 30)
-		require.NotContains(t, h.indexed.queryRefs, "wide.example")
-	})
+	admit("first.example", 1)
+	admit("second.example", 2)
+	h.now = h.now.Add(time.Second)
+	admit("wide.example", 5, 20)
+	h.now = h.now.Add(time.Second)
+	admit("near.example", 10, 11)
+	admit("wide.example", 20)
+	h.indexed.reclaim.domains.pick(1, (&dnsReclaimPlan{m: h.indexed, idx: h.indexed.reclaim}).rankQuery)
+	admit("wide.example", 5)
+	admit("new.example", 30)
+	require.NotZero(t, h.reached["index at the domain limit"])
+	require.NotContains(t, h.indexed.queryRefs, "wide.example")
 }
 
-func FuzzDNSReclaimMatchesOracle(f *testing.F) {
+func FuzzDNSReclaimMatchesFullPlan(f *testing.F) {
 	for seed := range int64(8) {
 		f.Add(dnsReclaimSeed(1000 + seed))
 	}
@@ -500,39 +469,89 @@ func FuzzDNSReclaimMatchesOracle(f *testing.F) {
 	})
 }
 
-// TestDNSReclaimIndexLifetime builds the index only under pressure, keeps it
-// no larger than the graph through sustained turnover, and drops it with the
-// policy it was built for.
+// TestDNSReclaimIndexLifetime builds the index only under pressure, keeps it no
+// larger than the graph through sustained turnover, and drops it when the policy
+// changes, a large backlog expires, or the pressure ends.
 func TestDNSReclaimIndexLifetime(t *testing.T) {
-	for _, shape := range dnsPressureShapes() {
-		t.Run(shape.name, func(t *testing.T) {
-			var now time.Time
-			m := shape.filled(t, nil, &now)
-			if shape.pool == 0 {
-				require.Nil(t, m.reclaim, "an attachment at its limits has no index yet")
-			}
-			for i := range 2 * shape.fill {
-				shape.admit(t, m, &now, shape.fill+i)
-			}
-			require.NoError(t, checkDNSReclaimIndex(m))
-			require.NotNil(t, m.reclaim)
-			require.LessOrEqual(t, len(m.reclaim.owners), len(m.ownerIPRefs))
-
-			require.NoError(t, m.reconcile(m.limits, nil, func(query string) (dnsPolicyOwner, bool) {
-				return dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}, true
-			}, true))
-			require.Nil(t, m.reclaim, "a policy change drops the index")
-		})
+	shape := dnsPressureShapes()[0]
+	var now time.Time
+	start := func(t *testing.T) *dnsOwnershipManager {
+		m := shape.filled(t, nil, &now)
+		require.Nil(t, m.reclaim, "an attachment at its limits has no index yet")
+		for i := range shape.fill * 3 / 2 {
+			shape.admit(t, m, &now, shape.fill+i)
+		}
+		require.False(t, m.reclaimOff)
+		require.NotNil(t, m.reclaim)
+		require.NoError(t, checkDNSReclaimIndex(m))
+		return m
 	}
+	// expire lets n edges expire and runs one expiry pass at once.
+	expire := func(t *testing.T, m *dnsOwnershipManager, n int) {
+		for addr, entry := range m.entries {
+			if n == 0 {
+				break
+			}
+			entry.owners.inlineDeadline = now
+			m.entries[addr] = entry
+			n--
+		}
+		require.NoError(t, m.expire(now))
+	}
+
+	t.Run("policy change", func(t *testing.T) {
+		m := start(t)
+		require.NoError(t, m.reconcile(m.limits, nil, func(query string) (dnsPolicyOwner, bool) {
+			return dnsPolicyOwner{kind: dnsOwnerDenylistDefault, domain: query}, true
+		}, true))
+		require.Nil(t, m.reclaim)
+	})
+	t.Run("backlog", func(t *testing.T) {
+		m := start(t)
+		expire(t, m, dnsReclaimMaxExpired)
+		require.NotNil(t, m.reclaim)
+		require.Equal(t, shape.fill-dnsReclaimMaxExpired, m.reclaim.domains.Len())
+		expire(t, m, dnsReclaimMaxExpired+1)
+		require.Nil(t, m.reclaim)
+	})
+	t.Run("idle", func(t *testing.T) {
+		m := start(t)
+		now = now.Add(dnsReclaimIdle)
+		expire(t, m, 1)
+		require.NotNil(t, m.reclaim)
+		now = now.Add(time.Second)
+		expire(t, m, 1)
+		require.Nil(t, m.reclaim)
+	})
 }
 
-// TestDNSReclaimPlanCostIsIndependentOfGraphSize pins the cost of steady eviction: a plan
-// allocates in proportion to the response and its victims, whatever the size of
-// the graph.
+// TestDNSReclaimAuditStopsAWrongIndex hides the next victim from the index. The
+// audit still evicts the right host, and the full plan takes over for good.
+func TestDNSReclaimAuditStopsAWrongIndex(t *testing.T) {
+	shape := dnsPressureShapes()[0]
+	var now time.Time
+	m := shape.filled(t, nil, &now)
+	shape.admit(t, m, &now, shape.fill)
+	item := m.reclaim.domains.byKey[dnsPressureHost(1)]
+	item.rank.stamp = now.Add(time.Hour)
+	heap.Fix(m.reclaim.domains, item.pos)
+
+	m.reclaimPlans = dnsReclaimAuditPeriod - 1
+	shape.admit(t, m, &now, shape.fill+1)
+	require.True(t, m.reclaimOff)
+	require.NotContains(t, m.queryRefs, dnsPressureHost(1))
+	shape.admit(t, m, &now, shape.fill+2)
+	require.Nil(t, m.reclaim)
+	require.NotContains(t, m.queryRefs, dnsPressureHost(2))
+}
+
+// TestDNSReclaimPlanCostIsIndependentOfGraphSize pins the cost of steady
+// eviction: a plan allocates in proportion to the response and its victims,
+// whatever the size of the graph.
 func TestDNSReclaimPlanCostIsIndependentOfGraphSize(t *testing.T) {
-	allocations := func(keys int) float64 {
-		shape := dnsPressureShapes()[2]
-		shape.limits.maxIPsPerFamily, shape.fill = uint32(keys), keys
+	allocations := func(domains int) float64 {
+		shape := dnsPressureShapes()[0]
+		shape.limits.maxTrackedDomains, shape.fill = uint32(domains), domains
 		var now time.Time
 		m := shape.filled(t, nil, &now)
 		next := shape.fill
@@ -540,111 +559,9 @@ func TestDNSReclaimPlanCostIsIndependentOfGraphSize(t *testing.T) {
 			shape.admit(t, m, &now, next)
 			next++
 		}
-		evict() // the first two plans fill the index
+		evict() // the first plan builds the index
 		return testing.AllocsPerRun(500, evict)
 	}
-	small, large := allocations(64), allocations(4096)
-	require.InDelta(t, small, large, 8, "allocations per eviction at 64 and 4,096 keys")
-}
-
-// TestDNSReclaimBacklogRollback pins the cost of a failed plan which meets a
-// graph full of expired edges: it leaves them in place instead of unlinking and
-// restoring each one.
-func TestDNSReclaimBacklogRollback(t *testing.T) {
-	w := newDNSWorstPlan(t, false, 1024, dnsChurnLimits{maxUnits: math.MaxUint32, window: time.Minute})
-	fillDNSReclaimIndex(w.m)
-	entries, index := maps.Clone(w.m.entries), w.m.reclaim
-	allocations := testing.AllocsPerRun(5, func() {
-		_, err := w.m.admitCanonicalDetailed(w.request)
-		require.ErrorIs(t, err, errDNSWorstPlan)
-	})
-	require.Less(t, allocations/float64(w.m.edgeCount), 1.5, "allocations per expired edge")
-	require.NoError(t, compareDNSGraphs(w.m.entries, entries))
-	require.Same(t, index, w.m.reclaim)
-	require.NoError(t, checkDNSReclaimIndex(w.m))
-}
-
-// fillDNSReclaimIndex gives m an index with every queue which grows with the
-// graph.
-func fillDNSReclaimIndex(m *dnsOwnershipManager) {
-	idx := newDNSReclaimIndex(m)
-	idx.expiryQueue()
-	idx.edgeQueue()
-	idx.domainQueue()
-	for family := range idx.keys {
-		idx.addressQueues(family)
-	}
-	m.reclaim = idx
-}
-
-func BenchmarkDNSReclaimIndexBuild(b *testing.B) {
-	heap := func() uint64 {
-		runtime.GC()
-		var stats runtime.MemStats
-		runtime.ReadMemStats(&stats)
-		return stats.HeapAlloc
-	}
-	for _, shape := range []struct{ names, addresses int }{{1024, 1}, {1024, 4}, {1024, 8}} {
-		b.Run(fmt.Sprintf("keys%d", shape.names*shape.addresses), func(b *testing.B) {
-			before := heap()
-			var now time.Time
-			w := dnsPressureShape{limits: dnsAdmissionLimits{8192, 64, 1024, 1024, 8192}, fill: shape.names, addresses: shape.addresses, owner: dnsPressureShapes()[0].owner}
-			m := w.filled(b, nil, &now)
-			graph := heap()
-			b.ResetTimer()
-			for range b.N {
-				fillDNSReclaimIndex(m)
-			}
-			b.StopTimer()
-			b.ReportMetric(float64(graph-before), "graph-bytes")
-			b.ReportMetric(float64(heap()-graph), "index-bytes")
-			runtime.KeepAlive(m)
-		})
-	}
-}
-
-// BenchmarkDNSReclaimColdAdmission admits new hosts below every limit, with and
-// without an index left by earlier pressure.
-func BenchmarkDNSReclaimColdAdmission(b *testing.B) {
-	const batch = 1024
-	for _, indexed := range []bool{false, true} {
-		b.Run(fmt.Sprintf("indexed_%t", indexed), func(b *testing.B) {
-			shape := dnsPressureShapes()[0]
-			shape.limits = dnsAdmissionLimits{8192, 64, 1024, 8192, 8192}
-			b.ReportAllocs()
-			for done := 0; done < b.N; {
-				b.StopTimer()
-				var now time.Time
-				m := shape.filled(b, nil, &now)
-				if indexed {
-					fillDNSReclaimIndex(m)
-				}
-				b.StartTimer()
-				for i := 0; i < batch && done < b.N; i++ {
-					shape.admit(b, m, &now, shape.fill+i)
-					done++
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkDNSReclaimRefresh measures the cached-name path which an index left
-// by earlier pressure must not slow down.
-func BenchmarkDNSReclaimRefresh(b *testing.B) {
-	for _, indexed := range []bool{false, true} {
-		b.Run(fmt.Sprintf("indexed_%t", indexed), func(b *testing.B) {
-			shape := dnsPressureShapes()[0]
-			var now time.Time
-			m := shape.filled(b, nil, &now)
-			if indexed {
-				fillDNSReclaimIndex(m)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := range b.N {
-				shape.admit(b, m, &now, i%shape.fill)
-			}
-		})
-	}
+	small, large := allocations(64), allocations(1024)
+	require.InDelta(t, small, large, 8, "allocations per eviction at 64 and 1,024 domains")
 }
