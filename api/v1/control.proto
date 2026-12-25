@@ -454,4 +454,21 @@ message DnsQueryResponse {
   repeated string ips = 3;
   // Optional: TTL for the response and filter entries
   uint32 ttl_seconds = 4;
+  // Optional: how long the daemon may reuse this decision, allow or deny, for
+  // the same attachment, domain, and query type without asking again. Zero or
+  // unset means the daemon asks for every query. The daemon caps the value at
+  // 300 seconds.
+  //
+  // With override ips, the daemon also stops reusing the decision when
+  // ttl_seconds run out. It counts the reply's TTL down and leaves the original
+  // filter deadline in place. Without override ips, every query still resolves
+  // upstream.
+  //
+  // The lifetime is a lease. It keeps running while the Connect stream is down,
+  // when the control plane cannot revoke it, so grant only what an outage may
+  // safely prolong. Every valid policy command for the attachment ends its
+  // leases, even one that changes nothing or fails to apply; so does a new
+  // stream. To revoke without changing policy, resend SetMode with the current
+  // mode. Addresses already admitted stay open for their own TTL.
+  uint32 decision_ttl_seconds = 5;
 }

@@ -1957,9 +1957,26 @@ type DnsQueryResponse struct {
 	// Optional: override IPs to return (if empty, daemon queries upstream)
 	Ips []string `protobuf:"bytes,3,rep,name=ips,proto3" json:"ips,omitempty"`
 	// Optional: TTL for the response and filter entries
-	TtlSeconds    uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TtlSeconds uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	// Optional: how long the daemon may reuse this decision, allow or deny, for
+	// the same attachment, domain, and query type without asking again. Zero or
+	// unset means the daemon asks for every query. The daemon caps the value at
+	// 300 seconds.
+	//
+	// With override ips, the daemon also stops reusing the decision when
+	// ttl_seconds run out. It counts the reply's TTL down and leaves the original
+	// filter deadline in place. Without override ips, every query still resolves
+	// upstream.
+	//
+	// The lifetime is a lease. It keeps running while the Connect stream is down,
+	// when the control plane cannot revoke it, so grant only what an outage may
+	// safely prolong. Every valid policy command for the attachment ends its
+	// leases, even one that changes nothing or fails to apply; so does a new
+	// stream. To revoke without changing policy, resend SetMode with the current
+	// mode. Addresses already admitted stay open for their own TTL.
+	DecisionTtlSeconds uint32 `protobuf:"varint,5,opt,name=decision_ttl_seconds,json=decisionTtlSeconds,proto3" json:"decision_ttl_seconds,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DnsQueryResponse) Reset() {
@@ -2016,6 +2033,13 @@ func (x *DnsQueryResponse) GetIps() []string {
 func (x *DnsQueryResponse) GetTtlSeconds() uint32 {
 	if x != nil {
 		return x.TtlSeconds
+	}
+	return 0
+}
+
+func (x *DnsQueryResponse) GetDecisionTtlSeconds() uint32 {
+	if x != nil {
+		return x.DecisionTtlSeconds
 	}
 	return 0
 }
@@ -2178,13 +2202,14 @@ const file_v1_control_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\x12\x1d\n" +
 	"\n" +
-	"query_type\x18\x03 \x01(\tR\tqueryType\"\x7f\n" +
+	"query_type\x18\x03 \x01(\tR\tqueryType\"\xb1\x01\n" +
 	"\x10DnsQueryResponse\x12\x14\n" +
 	"\x05allow\x18\x01 \x01(\bR\x05allow\x12\"\n" +
 	"\radd_to_filter\x18\x02 \x01(\bR\vaddToFilter\x12\x10\n" +
 	"\x03ips\x18\x03 \x03(\tR\x03ips\x12\x1f\n" +
 	"\vttl_seconds\x18\x04 \x01(\rR\n" +
-	"ttlSeconds*\x96\x01\n" +
+	"ttlSeconds\x120\n" +
+	"\x14decision_ttl_seconds\x18\x05 \x01(\rR\x12decisionTtlSeconds*\x96\x01\n" +
 	"\x11UnsubscribeReason\x12\"\n" +
 	"\x1eUNSUBSCRIBE_REASON_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aUNSUBSCRIBE_REASON_REMOVED\x10\x01\x12\x1f\n" +
