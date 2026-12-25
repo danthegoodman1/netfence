@@ -34,7 +34,7 @@ func (c *fullPacketConn) SetWriteDeadline(deadline time.Time) error {
 }
 
 func (c *fullPacketConn) Close() error {
-	c.closed.Store(true)
+	defer c.closed.Store(true)
 	return c.PacketConn.Close()
 }
 

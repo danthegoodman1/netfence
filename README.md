@@ -225,7 +225,7 @@ If the client socket takes longer, the write continues while rule changes,
 `List`, heartbeats, and other queries proceed. A rule change, eviction, or expiry
 can therefore remove an address before a slow client receives the answer; the
 filter then applies the current policy to that address. Shutdown and detach give
-answers already being written 250 ms to finish. Once 512 UDP writes of an
+answers already being written 500 ms to finish. Once 512 UDP writes of an
 attachment wait for a full socket, the resolver drops its replies to malformed
 queries.
 

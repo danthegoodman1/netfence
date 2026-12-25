@@ -39,7 +39,7 @@ const dnsClientIOTimeout = 5 * time.Second
 const dnsLeaseWriteLimit = time.Millisecond
 
 // dnsStopGrace is how long Stop lets clients take answers already being written.
-const dnsStopGrace = 250 * time.Millisecond
+const dnsStopGrace = 500 * time.Millisecond
 
 // maxWaitingDNSWrites is how many UDP writes may wait before the resolver drops
 // replies to malformed queries.
