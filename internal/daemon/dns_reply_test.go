@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -96,6 +97,8 @@ var strayPackets = []struct {
 	size   func(whole int) int
 }{
 	{name: "other name", change: func(resp *dns.Msg) { resp.Question[0].Name = "attacker.test." }},
+	{name: "child name", change: func(resp *dns.Msg) { resp.Question[0].Name = "evil." + resp.Question[0].Name }},
+	{name: "name with the same ending", change: func(resp *dns.Msg) { resp.Question[0].Name = "evil" + resp.Question[0].Name }},
 	{name: "other type", change: func(resp *dns.Msg) { resp.Question[0].Qtype = dns.TypeAAAA }},
 	{name: "other class", change: func(resp *dns.Msg) { resp.Question[0].Qclass = dns.ClassCHAOS }},
 	{name: "no question", change: func(resp *dns.Msg) { resp.Question = nil }},
@@ -288,6 +291,42 @@ func TestDNSStrayPacketsLeaveTheDeadlineInPlace(t *testing.T) {
 	assert.Nil(t, resp)
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	assert.NoError(t, ctx.Err(), "stray packets extended the client's timeout")
+}
+
+func TestDNSExchangeClosesItsSocket(t *testing.T) {
+	answer := func(query *dns.Msg) []byte { return replyWith(query, rightAddress, nil) }
+	stray := func(query *dns.Msg) []byte { return strayPacket(query, 0) }
+	for _, test := range []struct {
+		name, network string
+		timeout       time.Duration
+		reply         func(*dns.Msg) []byte
+		cancel        bool
+		want          error
+	}{
+		{name: "answer over UDP", network: "udp", timeout: dnsExchangeTimeout, reply: answer},
+		{name: "answer over TCP", network: "tcp", timeout: dnsExchangeTimeout, reply: answer},
+		{name: "stray packet until the deadline", network: "udp", timeout: 200 * time.Millisecond, reply: stray, want: os.ErrDeadlineExceeded},
+		{name: "stray packet until cancelled", network: "udp", timeout: dnsExchangeTimeout, reply: stray, cancel: true, want: context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			upstream := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+				send(test.reply(query))
+				if test.cancel {
+					cancel()
+				}
+			})
+			var socket syscall.RawConn
+			client := &dns.Client{Net: test.network, Timeout: test.timeout, Dialer: &net.Dialer{
+				Control: func(_, _ string, conn syscall.RawConn) error { socket = conn; return nil },
+			}}
+			_, err := exchangeDNSContext(ctx, client, dnsQuery("app.example", dns.TypeA), upstream)
+			require.ErrorIs(t, err, test.want)
+			require.NotNil(t, socket)
+			assert.ErrorIs(t, socket.Control(func(uintptr) {}), net.ErrClosed)
+		})
+	}
 }
 
 // A reply that answers the query but carries a signature the resolver cannot
