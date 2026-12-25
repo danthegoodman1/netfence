@@ -171,21 +171,26 @@ func TestDNSMalformedUDPFloodStaysBounded(t *testing.T) {
 	require.NoError(t, err)
 	defer flood.Close()
 	socket := s.udp.PacketConn.(*dnsWriteDeadlinePacketConn)
-	for i := range 4 * maxWaitingDNSWrites {
-		_, err := flood.Write(make([]byte, 12)) // a header without a question
+	const waiting = 512 // as the README states
+	for i := range 4 * waiting {
+		header := make([]byte, 12) // without a question: FORMERR
+		if i%2 == 0 {
+			header[2] = dns.OpcodeStatus << 3 // NOTIMP
+		}
+		_, err := flood.Write(header)
 		require.NoError(t, err)
 		if i%64 == 0 {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	require.Eventually(t, func() bool { return socket.writers.Load() == maxWaitingDNSWrites }, 4*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return socket.writers.Load() == waiting }, 4*time.Second, time.Millisecond)
 
 	raw, err := net.Dial("udp", full.LocalAddr().String())
 	require.NoError(t, err)
 	defer raw.Close()
 	client := &dns.Conn{Conn: raw}
 	require.NoError(t, client.WriteMsg(dnsQuery("refused.example", dns.TypeA)))
-	require.Eventually(t, func() bool { return socket.writers.Load() == maxWaitingDNSWrites+1 }, 4*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return socket.writers.Load() == waiting+1 }, 4*time.Second, time.Millisecond)
 	full.open.Store(true)
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
 	resp, err := client.ReadMsg()

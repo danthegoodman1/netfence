@@ -298,7 +298,7 @@ func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int
 }
 
 // repliesToMalformedQuery recognizes the replies that miekg/dns writes itself,
-// outside every query slot.
+// outside every query slot. An upstream's FORMERR or NOTIMP answer matches too.
 func repliesToMalformedQuery(payload []byte) bool {
 	if len(payload) < 4 {
 		return false
