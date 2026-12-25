@@ -234,6 +234,15 @@ counter also includes these rejections (including TCP accept rejection before a
 query exists). Shutdown cancels active queries and releases connection slots.
 Client socket writes retain their separate five-second bound.
 
+An answer delays other work on its attachment for about one millisecond at most.
+If the client socket takes longer, the write continues while rule changes,
+`List`, heartbeats, and other queries proceed. A rule change, eviction, or expiry
+can therefore remove an address before a slow client receives the answer; the
+filter then applies the current policy to that address. Shutdown and detach give
+answers already being written 500 ms to finish. Once 512 UDP writes of an
+attachment wait for a full socket, the resolver drops its replies to malformed
+queries and any `FORMERR` or `NOTIMP` answer from an upstream.
+
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
 because hinted addresses have not independently passed filter admission.
