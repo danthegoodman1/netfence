@@ -857,6 +857,12 @@ func (s *DNSServer) queryDecisionLocked(domain string) (dnsPolicyDecision, error
 	return decision, nil
 }
 
+func (s *DNSServer) finishQuery(snapshot dnsQuerySnapshot) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	delete(s.inFlight, snapshot.inFlight)
+}
+
 // snapshotQuery captures the policy that decides domain. The caller releases a
 // successful snapshot with finishQuery.
 func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error) {
@@ -888,12 +894,6 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		s.inFlightMu.Unlock()
 	}
 	return snapshot, decision.shouldResolve, nil
-}
-
-func (s *DNSServer) finishQuery(snapshot dnsQuerySnapshot) {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	delete(s.inFlight, snapshot.inFlight)
 }
 
 func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
