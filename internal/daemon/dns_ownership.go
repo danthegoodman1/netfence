@@ -1909,6 +1909,9 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 func (m *dnsOwnershipManager) expire(now time.Time) error {
 	var changed []netip.Addr
 	var remove []net.IP
+	if m.reclaim.idle(now) {
+		m.reclaim = nil
+	}
 	for addr, entry := range m.entries {
 		expired := 0
 		if d := entry.owners.inlineDeadline; !d.IsZero() && !d.After(now) {
@@ -1942,7 +1945,7 @@ func (m *dnsOwnershipManager) expire(now time.Time) error {
 			return nil
 		}
 	}
-	if len(changed) > dnsReclaimMaxExpired || m.reclaim.idle(now) {
+	if len(changed) > dnsReclaimMaxExpired {
 		m.reclaim = nil
 	}
 	for _, addr := range changed {
