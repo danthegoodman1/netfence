@@ -308,9 +308,14 @@ is at least the setting. An attachment at its tracked-domain limit admits about
 `max_tracked_domains` new hosts per `evict_idle_after`: 1,024 a minute when the
 setting is `1m`. These evictions spend churn units as usual and read only the
 index, which they may rebuild eight times per churn window. An evicted address
-closes to the connections which still use it, even before its TTL ends, so choose
-a time longer than your workloads hold a connection without resolving its host
-again. The default, zero, turns this off.
+closes even before its TTL ends. A client may hold a connection, or reuse a
+cached answer, without resolving its host again, so choose a time longer than
+your clients do either. A client which caches an answer for its full TTL loses
+the address before then. For example, resolve 100 services once, with three
+addresses and a one-hour TTL each, then crawl 20 new two-address hosts a second:
+`1m` closes all 100 within two minutes, and the default closes none in ten. A
+setting at or above your hosts' TTLs gains nothing. The default, zero, turns this
+off.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`
