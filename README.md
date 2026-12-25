@@ -218,7 +218,18 @@ Zero/unset selects these defaults. Admission never waits for capacity: overload
 drops a UDP query or closes a TCP connection. The existing `dns_queries_errors`
 counter also includes these rejections (including TCP accept rejection before a
 query exists). Shutdown cancels active queries and releases connection slots.
-Client socket writes retain their separate five-second bound.
+
+A TCP client that stops reading delays only its own connection. The resolver
+sends what the socket buffer accepts, releases the attachment for other work,
+and then sends the rest. It resets the connection after five seconds or on
+shutdown, and counts the query as an error. A policy change, eviction, or expiry
+can remove an address while a slow client is still receiving it; the filter then
+applies the current policy to that address.
+
+The resolver sends each UDP answer whole while it holds the attachment's policy.
+An attachment's UDP answers share one socket. Client addresses that never answer
+ARP can fill it; each queued answer then waits up to five seconds in turn, and a
+rule change or shutdown waits for all of them.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
