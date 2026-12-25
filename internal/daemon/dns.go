@@ -42,6 +42,12 @@ const dnsLeaseWriteLimit = time.Millisecond
 // dnsStopGrace is how long Stop lets clients take answers already being written.
 const dnsStopGrace = 500 * time.Millisecond
 
+// maxWaitingDNSWrites is how many UDP writes may wait before the resolver drops
+// replies to malformed queries.
+const maxWaitingDNSWrites = 512
+
+var errDNSSocketFull = errors.New("DNS socket is full")
+
 const maxDNSUpstreams = 8
 
 type DnsProxyDecision struct {
@@ -272,9 +278,14 @@ type dnsWriteDeadlinePacketConn struct {
 	net.PacketConn
 	timeout time.Duration
 	mu      sync.Mutex
+	writers atomic.Int64 // holding or waiting for mu
 }
 
 func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
+	defer c.writers.Add(-1)
+	if c.writers.Add(1) > maxWaitingDNSWrites && repliesToMalformedQuery(payload) {
+		return 0, errDNSSocketFull
+	}
 	// UDP handlers share one PacketConn. Serialize the connection-wide
 	// deadline with its write so another response cannot extend or clear the
 	// bound of this one.
@@ -284,6 +295,16 @@ func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int
 		return 0, err
 	}
 	return c.PacketConn.WriteTo(payload, addr)
+}
+
+// repliesToMalformedQuery recognizes the replies that miekg/dns writes itself,
+// outside every query slot. An upstream's FORMERR or NOTIMP answer matches too.
+func repliesToMalformedQuery(payload []byte) bool {
+	if len(payload) < 4 {
+		return false
+	}
+	rcode := int(payload[3] & 0xf)
+	return rcode == dns.RcodeFormatError || rcode == dns.RcodeNotImplemented
 }
 
 // closeAfterStop closes conn once Stop's grace period ends. That fails every
