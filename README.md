@@ -604,12 +604,12 @@ Notes on re-adopted state:
   discard these declarations. The response timer starts after the stream accepts
   the send. The daemon declares each attachment once per connection, and an ack
   that arrives after the timeout still applies on that connection unless a policy
-  command from either API followed the declaration. Compose each ack from current
-  policy when you send it, and send any later change as a command. TTLs count
-  from the ack's arrival. Reply with a fresh `SubscribedAck`: its mode, CIDRs,
-  TTLs, and DNS config are the complete desired state. The daemon applies a delta
-  (unchanged CIDRs are never removed), and clears the restore marker only after
-  the entire ack applies.
+  command from either API was running at the declaration or arrived after it.
+  Compose each ack from current policy when you send it, and send any later
+  change as a command. TTLs count from the ack's arrival. Reply with a fresh
+  `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
+  desired state. The daemon applies a delta (unchanged CIDRs are never removed),
+  and clears the restore marker only after the entire ack applies.
   A timeout, disconnect, or validation failure leaves enforcement unchanged.
   A disconnect or failed ack ends the attempt, and the next connection declares
   the attachment again.
@@ -708,13 +708,14 @@ cgroup attachments.
 - With `subscribe_ack_timeout: 0`, a new `Attach` returns after queuing
   `Subscribed`; a later ack is still validated and applied. This zero value
   does not disable restored-attachment reconciliation, which runs in the
-  background and accepts a late ack unless a policy command followed the
-  declaration. If a new attachment's later ack hits protected pressure, that
-  attachment is retained in `BLOCK_ALL`; `SubscribedAck` emits neither
-  `CommandResult` nor error `Unsubscribed`, and the daemon does not
-  automatically re-drive the declaration before restart. Detect `policy_degraded` plus its reason,
-  occupancy/capacity, and `map_full_drops` in `Heartbeat`, then send a complete
-  `BulkUpdate` with `command_id` to obtain an explicit recovery result.
+  background and accepts a late ack unless a policy command was running at the
+  declaration or arrived after it. If a new attachment's later ack hits
+  protected pressure, that attachment is retained in `BLOCK_ALL`;
+  `SubscribedAck` emits neither `CommandResult` nor error `Unsubscribed`, and
+  the daemon does not automatically re-drive the declaration before restart.
+  Detect `policy_degraded` plus its reason, occupancy/capacity, and
+  `map_full_drops` in `Heartbeat`, then send a complete `BulkUpdate` with
+  `command_id` to obtain an explicit recovery result.
 - Daemon watches for target removal and sends `Unsubscribed` automatically
 
 **RPC:**
@@ -806,7 +807,7 @@ local-versus-control-plane ownership arbitration: conflicting operations on an
 individual policy list take effect in their committed order, regardless of
 source. In particular, a later complete control-plane `BulkUpdate` or
 `SubscribedAck` can replace local state. An overdue restore ack yields to any
-policy command that followed its declaration.
+policy command that was running at its declaration or arrived after it.
 
 `GetRules`/`netfenced rules` returns a coherent, deterministic userspace
 registry snapshot. Each CIDR reports allow/deny list, local-or-control-plane

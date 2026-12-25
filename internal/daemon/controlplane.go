@@ -157,7 +157,7 @@ type outboundEvent struct {
 var (
 	errSubscriptionAlreadyPending = errors.New("subscription already pending")
 	errSubscriptionQueueFull      = errors.New("send channel full")
-	errOverdueAckSuperseded       = errors.New("ignoring overdue ack: a policy command followed the declaration; send a complete BulkUpdate or reconnect")
+	errOverdueAckSuperseded       = errors.New("ignoring overdue ack: a policy command was running at the declaration or arrived after it; send a complete BulkUpdate or reconnect")
 )
 
 // enqueue stamps the event with the current connection epoch and queues it
@@ -697,6 +697,8 @@ func (c *ControlPlaneClient) restoreSubscribeAckTimeout() time.Duration {
 // The sender owns a window slot before registration. If registration
 // fails, the caller returns it. There is only one attempt per ID per epoch.
 func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, candidate restoreCandidate, window chan struct{}) *pendingSubscription {
+	// Count first: the declaration may miss a command that finishes while the
+	// daemon builds it.
 	commands := candidate.state.policyCommandsFinished.Load()
 	sub := c.server.restoreDeclaration(candidate)
 	if sub == nil {
@@ -724,9 +726,9 @@ func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, 
 //
 // The timeout frees the slot so the remaining restores can proceed. The
 // attempt itself stays pending: its ack still applies on this stream unless a
-// policy command reaches the attachment first. A disconnect, teardown or stop
-// removes it. Each restored attachment has at most one entry, which bounds the
-// pending map.
+// policy command was running at the declaration or arrived after it. A
+// disconnect, teardown or stop removes it. Each restored attachment has at most
+// one entry, which bounds the pending map.
 func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 	c.pendingAcksMu.Lock()
 	defer c.pendingAcksMu.Unlock()

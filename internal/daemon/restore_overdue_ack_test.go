@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"math/rand/v2"
 	"net"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -331,16 +333,50 @@ func TestOverdueRestoreAckYieldsToCommandRunningAtDeclaration(t *testing.T) {
 	assert.True(t, attachmentNeedsResync(t, env.server, env.id))
 }
 
+// The declaration may miss a command that finishes while the daemon builds it.
+// The test holds the server lock to stop the build halfway.
+func TestOverdueRestoreAckYieldsToCommandFinishedDuringDeclaration(t *testing.T) {
+	env := newLateAckEnv(t, 12340, time.Millisecond)
+	env.start(t)
+	candidates := env.server.restoreCandidates()
+	require.Len(t, candidates, 1)
+	window := make(chan struct{}, 1)
+	window <- struct{}{}
+	finish := env.server.trackPolicyCommand(&apiv1.ControlCommand{Id: env.id})
+
+	declared := make(chan *pendingSubscription, 1)
+	env.server.mu.Lock()
+	go func() { declared <- env.client.registerRestore(context.Background(), 1, candidates[0], window) }()
+	building := assert.Eventually(t, func() bool {
+		stacks := make([]byte, 1<<20)
+		return bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("(*Server).restoreDeclaration("))
+	}, 10*time.Second, time.Millisecond)
+	finish()
+	env.server.mu.Unlock()
+	pending := <-declared
+	require.True(t, building)
+	require.NotNil(t, pending)
+
+	require.True(t, env.client.beginPendingSend(pending, 1))
+	env.client.armRestoreTimeout(pending)
+	require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, 100*time.Microsecond)
+	want := env.rules(t)
+	env.ack(1)
+	assert.True(t, proto.Equal(want, env.rules(t)))
+	assert.True(t, attachmentNeedsResync(t, env.server, env.id))
+}
+
 // A command path that skips the count would let an overdue ack replace its
-// change. Every stream command except the two acks must count. ApplyCommand is
-// the only local RPC that changes policy on a live attachment; route a new one
-// through trackPolicyCommand before adding it here.
+// change. Every stream command except the two acks must count, with or without
+// a command_id. ApplyCommand is the only local RPC that changes policy on a
+// live attachment.
 func TestEveryPolicyCommandCountsAgainstOverdueAck(t *testing.T) {
 	var rpcs []string
 	for _, method := range apiv1.DaemonService_ServiceDesc.Methods {
 		rpcs = append(rpcs, method.MethodName)
 	}
-	assert.ElementsMatch(t, []string{"ApplyCommand", "Attach", "Detach", "GetRules", "GetStatus", "List"}, rpcs)
+	assert.ElementsMatch(t, []string{"ApplyCommand", "Attach", "Detach", "GetRules", "GetStatus", "List"}, rpcs,
+		"new RPC: route it through trackPolicyCommand if it changes policy, then list it here")
 
 	env := newLateAckEnv(t, 12340, time.Minute)
 	env.start(t)
@@ -351,12 +387,14 @@ func TestEveryPolicyCommandCountsAgainstOverdueAck(t *testing.T) {
 		if field.Name() == "sync_ack" || field.Name() == "subscribed_ack" {
 			continue
 		}
-		cmd := &apiv1.ControlCommand{Id: env.id}
-		cmd.ProtoReflect().Set(field, cmd.ProtoReflect().NewField(field))
-		before := state.policyCommandsStarted.Load()
-		env.client.handleCommandForEpoch(cmd, 1)
-		assert.Equal(t, before+1, state.policyCommandsStarted.Load(), "%s", field.Name())
-		assert.Equal(t, before+1, state.policyCommandsFinished.Load(), "%s", field.Name())
+		for _, commandID := range []string{"", "command-1"} {
+			cmd := &apiv1.ControlCommand{Id: env.id, CommandId: commandID}
+			cmd.ProtoReflect().Set(field, cmd.ProtoReflect().NewField(field))
+			before := state.policyCommandsStarted.Load()
+			env.client.handleCommandForEpoch(cmd, 1)
+			assert.Equal(t, before+1, state.policyCommandsStarted.Load(), "%s %q", field.Name(), commandID)
+			assert.Equal(t, before+1, state.policyCommandsFinished.Load(), "%s %q", field.Name(), commandID)
+		}
 	}
 }
 
