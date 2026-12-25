@@ -179,22 +179,21 @@ func (r *modelRun) edit() {
 		next.settings.mode = mode
 		name, apply = "mode "+mode.String(), func() error { return r.server.SetDnsMode(r.id, mode) }
 	default:
-		next.settings.mode = allowlist
 		next.settings.holds++
-		name, apply = "hold for restore", func() error { r.resolver.setModeForRestore(allowlist); return nil }
+		name, apply = "hold for restore, replay", func() error {
+			r.resolver.setModeForRestore(allowlist)
+			return r.replay(next)
+		}
 	}
 	if apply == nil {
 		apply = func() error { return r.replay(next) }
 	}
 	r.log = append(r.log, name)
 	require.NoError(r.t, apply(), r.log)
-	if next.settings.holds == r.policy().settings.holds {
-		// An edit drops the addresses of every name it stops admitting. A restore
-		// hold leaves them for the replay that follows it.
-		for address, owner := range r.admitted {
-			if !next.admits(owner) {
-				delete(r.admitted, address)
-			}
+	// An edit drops the addresses of every name it stops admitting.
+	for address, name := range r.admitted {
+		if !next.admits(name) {
+			delete(r.admitted, address)
 		}
 	}
 	r.history = append(r.history, next)
