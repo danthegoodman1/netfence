@@ -109,6 +109,9 @@ type ControlPlaneClient struct {
 	client apiv1.ControlPlaneClient
 	stream grpc.BidiStreamingClient[apiv1.DaemonEvent, apiv1.ControlCommand]
 	cancel context.CancelFunc
+	// synced reports that the control plane has acknowledged the current
+	// stream, so it can send commands on it.
+	synced bool
 
 	// sendCh is created once and PERSISTS across reconnects, so events
 	// queued against a dead connection are still sitting in it when the
@@ -315,6 +318,7 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 
 	c.mu.Lock()
 	c.stream = stream
+	c.synced = false
 	c.mu.Unlock()
 
 	// New connection epoch. Bumping BEFORE snapshotting the attachment list
@@ -803,6 +807,9 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 	case *apiv1.ControlCommand_SyncAck:
 		c.logger.Debug().Msg("received sync ack")
 		reportResult = false
+		c.mu.Lock()
+		c.synced = true
+		c.mu.Unlock()
 
 	case *apiv1.ControlCommand_SubscribedAck:
 		c.logger.Debug().Str("id", cmd.Id).Msg("received subscribed ack")
@@ -950,6 +957,7 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 		c.mu.RLock()
 		client := c.client
 		state := c.state
+		synced := c.synced
 		c.mu.RUnlock()
 
 		if client == nil || state != apiv1.ConnectionState_CONNECTION_STATE_CONNECTED {
@@ -968,14 +976,19 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 			return DnsProxyDecision{}, err
 		}
 
-		return DnsProxyDecision{
+		decision := DnsProxyDecision{
 			Allow:       resp.GetAllow(),
 			AddToFilter: resp.GetAddToFilter(),
 			IPs:         resp.GetIps(),
 			TTLSeconds:  resp.GetTtlSeconds(),
-
-			LifetimeSeconds: resp.GetDecisionTtlSeconds(),
-		}, nil
+		}
+		// Until the control plane acknowledges the stream, it may have no way to
+		// revoke a lifetime. Checking before the question also covers an answer
+		// that was decided earlier and arrives after the ack.
+		if synced {
+			decision.LifetimeSeconds = resp.GetDecisionTtlSeconds()
+		}
+		return decision, nil
 	}
 }
 

@@ -458,16 +458,36 @@ type decidingControlPlane struct {
 	asked    atomic.Int64
 	delay    time.Duration
 	response *apiv1.DnsQueryResponse
+	register chan struct{}       // when set, each stream waits here before it starts
+	deciding func(domain string) // when set, runs while the daemon waits for an answer
 }
 
-func (cp *decidingControlPlane) QueryDns(context.Context, *apiv1.DnsQueryRequest) (*apiv1.DnsQueryResponse, error) {
+func (cp *decidingControlPlane) Connect(stream grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]) error {
+	if cp.register != nil {
+		<-cp.register
+	}
+	return cp.testControlPlane.Connect(stream)
+}
+
+func (cp *decidingControlPlane) QueryDns(_ context.Context, req *apiv1.DnsQueryRequest) (*apiv1.DnsQueryResponse, error) {
 	cp.asked.Add(1)
 	time.Sleep(cp.delay)
+	if cp.deciding != nil {
+		cp.deciding(req.Domain)
+	}
 	return cp.response, nil
 }
 
+func (c *ControlPlaneClient) isSynced() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.synced
+}
+
 // connectDecidingControlPlane gives a's resolver a live client of cp. The
-// returned function runs one connection and reports when it ends.
+// returned function runs one connection and reports when it ends. It returns
+// once the daemon has the control plane's SyncAck, or is waiting for one that
+// cp.register holds back.
 func connectDecidingControlPlane(t testing.TB, server *Server, a *proxyAttachment, cp *decidingControlPlane) (*ControlPlaneClient, func() chan struct{}) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -482,8 +502,57 @@ func connectDecidingControlPlane(t testing.TB, server *Server, a *proxyAttachmen
 	return client, func() chan struct{} {
 		done := startConnect(client, ctx)
 		t.Cleanup(func() { cancel(); <-done })
-		require.Eventually(t, func() bool { return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED }, 5*time.Second, time.Millisecond)
+		require.Eventually(t, func() bool {
+			return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED && (cp.register != nil || client.isSynced())
+		}, 5*time.Second, time.Millisecond)
 		return done
+	}
+}
+
+// Before the control plane has registered a stream it cannot revoke, so a
+// decision it makes in that window is used once, even if it arrives later.
+func TestDNSDecisionNeedsAcknowledgedStream(t *testing.T) {
+	server, _, a := newProxyFixture(t)
+	asked, answer := make(chan struct{}), make(chan struct{})
+	var hold atomic.Bool
+	cp := &decidingControlPlane{
+		response: &apiv1.DnsQueryResponse{Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 300, DecisionTtlSeconds: 300},
+		register: make(chan struct{}),
+		deciding: func(domain string) {
+			if domain == "slow.example." && hold.CompareAndSwap(true, false) {
+				asked <- struct{}{}
+				<-answer
+			}
+		},
+	}
+	client, connect := connectDecidingControlPlane(t, server, a, cp)
+	t.Cleanup(func() { close(cp.register) })
+	questions := func(name string) int64 {
+		before := cp.asked.Load()
+		require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+		return cp.asked.Load() - before
+	}
+	for stream := range 2 {
+		done := connect()
+		require.EqualValues(t, 1, questions("slow.example"), "stream %d", stream)
+		require.EqualValues(t, 1, questions("early.example"))
+		require.EqualValues(t, 1, questions("early.example"))
+
+		hold.Store(true)
+		answered := make(chan int, 1)
+		go func() { answered <- a.query("slow.example", dns.TypeA).Rcode }()
+		<-asked
+		cp.register <- struct{}{}
+		require.Eventually(t, client.isSynced, 5*time.Second, time.Millisecond)
+		answer <- struct{}{}
+		require.Equal(t, dns.RcodeSuccess, <-answered)
+		require.EqualValues(t, 1, questions("early.example"))
+		require.Zero(t, questions("early.example"))
+		require.EqualValues(t, 1, questions("slow.example"))
+		require.Zero(t, questions("slow.example"))
+
+		cp.conn(stream).killConn()
+		waitDone(t, done, "the stream did not end")
 	}
 }
 

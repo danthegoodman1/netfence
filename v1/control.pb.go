@@ -1973,7 +1973,10 @@ type DnsQueryResponse struct {
 	// safely prolong. Every valid policy command for the attachment ends its
 	// leases, even one that changes nothing or fails to apply; so does a new
 	// stream. To revoke without changing policy, resend SetMode with the current
-	// mode. Addresses already admitted stay open for their own TTL.
+	// mode. Addresses already admitted stay open until their filter deadline.
+	//
+	// The daemon ignores a lease on a query that it sent before the stream's
+	// SyncAck. Send SyncAck once commands can reach the daemon on that stream.
 	DecisionTtlSeconds uint32 `protobuf:"varint,5,opt,name=decision_ttl_seconds,json=decisionTtlSeconds,proto3" json:"decision_ttl_seconds,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache

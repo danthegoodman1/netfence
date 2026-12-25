@@ -317,18 +317,23 @@ asking again. Zero or unset means the daemon asks for every lookup.
   The reply's TTL counts down, and the addresses leave the filter at the
   deadline that the first answer set.
 - **No override `ips`:** Every lookup still resolves upstream. An address can
-  enter the filter until the lifetime ends, then stays for its own record TTL.
+  enter the filter until the lifetime ends, then stays for its record TTL or
+  `dns.min_filter_ttl`, whichever is longer.
 - **Admission:** Ownership limits and churn budgets apply to a reused decision as
   they do to a fresh one.
 - **Revocation:** Every valid policy command for the attachment ends its
   lifetimes, even one that changes nothing. To revoke without changing policy,
   resend `SetMode` with the current mode and a `command_id`; lookups that arrive
-  after the `CommandResult` ask again. Admitted addresses stay open for their own
-  TTL. Resend `SetDnsMode` with `DNS_MODE_PROXY` to remove those too.
+  after the `CommandResult` ask again. If the result is missing, resend the
+  command. Admitted addresses stay open until their filter deadline. Resend
+  `SetDnsMode` with `DNS_MODE_PROXY` to remove those too.
 - **Outages:** A lifetime keeps running while the control-plane stream is down.
   The control plane cannot revoke it then, so grant only what an outage may
-  safely prolong. Other names return `SERVFAIL`. A new stream ends every
-  lifetime granted before it, because commands sent during the outage are lost.
+  safely prolong. Other names return `SERVFAIL`.
+- **New streams:** A new stream ends every lifetime granted before it, because
+  commands sent during the outage are lost. The daemon then asks for every lookup
+  until it receives `SyncAck`, and holds no answer to a question it asked before
+  then. Send `SyncAck` once commands can reach the daemon on that stream.
 - **Visibility:** The control plane sees only the lookups that the daemon asks
   about. Heartbeat DNS counters include reused decisions.
 - **Memory:** Decisions use at most 256 KiB per attachment and 32 MiB per daemon.
