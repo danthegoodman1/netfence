@@ -177,8 +177,8 @@ dns:
   max_churn_units: 8192
   churn_window: 1m
   # Once the planning allowance is spent, let new hosts replace hosts which
-  # had neither a lookup nor traffic for this long. Zero, the default, returns
-  # SERVFAIL. It applies to attachments created while it is set.
+  # had neither a lookup nor traffic for this long, at least 1s. Zero, the
+  # default, returns SERVFAIL. It applies to attachments created while it is set.
   evict_idle_after: 0s
 ```
 
@@ -321,32 +321,44 @@ evict idle hosts, the longest idle first. A host is idle when, for at least the
 setting, nobody has looked it up and the workload has used none of its addresses.
 An attachment at its tracked-domain limit admits about `max_tracked_domains` new
 hosts per `evict_idle_after` while its old ones are idle: 1,024 a minute when the
-setting is `1m`. While they are all in use, only the planning allowance makes
-room, and it ignores traffic. Idle evictions spend churn units as usual and read
-only the index, which they may rebuild eight times per churn window. The default,
-zero, turns them off.
+setting is `1m`. These evictions spend churn units as usual and read only the
+index, which they may rebuild eight times per churn window. The default, zero,
+turns them off.
 
 The attachment type decides what counts as use:
 
 - TC: every packet which the workload sends to the address, including
-  acknowledgements and keepalives. An open connection which sends nothing for the
-  whole time can lose its address, so choose a time longer than your clients'
-  keepalive interval.
+  acknowledgements and keepalives.
 - Cgroup: every connect and every send from an unconnected UDP socket. A connected
   socket keeps working after an eviction. Its host needs a new lookup before the
   next connect.
 
-An evicted address closes even before its TTL ends, so a client which reuses a
-cached answer after a silence longer than the setting has to look the host up
-again. An address which another host keeps allowed for at least as long does not
-count as use, because it stays open. Netfence records uses in allowlist mode, the
-only mode which checks DNS addresses. A restart or a change to that mode starts
-the idle time of every address again.
+An address which another host keeps allowed for at least as long does not count as
+use, because it stays open. Netfence records uses in allowlist mode, the only mode
+which checks DNS addresses. A restart or a change to that mode starts the idle time
+of every address again.
+
+With the setting on, the planning allowance spares hosts in use too. An admission
+which it pays for evicts the longest idle hosts, provided that each has been idle
+for a second. These cases still close an address while a client relies on it:
+
+- An open TC connection sends nothing for longer than the setting, or for longer
+  than every other host while the allowance makes room. Netfence cannot see the
+  socket, which may live in another network namespace or a virtual machine. Choose
+  a time longer than your clients' keepalive interval.
+- A client reuses a cached answer after such a silence. It has to look the host up
+  again, even before the TTL ends.
+- The workload used too many hosts within the last second. The allowance then
+  chooses as it does without the setting.
+- The full plan decides, for one of the reasons above. The setting has no effect
+  there. Hosts with more than four addresses on average meet the per-family limit
+  before the tracked-domain limit.
+- The TTL ends, or the policy changes. Traffic extends neither.
 
 Netfence chooses the recording program when it creates an attachment. An
-attachment created while the setting was zero keeps its program and never evicts
-idle hosts. The daemon logs a warning when it restores one with the setting on;
-detach and attach it again to apply the setting.
+attachment created while the setting was zero keeps its program and evicts as if
+the setting were zero. The daemon logs a warning when it restores one with the
+setting on; detach and attach it again to apply the setting.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`

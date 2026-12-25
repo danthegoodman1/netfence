@@ -998,6 +998,11 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	evicted, err := selectDNSLRUEvictions(projected, incoming, edge, m.limits, m.policyDomains, m.capacity)
 	if audit {
 		m.reclaim, m.reclaimOff = nil, err != nil || !indexed.matches(projected)
+		if m.evictIdleAfter != 0 { // now let idle hosts make room
+			if indexed = m.planIndexed(edge, deadlines, now); indexed != nil {
+				return m.commitIndexed(indexed, observedAt)
+			}
+		}
 	}
 	if err != nil {
 		return dnsAdmissionOutcome{}, err

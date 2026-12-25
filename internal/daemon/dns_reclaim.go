@@ -336,8 +336,11 @@ func (m *dnsOwnershipManager) planIndexed(edge dnsOwnershipKey, deadlines map[ne
 	}
 	p.idx = m.reclaim
 	p.idx.used = now
-	if !p.reclaim() {
-		m.reclaim, m.reclaimRest = nil, dnsReclaimRestPlans
+	// The full plan of an audit knows nothing of idle hosts.
+	if !p.reclaim(m.evictIdleAfter != 0 && (m.reclaimPlans+1)%dnsReclaimAuditPeriod != 0) {
+		if m.reclaim = nil; m.evictIdleAfter == 0 { // only the index can spare hosts in use
+			m.reclaimRest = dnsReclaimRestPlans
+		}
 		return nil
 	}
 	m.reclaimPlans++
@@ -374,11 +377,15 @@ func (p *dnsReclaimPlan) fits() bool {
 }
 
 // reclaim selects the expired edges and the victims, and reports whether the
-// result meets every limit.
-func (p *dnsReclaimPlan) reclaim() bool {
+// result meets every limit. If idleFirst, hosts which have been idle for
+// dnsIdleLeast make as much room as they can.
+func (p *dnsReclaimPlan) reclaim(idleFirst bool) bool {
 	m := p.m
 	if !p.now.Before(p.idx.due) && !p.scan() {
 		return false
+	}
+	if idleFirst {
+		p.evictIdle(p.now, dnsIdleLeast)
 	}
 	if p.overDomains() {
 		q := p.idx.domainQueue(p)

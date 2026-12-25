@@ -14,6 +14,9 @@ const (
 	// dnsIdleRest is how long idle eviction rests after it chose hosts which did
 	// not make enough room, so that refused admissions stay cheap.
 	dnsIdleRest = time.Second
+	// dnsIdleLeast is how long a host must have been idle to give way to an
+	// admission which the planning allowance pays for.
+	dnsIdleLeast = time.Second
 )
 
 // dnsUseRecorder is a filter which knows when the workload last used the
@@ -65,7 +68,7 @@ func dnsEdgesOf(edges map[dnsQueryEdge]struct{}, owner dnsPolicyOwner) bool {
 // first. It returns nil, and the admission fails, when too few hosts are idle,
 // another limit binds, or no index is ready.
 func (m *dnsOwnershipManager) planIdle(edge dnsOwnershipKey, deadlines map[netip.Addr]time.Time, observedAt time.Time) *dnsReclaimPlan {
-	if m.evictIdleAfter == 0 || m.dnsUse == nil || m.reclaimOff || observedAt.Before(m.idleRest) {
+	if m.evictIdleAfter == 0 || m.reclaimOff || observedAt.Before(m.idleRest) {
 		return nil
 	}
 	// Without a clock the plan counts every edge as live. The expiry pass removes
@@ -74,29 +77,7 @@ func (m *dnsOwnershipManager) planIdle(edge dnsOwnershipKey, deadlines map[netip
 	if (!p.overDomains() && !p.overOwned()) || len(deadlines) > int(m.limits.maxIPsPerPolicyDomain) {
 		return nil
 	}
-	q := p.idleQueue(observedAt)
-	if q == nil {
-		return nil
-	}
-	p.idx.used = observedAt
-	if p.evictIdle(q, observedAt); !p.fits() {
-		if len(p.victims) != 0 {
-			m.idleRest = observedAt.Add(dnsIdleRest)
-		}
-		return nil
-	}
-	return p
-}
-
-// idleQueue returns the queue for the limit which binds. It fills a missing one
-// if the last fill is long enough ago.
-func (p *dnsReclaimPlan) idleQueue(observedAt time.Time) *dnsReclaimQueue[string] {
-	m := p.m
-	var owner dnsPolicyOwner
-	if p.overOwned() {
-		owner = p.edge.owner
-	}
-	if p.idx = m.reclaim; p.idx == nil || p.idx.aged[owner] == nil {
+	if p.idx = m.reclaim; p.idx == nil || p.idx.aged[p.idleOwner()] == nil {
 		if observedAt.Sub(m.idleFilled) < m.churnLimits.window/dnsIdleFillsPerWindow {
 			return nil
 		}
@@ -111,6 +92,30 @@ func (p *dnsReclaimPlan) idleQueue(observedAt time.Time) *dnsReclaimQueue[string
 			p.idx.due = time.Unix(0, 0) // the next indexed plan looks for expired edges
 			m.reclaim = p.idx
 		}
+	}
+	p.idx.used = observedAt
+	if p.evictIdle(observedAt, m.evictIdleAfter); !p.fits() {
+		if len(p.victims) != 0 {
+			m.idleRest = observedAt.Add(dnsIdleRest)
+		}
+		return nil
+	}
+	return p
+}
+
+// idleOwner returns the owner whose hosts compete for room, or the zero owner if
+// all hosts do.
+func (p *dnsReclaimPlan) idleOwner() dnsPolicyOwner {
+	if p.overOwned() {
+		return p.edge.owner
+	}
+	return dnsPolicyOwner{}
+}
+
+// idleQueue returns the queue of the hosts which compete for room.
+func (p *dnsReclaimPlan) idleQueue() *dnsReclaimQueue[string] {
+	owner := p.idleOwner()
+	if p.idx.aged[owner] == nil {
 		p.idx.domainQueue(p)
 		var queries []string
 		for query, edges := range p.idx.queries {
@@ -123,22 +128,22 @@ func (p *dnsReclaimPlan) idleQueue(observedAt time.Time) *dnsReclaimQueue[string
 		}
 		p.idx.aged[owner] = newDNSReclaimQueue(queries, func(string) (dnsReclaimRank, bool) { return dnsReclaimRank{}, false })
 	}
-	if !p.idx.tracksDomains() {
-		return nil
-	}
 	return p.idx.aged[owner]
 }
 
-// evictIdle evicts the hosts at the front of q until the response fits or the
-// next host is active. A rank only has to be a lower bound of the last activity,
-// so a host is read again only when its rank looks idle: about once per
-// evictIdleAfter if it is active.
-func (p *dnsReclaimPlan) evictIdle(q *dnsReclaimQueue[string], observedAt time.Time) {
-	idleSince := observedAt.Add(-p.m.evictIdleAfter)
+// evictIdle evicts the longest idle hosts until the response fits or the next
+// host has been active within idleFor. A rank only has to be a lower bound of the
+// last activity, so a host is read again only when its rank looks idle: about
+// once per idleFor if it is active.
+func (p *dnsReclaimPlan) evictIdle(observedAt time.Time, idleFor time.Duration) {
+	q, idleSince := p.idleQueue(), observedAt.Add(-idleFor)
+	if !p.idx.tracksDomains() {
+		return
+	}
 	var taken []*dnsReclaimItem[string]
 	for (p.overDomains() || p.overOwned()) && q.Len() != 0 && !q.items[0].rank.stamp.After(idleSince) {
 		host := q.items[0]
-		if active := p.lastActive(host.key, observedAt); active.After(host.rank.stamp) {
+		if active := p.lastActive(host.key, observedAt, idleSince); active.After(host.rank.stamp) {
 			host.rank = dnsReclaimRank{stamp: active, query: host.key}
 			heap.Fix(q, 0)
 			continue
@@ -155,7 +160,7 @@ func (p *dnsReclaimPlan) evictIdle(q *dnsReclaimQueue[string], observedAt time.T
 
 // lastActive returns when a host was last looked up or used. It stops at the
 // first activity which is recent enough to keep the host.
-func (p *dnsReclaimPlan) lastActive(query string, observedAt time.Time) (active time.Time) {
+func (p *dnsReclaimPlan) lastActive(query string, observedAt, idleSince time.Time) (active time.Time) {
 	edges := p.idx.queries[query]
 	for edge := range edges {
 		if observed := p.m.entries[edge.addr].owners.observed(dnsOwnershipKey{query, edge.owner}); observed.After(active) {
@@ -163,7 +168,7 @@ func (p *dnsReclaimPlan) lastActive(query string, observedAt time.Time) (active 
 		}
 	}
 	for edge := range edges {
-		if active.After(observedAt.Add(-p.m.evictIdleAfter)) {
+		if active.After(idleSince) {
 			break
 		}
 		if p.staysOpen(edge.addr, dnsOwnershipKey{query, edge.owner}) {

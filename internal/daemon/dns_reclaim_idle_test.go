@@ -298,14 +298,20 @@ func dnsEntryDeadline(entry dnsOwnedIP) (deadline time.Time, held bool) {
 }
 
 // TestDNSIdleEvictionSparesTraffic resolves 100 hosts once, sends to one address
-// of each every ten seconds, and crawls 20 new hosts a second. The allowance is
-// spent throughout, so that every eviction is an idle one.
+// of each every ten seconds, and crawls 20 new hosts a second. The hosts stay,
+// whether the allowance makes some of the room or is spent throughout.
 func TestDNSIdleEvictionSparesTraffic(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		addresses int
 		wildcard  bool
-	}{{"tracked domains", 1, false}, {"addresses of one rule", 3, true}} {
+		spent     bool
+	}{
+		{"tracked domains", 1, false, false},
+		{"tracked domains, no allowance", 1, false, true},
+		{"addresses of one rule", 3, true, false},
+		{"addresses of one rule, no allowance", 3, true, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newDNSIdleFixture(t, dnsStockLimits, time.Minute)
 			var connected []string
@@ -317,7 +323,9 @@ func TestDNSIdleEvictionSparesTraffic(t *testing.T) {
 			for i := range 1200 * 5 {
 				f.now = f.now.Add(50 * time.Millisecond)
 				if i%200 == 0 {
-					f.spendAllowance(t)
+					if test.spent {
+						f.spendAllowance(t)
+					}
 					for host := range 100 {
 						f.use.used[dnsIdleAddr(host, host%test.addresses)] = f.now
 					}
@@ -330,6 +338,82 @@ func TestDNSIdleEvictionSparesTraffic(t *testing.T) {
 			require.InDelta(t, 1024/test.addresses-100, answered, 20, "answers in the last minute")
 			assertDNSOwnershipIndexes(t, f.m)
 		})
+	}
+}
+
+// TestDNSIdleEvictionSparesTrafficAfterABacklog lets 300 hosts expire at once,
+// which takes the index away from the next plan. The plans after it still spare
+// the least recently resolved host, which is in use.
+func TestDNSIdleEvictionSparesTrafficAfterABacklog(t *testing.T) {
+	limits := dnsStockLimits
+	limits.maxTrackedDomains = 301
+	f := newDNSIdleFixture(t, limits, time.Minute)
+	require.NoError(t, f.resolve(0, 1, false))
+	for i := range 300 {
+		require.NoError(t, f.answer(dnsPressureHost(1+i), false, 30*time.Second, dnsIdleAddr(1+i, 0)))
+	}
+	for i := range 300 + 5 {
+		if i%100 == 0 {
+			f.now = f.now.Add(30 * time.Second)
+		}
+		f.use.used[dnsIdleAddr(0, 0)] = f.now
+		require.NoError(t, f.resolve(1000+i, 1, false))
+	}
+	require.Contains(t, f.tracked(), dnsPressureHost(0))
+	require.NotZero(t, f.m.stats().lruEvictions)
+}
+
+// TestDNSIdleEvictionLeavesBusyHostsToTheAllowance feeds one history to an
+// attachment with the setting and to one without it. All hosts of the first were
+// used within the last second, so both must take the same steps.
+func TestDNSIdleEvictionLeavesBusyHostsToTheAllowance(t *testing.T) {
+	evictions, refusals, audits := 0, 0, 0
+	for seed := range int64(60) {
+		r := rand.New(rand.NewSource(seed))
+		limits := dnsAdmissionLimits{uint32(8 + r.Intn(20)), 4, uint32(4 + r.Intn(8)), uint32(4 + r.Intn(8)), uint32(20 + r.Intn(30))}
+		f := newDNSIdleFixture(t, limits, time.Second)
+		without := newDNSIdleFixture(t, limits, 0)
+		plans := uint64(dnsReclaimAuditPeriod - 1 - r.Intn(8))
+		for _, side := range []*dnsIdleFixture{f, without} {
+			side.use.disableLog = false
+			side.m.reclaimPlans = plans
+		}
+		for range 400 {
+			f.now = f.now.Add(time.Duration(r.Intn(20)) * 100 * time.Millisecond)
+			without.now = f.now
+			for addr := range f.m.entries {
+				if used := f.now.Add(-time.Duration(r.Intn(1000)) * time.Millisecond); used.After(f.use.used[addr]) {
+					f.use.used[addr] = used
+				}
+			}
+			if r.Intn(20) == 0 {
+				require.NoError(t, f.m.expire(f.now))
+				require.NoError(t, without.m.expire(f.now))
+			}
+			i, wildcard, ttl := r.Intn(30), r.Intn(3) == 0, time.Duration(1+r.Intn(40))*time.Second
+			var addrs []netip.Addr
+			for range 1 + r.Intn(4) {
+				addrs = append(addrs, dnsIdleAddr(i, r.Intn(4)))
+			}
+			err, want := f.answer(dnsPressureHost(i), wildcard, ttl, addrs...), without.answer(dnsPressureHost(i), wildcard, ttl, addrs...)
+			require.Equal(t, want, err, "seed %d", seed)
+			if errors.Is(err, errDNSAdmissionWorkBudget) {
+				refusals++
+			}
+			require.NoError(t, compareDNSGraphs(f.m.entries, without.m.entries), "seed %d", seed)
+			require.False(t, f.m.reclaimOff)
+			require.NoError(t, checkDNSReclaimIndex(f.m), "seed %d", seed)
+		}
+		require.Equal(t, without.use.log, f.use.log, "seed %d", seed)
+		require.Equal(t, without.m.stats(), f.m.stats())
+		if f.m.reclaimPlans >= dnsReclaimAuditPeriod {
+			audits++
+		}
+		evictions += int(f.m.stats().lruEvictions)
+	}
+	t.Logf("%d evictions, %d refusals, %d audits", evictions, refusals, audits)
+	for _, reached := range []int{evictions, refusals, audits} {
+		require.NotZero(t, reached)
 	}
 }
 
@@ -399,8 +483,9 @@ func latestDNSActivity(m *dnsOwnershipManager) map[string]time.Time {
 // TestDNSIdleEvictionOnRandomHistories checks every idle eviction against a scan
 // of the graph. Whole hosts leave, the least active first, and nobody has looked
 // them up lately. No address in use closes, now or earlier than it would have. A
-// refusal means that no idle host was left. The graph, the exact map and the
-// index stay coherent.
+// refusal means that no idle host was left. While the allowance pays, an address
+// in use closes only if no idle host is left either. The graph, the exact map and
+// the index stay coherent.
 func TestDNSIdleEvictionOnRandomHistories(t *testing.T) {
 	const idleAfter = 4 * time.Second
 	reached := map[string]int{}
@@ -416,6 +501,7 @@ func TestDNSIdleEvictionOnRandomHistories(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, m.seedPinned())
 		m.evictIdleAfter, m.dnsUse = idleAfter, exact
+		m.reclaimPlans = uint64(r.Intn(dnsReclaimAuditPeriod))
 		wildcards, traffic := r.Intn(3), r.Intn(4)
 		for range 400 {
 			require.False(t, m.reclaimOff)
@@ -458,7 +544,7 @@ func TestDNSIdleEvictionOnRandomHistories(t *testing.T) {
 				full, pressed = req.owner, true
 			}
 			_, spent := m.workBudget.reserveWork(now, m.currentWorkLimit(), m.slowPlanWorkCost(len(incoming)))
-			before, active, rest := cloneDNSOwnedEntries(m.entries), latestDNSActivity(m), m.idleRest
+			before, active, rest, plans := cloneDNSOwnedEntries(m.entries), latestDNSActivity(m), m.idleRest, m.reclaimPlans
 			if r.Intn(12) == 0 {
 				exact.err = filter.ErrDNSAllowCapacity
 			}
@@ -480,6 +566,25 @@ func TestDNSIdleEvictionOnRandomHistories(t *testing.T) {
 					reached["refusal"]++
 				}
 				continue
+			}
+			if spent == nil && m.reclaimPlans != plans && full == (dnsPolicyOwner{}) {
+				closed, idle := "", 0
+				for addr, entry := range before {
+					if deadline, _ := dnsEntryDeadline(entry); m.entries[addr].owners.len() == 0 && deadline.After(now) && now.Sub(exact.used[addr]) < dnsIdleLeast {
+						closed = addr.String()
+					}
+				}
+				for query := range m.queryRefs {
+					if _, configured := m.policyDomains[query]; !configured && query != req.queryDomain && now.Sub(active[query]) >= dnsIdleLeast {
+						idle++
+					}
+				}
+				if closed != "" {
+					require.Zero(t, idle, "seed %d: %s is in use and an idle host stays", seed, closed)
+					reached["allowance, all busy"]++
+				} else if idle != 0 {
+					reached["allowance, some idle"]++
+				}
 			}
 			if spent == nil || outcome.resolvedPressure&dnsWorkPressure == 0 {
 				continue
@@ -520,7 +625,7 @@ func TestDNSIdleEvictionOnRandomHistories(t *testing.T) {
 		}
 	}
 	t.Logf("reached: %v", reached)
-	for _, name := range []string{"owner limit false", "owner limit true", "several hosts", "address in use", "shared address in use", "refusal"} {
+	for _, name := range []string{"owner limit false", "owner limit true", "several hosts", "address in use", "shared address in use", "refusal", "allowance, all busy", "allowance, some idle"} {
 		require.NotZero(t, reached[name], "no history reached %q", name)
 	}
 }

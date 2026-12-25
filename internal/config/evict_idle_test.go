@@ -19,8 +19,10 @@ func TestDNSEvictIdleAfterIsOptIn(t *testing.T) {
 		t.Fatalf("dns.evict_idle_after = %v, %v, want 5m", cfg, err)
 	}
 	invalid := validBase()
-	invalid.DNS.EvictIdleAfter = -time.Second
-	if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "dns.evict_idle_after") {
-		t.Fatalf("a negative time should name its setting, got %v", err)
+	for _, short := range []time.Duration{-time.Second, time.Second - 1} {
+		invalid.DNS.EvictIdleAfter = short
+		if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "dns.evict_idle_after") {
+			t.Fatalf("%s should name its setting, got %v", short, err)
+		}
 	}
 }

@@ -82,9 +82,9 @@ type DNSConfig struct {
 	// EvictIdleAfter lets new hosts replace old ones after the slow-planning work
 	// allowance is spent, until the churn budget runs out too. Only hosts which
 	// nobody has resolved and the workload has not used for this long give way,
-	// and an address may leave the filter before its TTL ends. It applies to
-	// attachments created while it is set. Zero, the default, returns SERVFAIL
-	// instead.
+	// and an address may leave the filter before its TTL ends. The allowance then
+	// spares hosts in use as well. It applies to attachments created while it is
+	// set. Zero, the default, returns SERVFAIL instead.
 	EvictIdleAfter time.Duration `mapstructure:"evict_idle_after"`
 }
 
@@ -240,8 +240,8 @@ func (c *Config) Validate() error {
 	if c.DNS.ChurnWindow < 0 {
 		return fmt.Errorf("dns.churn_window must not be negative")
 	}
-	if c.DNS.EvictIdleAfter < 0 {
-		return fmt.Errorf("dns.evict_idle_after must not be negative")
+	if c.DNS.EvictIdleAfter != 0 && c.DNS.EvictIdleAfter < time.Second {
+		return fmt.Errorf("dns.evict_idle_after must be zero or at least 1s, the resolution of the recorded uses")
 	}
 	if c.DNS.QueryTimeout < 0 {
 		return fmt.Errorf("dns.query_timeout must not be negative")
