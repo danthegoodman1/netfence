@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -488,10 +489,12 @@ func TestDNSDecisionKeepsNewestAnswer(t *testing.T) {
 		title      string
 		apart      time.Duration // between the two questions
 		newerFirst bool          // whether the newer question is answered first
+		lifetime   uint32        // granted by the older answer
 	}{
-		{"in order", time.Second, false},
-		{"older answer last", time.Second, true},
-		{"asked at once", 0, false},
+		{"in order", time.Second, false, 300},
+		{"older answer last", time.Second, true, 300},
+		{"older answer last, without a lifetime", time.Second, true, 0},
+		{"asked at once", 0, false, 300},
 	} {
 		t.Run(tt.title, func(t *testing.T) {
 			server, clock, a := newProxyFixture(t)
@@ -502,7 +505,7 @@ func TestDNSDecisionKeepsNewestAnswer(t *testing.T) {
 			if tt.newerFirst {
 				d.keep(newer, DnsProxyDecision{LifetimeSeconds: 300})
 			}
-			d.keep(older, overrideDecision(300, 300, "198.51.100.1"))
+			d.keep(older, overrideDecision(tt.lifetime, 300, "198.51.100.1"))
 			if !tt.newerFirst {
 				d.keep(newer, DnsProxyDecision{LifetimeSeconds: 300})
 			}
@@ -514,6 +517,77 @@ func TestDNSDecisionKeepsNewestAnswer(t *testing.T) {
 			assert.Equal(t, 1, server.dnsDecisions.recent.Len())
 			assert.Equal(t, d.held[key].size, d.bytes)
 			assert.Equal(t, d.bytes, server.heldDNSDecisionBytes())
+		})
+	}
+}
+
+// An answer the daemon may use only once still ends an older answer's lifetime.
+func TestDNSDecisionEndsWithNewerAnswer(t *testing.T) {
+	for title, answer := range map[string]DnsProxyDecision{
+		"no lifetime": {},
+		"invalid":     overrideDecision(300, 300, "nonsense"),
+		"large":       overrideDecision(300, 300, slices.Repeat([]string{"198.51.100.1"}, maxDNSDecisionSize/dnsDecisionAddressBytes)...),
+	} {
+		t.Run(title, func(t *testing.T) {
+			server, _, a := newProxyFixture(t)
+			d, key := a.dns.decisions, dnsDecisionKey{name: "api.example.com", qtype: dns.TypeA}
+			_, older, _ := d.find(key, 1)
+			_, newer, _ := d.find(key, 1)
+			d.keep(older, overrideDecision(300, 300, "198.51.100.1"))
+			d.keep(newer, answer)
+			_, _, reused := d.find(key, 1)
+			assert.False(t, reused)
+			assert.Zero(t, d.recent.Len())
+			assert.Zero(t, server.heldDNSDecisionBytes())
+		})
+	}
+}
+
+// Two lookups overlap. The control plane allows the older one for 300 seconds and
+// denies the newer one without a lifetime.
+func TestDNSDecisionOverlappingAllowAndDeny(t *testing.T) {
+	for _, tt := range []struct {
+		title      string
+		allowFirst bool // whether the allow arrives first
+	}{
+		{"allow arrives first", true},
+		{"deny arrives first", false},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			server, clock, a := newProxyFixture(t)
+			started, release, older := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+			allow := func() {
+				close(release)
+				require.Equal(t, dns.RcodeSuccess, <-older)
+			}
+			a.decide = func(string, string) (DnsProxyDecision, error) {
+				switch a.asked.Load() {
+				case 1:
+					close(started)
+					<-release
+					return overrideDecision(300, 300, "198.51.100.1"), nil
+				case 2:
+					if tt.allowFirst {
+						allow()
+					}
+				}
+				return DnsProxyDecision{}, nil
+			}
+			lookup := func() int { return a.query("api.example.com", dns.TypeA).Rcode }
+			go func() { older <- lookup() }()
+			<-started
+			clock.Advance(time.Second)
+			require.Equal(t, dns.RcodeRefused, lookup())
+			if !tt.allowFirst {
+				// The daemon keeps no record of an answer without a lifetime, so
+				// the late allow starts its own. A revocation ends it.
+				allow()
+				require.Equal(t, dns.RcodeSuccess, lookup())
+				require.NoError(t, server.ApplyPolicyCommand(setModeCmd(a.id, apiv1.PolicyMode_POLICY_MODE_DISABLED)))
+			}
+			require.Equal(t, dns.RcodeRefused, lookup())
+			require.EqualValues(t, 3, a.asked.Load())
+			require.Zero(t, server.heldDNSDecisionBytes())
 		})
 	}
 }

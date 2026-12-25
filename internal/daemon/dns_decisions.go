@@ -119,12 +119,12 @@ func (d *dnsDecisions) find(key dnsDecisionKey, generation uint64) (DnsProxyDeci
 	return decision, question, true
 }
 
-// keep holds the control plane's answer to question for the lifetime it grants.
-// An answer with override addresses is held no longer than its own TTL. When
-// questions for one key overlap, the answer to the newest question stays.
-func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
+// newHeld returns the control plane's answer to question in the form that keep
+// holds, or nil if the daemon may use the answer only once. An answer with
+// override addresses is held no longer than its own TTL.
+func (d *dnsDecisions) newHeld(question dnsQuestion, decision DnsProxyDecision) *dnsHeldDecision {
 	if decision.LifetimeSeconds == 0 {
-		return
+		return nil
 	}
 	lifetime := min(time.Duration(decision.LifetimeSeconds)*time.Second, maxDNSDecisionLifetime)
 	if !decision.Allow {
@@ -132,7 +132,7 @@ func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
 	}
 	if len(decision.IPs) != 0 {
 		if slices.ContainsFunc(decision.IPs, func(ip string) bool { return net.ParseIP(ip) == nil }) {
-			return
+			return nil
 		}
 		decision.IPs = slices.Clone(decision.IPs)
 		if decision.TTLSeconds == 0 {
@@ -149,19 +149,29 @@ func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
 		size:       dnsDecisionOverhead + len(question.key.name)*9/8 + len(decision.IPs)*dnsDecisionAddressBytes,
 	}
 	if held.size > maxDNSDecisionSize {
-		return
+		return nil
 	}
+	return held
+}
 
+// keep takes the control plane's answer to question and holds it for the lifetime
+// it grants. An answer ends the lifetime of an older question's answer for the
+// same key, even if it grants none itself.
+func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
+	held := d.newHeld(question, decision)
 	d.pool.mu.Lock()
 	defer d.pool.mu.Unlock()
 	if d.revision != question.revision {
 		return
 	}
-	if old := d.held[held.key]; old != nil {
-		if old.asked.After(held.asked) {
+	if old := d.held[question.key]; old != nil {
+		if old.asked.After(question.asked) {
 			return
 		}
 		d.removeLocked(old)
+	}
+	if held == nil {
+		return
 	}
 	if d.held == nil {
 		d.held = make(map[dnsDecisionKey]*dnsHeldDecision)

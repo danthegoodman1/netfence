@@ -327,6 +327,11 @@ asking again. Zero or unset means the daemon asks for every lookup.
   after the `CommandResult` ask again. If the result is missing, resend the
   command. Admitted addresses stay open until their filter deadline. Resend
   `SetDnsMode` with `DNS_MODE_PROXY` to remove those too.
+- **Overlapping lookups:** The answer to the newest question ends the lifetime of
+  an older answer, even if it grants none. An older answer that arrives after a
+  newer one without a lifetime still starts its own. To end that one, revoke it
+  when the decision changes, or give the new decision a lifetime of 5 seconds or
+  more, which outlasts any open question.
 - **Outages:** A lifetime keeps running while the control-plane stream is down.
   The control plane cannot revoke it then, so grant only what an outage may
   safely prolong. Other names return `SERVFAIL`.
