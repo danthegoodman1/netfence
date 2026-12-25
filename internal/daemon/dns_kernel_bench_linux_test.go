@@ -16,13 +16,15 @@ import (
 
 // BenchmarkDNSKernelQuery includes UDP client/server, policy, upstream, ownership
 // admission, and actual BPF exact maps. Cold reset is synchronized and reported
-// separately; latency samples cover the query itself. It requires isolated Linux
+// separately; latency samples cover the query itself. The answer cache is off so
+// that every query reaches the upstream. It requires isolated Linux
 // networking: a permissive TC filter is attached to the container's loopback.
 func BenchmarkDNSKernelQuery(b *testing.B) {
 	for _, entries := range []int{0, 4095} {
 		for _, cold := range []bool{false, true} {
 			b.Run(fmt.Sprintf("entries_%d/cold_%t", entries, cold), func(b *testing.B) {
 				dnsServer, _, _ := benchmarkRegistrySink(b)
+				dnsServer.answers = nil
 				sink := dnsServer.sink.(*dnsFilterSink)
 				f, err := filter.NewTCFilter("lo", filter.ModeDisabled, filter.DirectionEgress, filter.DefaultCarveouts())
 				if err != nil {

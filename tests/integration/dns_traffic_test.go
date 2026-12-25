@@ -451,10 +451,10 @@ func TestCgroupDaemonDNSWorkloadTraffic(t *testing.T) {
 	overrideUDPBefore, overrideTCPBefore := override.udpQueries.Load(), override.tcpQueries.Load()
 	globalUDPBefore, globalTCPBefore := global.udpQueries.Load(), global.tcpQueries.Load()
 	runDNSHelperInCgroup(t, overrideCgroup, overrideResp.DnsAddress, "large.test", "TXT", "", 30, true)
-	assert.GreaterOrEqual(t, override.udpQueries.Load()-overrideUDPBefore, uint64(2),
-		"each workload UDP/TCP attempt must begin with the override upstream over UDP")
-	assert.GreaterOrEqual(t, override.tcpQueries.Load()-overrideTCPBefore, uint64(2),
-		"each truncated override UDP answer must retry against that same upstream over TCP")
+	assert.Equal(t, uint64(1), override.udpQueries.Load()-overrideUDPBefore,
+		"the lookup must begin with the override upstream over UDP, and the workload's TCP retry must use the cached answer")
+	assert.Equal(t, uint64(1), override.tcpQueries.Load()-overrideTCPBefore,
+		"the truncated override UDP answer must retry against that same upstream over TCP")
 	assert.Equal(t, globalUDPBefore, global.udpQueries.Load(), "override large query must not fall through to global UDP")
 	assert.Equal(t, globalTCPBefore, global.tcpQueries.Load(), "override large query must not fall through to global TCP")
 }
@@ -578,10 +578,10 @@ func TestTCDaemonDNSWorkloadTraffic(t *testing.T) {
 
 	assert.Zero(t, global.udpQueries.Load(), "per-attachment upstream must override the daemon-global fallback")
 	assert.Zero(t, global.tcpQueries.Load())
-	assert.GreaterOrEqual(t, override.udpQueries.Load()-overrideUDPBefore, uint64(2),
-		"each workload UDP/TCP attempt must begin with the override upstream over UDP")
-	assert.GreaterOrEqual(t, override.tcpQueries.Load()-overrideTCPBefore, uint64(2),
-		"each truncated override UDP answer must retry against that same upstream over TCP")
+	assert.Equal(t, uint64(1), override.udpQueries.Load()-overrideUDPBefore,
+		"the lookup must begin with the override upstream over UDP, and the workload's TCP retry must use the cached answer")
+	assert.Equal(t, uint64(1), override.tcpQueries.Load()-overrideTCPBefore,
+		"the truncated override UDP answer must retry against that same upstream over TCP")
 }
 
 func TestTCDNSExactOwnershipLRUAndBudgetTraffic(t *testing.T) {

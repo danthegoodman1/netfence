@@ -69,6 +69,7 @@ type DNSServer struct {
 	limitCeilings  dnsAdmissionLimits
 	churnLimits    dnsChurnLimits
 	churnCeiling   dnsChurnLimits
+	answers        *dnsAnswerCache
 
 	serverMu        sync.Mutex
 	udp             *dns.Server
@@ -128,8 +129,10 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		churnCeiling:    churnCeiling,
 	}
 	var resourceConfig config.DNSConfig
+	now := time.Now
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
+		now = func() time.Time { return concrete.server.now() }
 		server.globalResources = *concrete.server.dnsResources
 		concrete.bindDNS(server)
 	}
@@ -137,6 +140,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		queries:     make(chan struct{}, defaultPositive(resourceConfig.MaxConcurrentQueries, 128)),
 		connections: make(chan struct{}, defaultPositive(resourceConfig.MaxTCPConnections, 32)),
 	}
+	server.answers = newDNSAnswerCache(resourceConfig.MaxCachedAnswers, now)
 	server.queryTimeout = resourceConfig.QueryTimeout
 	if server.queryTimeout <= 0 {
 		server.queryTimeout = dnsExchangeTimeout
@@ -581,6 +585,7 @@ func (s *DNSServer) applyPreparedRules(prepared *preparedDNSRules) error {
 	s.allowedDomains = cloneDomainRules(prepared.allowedDomains)
 	s.deniedDomains = cloneDomainRules(prepared.deniedDomains)
 	s.upstreams = append([]string(nil), prepared.upstreams...)
+	s.dropRevokedAnswersLocked()
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
 	s.generation++
@@ -652,6 +657,7 @@ func (s *DNSServer) mutateConfig(mut func(*apiv1.DnsConfig) error) error {
 	s.allowedDomains = prepared.allowedDomains
 	s.deniedDomains = prepared.deniedDomains
 	s.upstreams = prepared.upstreams
+	s.dropRevokedAnswersLocked()
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
 	s.generation++
@@ -673,6 +679,7 @@ func (s *DNSServer) setModeForRestore(mode apiv1.DnsMode) {
 	defer s.mu.Unlock()
 	s.mode = mode
 	s.generation++
+	s.dropRevokedAnswersLocked()
 }
 
 func (s *DNSServer) AllowDomain(domain string, includeSubdomains bool) error {
@@ -756,6 +763,7 @@ type dnsQuerySnapshot struct {
 	queryDomain string
 	owner       dnsPolicyOwner
 	upstreams   []string
+	answers     dnsAnswerLookup
 	shouldAdmit bool
 	proxyFunc   DnsProxyFunc
 	blocked     bool
@@ -834,6 +842,7 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		queryDomain: normalized,
 		owner:       decision.owner,
 		upstreams:   append([]string(nil), s.upstreams...),
+		answers:     dnsAnswerLookup{cache: s.answers},
 		shouldAdmit: decision.shouldAdmit,
 		proxyFunc:   s.proxyFunc,
 		blocked:     decision.blocked,
@@ -915,7 +924,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams)
+	resp, err := resolveUpstream(queryCtx, req, &snapshot)
 	if err != nil {
 		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
@@ -984,6 +993,7 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 			s.mu.RUnlock()
 			return
 		}
+		snapshot.answers.settle(true)
 		s.writeOutcome(w, req, resp, outcome)
 		s.mu.RUnlock()
 		return
@@ -1007,6 +1017,7 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 	err = s.sink.AdmitCanonicalResponse(snapshot.canonicalAdmission(records))
 	var failClosedErr error
 	if err != nil {
+		snapshot.answers.settle(false)
 		failClosedErr = s.sink.FailClosedIfAmbiguous(err)
 		s.mu.RUnlock()
 		done()
@@ -1022,6 +1033,7 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
+	snapshot.answers.settle(true)
 	s.writeOutcome(w, req, resp, outcome)
 	s.mu.RUnlock()
 	done()
