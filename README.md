@@ -203,6 +203,11 @@ attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
 canonicalized and de-duplicated in first-seen order, and are limited to eight
 unique servers. An empty list selects the global fallback.
 
+The daemon sends each upstream query with its own random ID and accepts a reply
+only if it is a response that repeats that ID and the question. Over UDP it drops
+any other packet and keeps waiting, so a server that leaves the question out of
+its replies counts as silent. Over TCP such a reply is a transport failure.
+
 Resolver resources are bounded independently of DNS map ownership:
 
 ```yaml

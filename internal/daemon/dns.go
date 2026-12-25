@@ -1168,10 +1168,19 @@ func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*
 	return nil, errors.Join(errs...)
 }
 
-// exchangeDNSContext augments miekg/dns's deadline support with immediate
-// cancellation. ExchangeWithConnContext applies context deadlines, but a
-// context cancelled after a blocking read begins does not itself wake that
-// read; closing this query-local socket does.
+// exchangeDNSContext asks one upstream and returns the reply that answers req.
+//
+// Attachments share the daemon's source ports, so a late reply to one
+// attachment's query can reach the socket of another's. Every query therefore
+// carries its own random ID, and only a reply that repeats the ID and the
+// question counts. Over UDP, any other packet is dropped and the wait continues
+// until the read deadline that ExchangeWithConnContext set. Over TCP it fails the
+// exchange.
+//
+// This also augments miekg/dns's deadline support with immediate cancellation.
+// ExchangeWithConnContext applies context deadlines, but a context cancelled
+// after a blocking read begins does not itself wake that read; closing this
+// query-local socket does.
 func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, error) {
 	conn, err := client.DialContext(ctx, upstream)
 	if err != nil {
@@ -1180,13 +1189,49 @@ func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, u
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
-	resp, _, exchangeErr := client.ExchangeWithConnContext(ctx, req, conn)
+	query := *req
+	query.Id = dns.Id()
+	resp, _, exchangeErr := client.ExchangeWithConnContext(ctx, &query, conn)
+	for client.Net == "udp" && isStrayPacket(&query, resp, exchangeErr) {
+		resp, exchangeErr = conn.ReadMsg()
+	}
 	stopCancel()
 	_ = conn.Close()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	return resp, exchangeErr
+	if exchangeErr != nil {
+		return nil, exchangeErr
+	}
+	if !answersQuery(&query, resp) {
+		return nil, errors.New("reply does not answer the query")
+	}
+	resp.Id = req.Id
+	return resp, nil
+}
+
+// isStrayPacket reports whether a UDP read, with the results of dns.Conn.ReadMsg,
+// received something other than the answer to query. ReadMsg returns a message
+// with its error when a packet does not parse or its TSIG does not verify, and
+// no message when the packet is shorter than a header or the socket failed.
+func isStrayPacket(query, resp *dns.Msg, err error) bool {
+	if resp == nil {
+		return errors.Is(err, dns.ErrShortRead)
+	}
+	if err != nil && resp.IsTsig() == nil {
+		return true
+	}
+	return !answersQuery(query, resp)
+}
+
+// answersQuery reports whether resp is a response with the query's ID and its one
+// question. An upstream may change the case of the name.
+func answersQuery(query, resp *dns.Msg) bool {
+	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 1 {
+		return false
+	}
+	got, want := resp.Question[0], query.Question[0]
+	return got.Qtype == want.Qtype && got.Qclass == want.Qclass && strings.EqualFold(got.Name, want.Name)
 }
 
 // sanitizeAddressHints always copies the response before applying policy so a
