@@ -211,18 +211,19 @@ func TestDNSStalledAnswersShareOneLeaseWriteLimit(t *testing.T) {
 		[]*apiv1.DomainEntry{{Domain: "example.com"}}, nil, []string{startTestUpstream(t)}))
 	s.leaseWriteLimit = 100 * time.Millisecond
 
-	const stalled = 60
 	release := make(chan struct{})
+	writers := make([]*blockingDNSWriter, 60)
 	var handlers sync.WaitGroup
 	start := time.Now()
-	for range stalled {
-		writer := &blockingDNSWriter{entered: make(chan struct{}), release: release}
-		handlers.Go(func() { s.handleDNS(writer, dnsQuery("example.com", dns.TypeA)) })
-		defer func() { <-writer.entered }()
+	for i := range writers {
+		writers[i] = &blockingDNSWriter{entered: make(chan struct{}), release: release}
+		handlers.Go(func() { s.handleDNS(writers[i], dnsQuery("example.com", dns.TypeA)) })
 	}
-	require.Eventually(t, func() bool { return len(s.resources.queries) == stalled }, 5*time.Second, time.Millisecond)
+	for _, writer := range writers {
+		<-writer.entered
+	}
 	require.NoError(t, daemon.DenyDomain(id, "other.example", false))
-	require.Less(t, time.Since(start), stalled*s.leaseWriteLimit/2)
+	require.Less(t, time.Since(start), time.Duration(len(writers))*s.leaseWriteLimit/2)
 	close(release)
 	handlers.Wait()
 	require.Zero(t, s.lateWrites.Load())
