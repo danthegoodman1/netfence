@@ -89,6 +89,7 @@ type DNSServer struct {
 	resources       dnsResources
 	globalResources dnsResources
 	queryTimeout    time.Duration
+	resends         *dnsResendLimit
 
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
@@ -126,11 +127,13 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
+		resends:         new(dnsResendLimit),
 	}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
 		server.globalResources = *concrete.server.dnsResources
+		server.resends = &concrete.server.dnsResends
 		concrete.bindDNS(server)
 	}
 	server.resources = dnsResources{
@@ -915,7 +918,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams)
+	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams, s.resends)
 	if err != nil {
 		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
@@ -1127,7 +1130,7 @@ func servFailResponse(req *dns.Msg) *dns.Msg {
 // exchangeUpstreams performs deterministic ordered failover. Each upstream is
 // tried over UDP first; a truncated response is retried against that same
 // upstream over TCP. A failed TCP retry never leaks the truncated UDP answer.
-func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error) {
+func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string, resends *dnsResendLimit) (*dns.Msg, error) {
 	if len(upstreams) == 0 {
 		return nil, fmt.Errorf("no DNS upstreams configured")
 	}
@@ -1136,8 +1139,7 @@ func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*
 		if err := ctx.Err(); err != nil {
 			return nil, errors.Join(append(errs, err)...)
 		}
-		udpClient := &dns.Client{Net: "udp", Timeout: dnsExchangeTimeout}
-		resp, err := exchangeDNSContext(ctx, udpClient, req.Copy(), upstream)
+		resp, err := exchangeUDP(ctx, req, upstream, resends)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s UDP: %w", upstream, err))
 			continue

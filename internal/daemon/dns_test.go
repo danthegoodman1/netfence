@@ -808,7 +808,7 @@ func TestExchangeUpstreamsNeverReturnsTruncatedAnswerWhenTCPRetryFails(t *testin
 	go func() { _ = server.ActivateAndServe() }()
 	t.Cleanup(func() { _ = server.Shutdown() })
 
-	resp, err := exchangeUpstreams(context.Background(), dnsQuery("truncated.example", dns.TypeA), []string{conn.LocalAddr().String()})
+	resp, err := askUpstreams(context.Background(), dnsQuery("truncated.example", dns.TypeA), conn.LocalAddr().String())
 	require.Error(t, err)
 	assert.Nil(t, resp)
 }
@@ -926,8 +926,10 @@ func TestDNSInFlightProxyDecisionRevalidatesGeneration(t *testing.T) {
 func TestDNSInFlightStaticAllowRevalidatesGenerationAfterHeldUpstream(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var once sync.Once
 	upstream, _, _ := startDualProtocolUpstream(t, dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		close(entered)
+		// A held query may arrive again as a resend.
+		once.Do(func() { close(entered) })
 		<-release
 		resp := new(dns.Msg)
 		resp.SetReply(req)
