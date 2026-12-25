@@ -225,7 +225,7 @@ If the client socket takes longer, the write continues while rule changes,
 `List`, heartbeats, and other queries proceed. A rule change, eviction, or expiry
 can therefore remove an address before a slow client receives the answer; the
 filter then applies the current policy to that address. Shutdown and detach give
-TCP answers already being written 250 ms to finish. UDP answers behind a full
+TCP answers already being written 500 ms to finish. UDP answers behind a full
 socket still delay shutdown and detach, by up to five seconds each.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
