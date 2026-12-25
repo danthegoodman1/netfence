@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,11 @@ const (
 	// on a later connection.
 	maxPendingRestores                = 32
 	defaultRestoreSubscribeAckTimeout = 5 * time.Second
+
+	// earlyReconnectWindow spreads the early dial. Half of it is the mean
+	// PROXY-mode DNS outage of a routine close. Daemons that lose one control
+	// plane together all redial within it.
+	earlyReconnectWindow = 150 * time.Millisecond
 )
 
 // SubscribedAckResult contains the result of waiting for a SubscribedAck.
@@ -102,8 +108,7 @@ type ControlPlaneClient struct {
 	keepaliveTime       time.Duration
 	keepaliveTimeout    time.Duration
 	reconnectBackoffMax time.Duration
-	// earlyReconnectDisabled keeps Run on the backoff schedule alone.
-	earlyReconnectDisabled bool
+	earlyReconnect      bool // see EnableEarlyReconnect
 
 	mu     sync.RWMutex
 	state  apiv1.ConnectionState
@@ -204,11 +209,11 @@ func (c *ControlPlaneClient) SetTransportTuning(keepaliveTime, keepaliveTimeout,
 	}
 }
 
-// DisableEarlyReconnect makes Run follow the backoff schedule alone after a
-// healthy connection closes, even with a PROXY-mode attachment. Must be called
-// before Run.
-func (c *ControlPlaneClient) DisableEarlyReconnect() {
-	c.earlyReconnectDisabled = true
+// EnableEarlyReconnect lets a daemon with a PROXY-mode attachment dial once
+// ahead of the backoff schedule after a healthy connection closes. Must be
+// called before Run.
+func (c *ControlPlaneClient) EnableEarlyReconnect() {
+	c.earlyReconnect = true
 }
 
 func (c *ControlPlaneClient) State() apiv1.ConnectionState {
@@ -226,13 +231,13 @@ func (c *ControlPlaneClient) setState(state apiv1.ConnectionState) {
 func (c *ControlPlaneClient) Run(ctx context.Context) {
 	// Reconnect pacing: jittered exponential backoff from the floor up to
 	// reconnectBackoffMax, so a flapping or overloaded control plane is not
-	// hammered on a fixed cadence. A connection that stayed CONNECTED for
-	// cpConnectionHealthyAge earns one early dial and resets the schedule to
-	// the floor — an instantly-dying connection keeps escalating instead of
-	// thrashing. Only a daemon whose DNS fails while disconnected takes the
-	// early dial; every other daemon follows the schedule alone.
+	// hammered on a fixed cadence. The schedule resets to the floor only
+	// after a connection stayed CONNECTED for cpConnectionHealthyAge — an
+	// instantly-dying connection keeps escalating instead of thrashing.
 	backoff := newReconnectBackoff(reconnectBackoffFloor, c.reconnectBackoffMax, nil)
-	var dialBy time.Time
+	// earlyUntil is set while an early dial runs: the time of the scheduled
+	// dial it precedes, by which it must connect.
+	var earlyUntil time.Time
 	for {
 		if c.admissionStopped.Load() {
 			return
@@ -241,15 +246,21 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			connectedAt := c.connect(ctx, dialBy)
+			connectedAt := c.connect(ctx, earlyUntil)
 			if c.admissionStopped.Load() {
 				return
 			}
 			now := time.Now()
-			backoff.noteOutcome(connectedAt, now)
-			backoff.early = backoff.early && !c.earlyReconnectDisabled && c.server.hasProxyAttachment()
-			var delay time.Duration
-			delay, dialBy = backoff.next(now)
+			delay := earlyUntil.Sub(now)
+			if earlyUntil.IsZero() || (!connectedAt.IsZero() && delay <= 0) {
+				backoff.noteOutcome(connectedAt, now)
+				delay = backoff.next()
+			} // else the early dial ended first, and the scheduled dial stands
+			earlyUntil = time.Time{}
+			if c.earlyReconnect && !connectedAt.IsZero() && now.Sub(connectedAt) >= cpConnectionHealthyAge && c.server.hasProxyAttachment() {
+				earlyUntil = now.Add(delay)
+				delay = rand.N(earlyReconnectWindow)
+			}
 			c.logger.Debug().Dur("delay", delay).Msg("waiting before control plane reconnect")
 			select {
 			case <-ctx.Done():

@@ -724,40 +724,51 @@ func TestRestoreBlockedSendDoesNotStartTimeout(t *testing.T) {
 	require.Len(t, s.restoreCandidates(), 2)
 }
 
-// silentListener completes the TCP handshake and then says nothing on every
-// connection that arrives while silent is set, like a load balancer whose
-// backend is gone.
-type silentListener struct {
+// faultyListener spoils connections that arrive while a fault is set.
+type faultyListener struct {
 	net.Listener
-	silent atomic.Bool
-	held   []net.Conn
+	fault atomic.Int32
+	held  []net.Conn
 }
 
-func (l *silentListener) Accept() (net.Conn, error) {
+const (
+	noFault     int32 = iota
+	silentFault       // accept and say nothing, like a load balancer whose backend is gone
+	closeFault        // accept and close
+)
+
+func (l *faultyListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
-		if err != nil || !l.silent.Load() {
-			return conn, err
+		if err != nil {
+			return nil, err
 		}
-		l.held = append(l.held, conn)
+		switch l.fault.Load() {
+		case silentFault:
+			l.held = append(l.held, conn)
+		case closeFault:
+			_ = conn.Close()
+		default:
+			return conn, nil
+		}
 	}
 }
 
-func startSilentControlPlane(t *testing.T, cp *testControlPlane) (*silentListener, string) {
+func startFaultyControlPlane(t *testing.T, cp *testControlPlane) (*faultyListener, string) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	silent := &silentListener{Listener: lis}
+	faulty := &faultyListener{Listener: lis}
 	srv := grpc.NewServer()
 	apiv1.RegisterControlPlaneServer(srv, cp)
-	go func() { _ = srv.Serve(silent) }()
+	go func() { _ = srv.Serve(faulty) }()
 	t.Cleanup(func() {
 		srv.Stop() // joins Accept, the only writer of held
-		for _, conn := range silent.held {
+		for _, conn := range faulty.held {
 			_ = conn.Close()
 		}
 	})
-	return silent, lis.Addr().String()
+	return faulty, lis.Addr().String()
 }
 
 func TestConnectDialDeadline(t *testing.T) {
@@ -765,8 +776,8 @@ func TestConnectDialDeadline(t *testing.T) {
 
 	t.Run("abandons a silent peer", func(t *testing.T) {
 		server, _, _, _, _ := newTestServerWithAttachment(t)
-		silent, addr := startSilentControlPlane(t, &testControlPlane{})
-		silent.silent.Store(true)
+		faulty, addr := startFaultyControlPlane(t, &testControlPlane{})
+		faulty.fault.Store(silentFault)
 		c := newReconnectTestClient(t, addr, server, time.Second)
 
 		start := time.Now()
@@ -820,9 +831,10 @@ func TestHasProxyAttachment(t *testing.T) {
 	require.False(t, server.hasProxyAttachment(), "a closed attachment serves no DNS")
 }
 
-// TestControlPlaneEarlyDial closes healthy streams and checks when each daemon
-// returns: within the early window, or on the schedule's first dial.
-func TestControlPlaneEarlyDial(t *testing.T) {
+// TestControlPlaneEarlyReconnect closes a healthy stream, then drops each stream
+// that replaces it, and checks when the daemon returns. An early dial may only
+// add a chance to reconnect: the scheduled dials keep their times.
+func TestControlPlaneEarlyReconnect(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits for cpConnectionHealthyAge")
 	}
@@ -833,37 +845,38 @@ func TestControlPlaneEarlyDial(t *testing.T) {
 	)
 	tests := []struct {
 		name       string
+		off        bool
 		mode       apiv1.DnsMode // while the stream ages
 		modeAtDrop apiv1.DnsMode // set just before the close
-		silent     time.Duration // the address accepts and says nothing this long after the close
-		disabled   bool
+		fault      int32         // for 500ms after the close, past the early window
 		early      bool
 	}{
+		{name: "off by default", off: true, mode: proxy, modeAtDrop: proxy},
 		{name: "proxy attachment", mode: proxy, modeAtDrop: proxy, early: true},
 		{name: "no proxy attachment", mode: allowlist, modeAtDrop: allowlist},
 		{name: "enters proxy just before the close", mode: allowlist, modeAtDrop: proxy, early: true},
 		{name: "leaves proxy just before the close", mode: proxy, modeAtDrop: allowlist},
-		{name: "address silent past the early window", mode: proxy, modeAtDrop: proxy, silent: 500 * time.Millisecond},
-		{name: "proxy attachment with the early dial disabled", mode: proxy, modeAtDrop: proxy, disabled: true},
+		{name: "early dial hangs", mode: proxy, modeAtDrop: proxy, fault: silentFault},
+		{name: "early dial fails", mode: proxy, modeAtDrop: proxy, fault: closeFault},
 	}
 
 	type daemon struct {
 		server *Server
 		id     string
 		cp     *testControlPlane
-		silent *silentListener
+		faulty *faultyListener
 	}
 	daemons := make([]daemon, len(tests))
 	for i, tt := range tests {
 		server, _, id, _, _ := newTestServerWithAttachment(t)
 		require.NoError(t, server.SetDnsMode(id, tt.mode))
 		cp := &testControlPlane{}
-		silent, addr := startSilentControlPlane(t, cp)
-		daemons[i] = daemon{server, id, cp, silent}
+		faulty, addr := startFaultyControlPlane(t, cp)
+		daemons[i] = daemon{server, id, cp, faulty}
 
 		c := newReconnectTestClient(t, addr, server, time.Second)
-		if tt.disabled {
-			c.DisableEarlyReconnect()
+		if !tt.off {
+			c.EnableEarlyReconnect()
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -880,24 +893,38 @@ func TestControlPlaneEarlyDial(t *testing.T) {
 	}
 	time.Sleep(cpConnectionHealthyAge + 100*time.Millisecond)
 
-	// The schedule's first dial starts no sooner than this after the close.
-	scheduled := time.Duration(float64(reconnectBackoffFloor) * (1 - backoffJitterFraction))
+	// The scheduled dials start this long after the stream before them ends.
+	const (
+		firstMin  = 800 * time.Millisecond
+		firstMax  = 1500 * time.Millisecond // 1.2s plus slack; below secondMin
+		secondMin = 1600 * time.Millisecond
+	)
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			d := daemons[i]
 			require.NoError(t, d.server.SetDnsMode(d.id, tt.modeAtDrop))
-			if tt.silent != 0 {
-				d.silent.silent.Store(true)
-				time.AfterFunc(tt.silent, func() { d.silent.silent.Store(false) })
+			d.faulty.fault.Store(tt.fault)
+			time.AfterFunc(500*time.Millisecond, func() { d.faulty.fault.Store(noFault) })
+
+			streams := 1
+			drop := func() (dropped, returned time.Time) {
+				dropped = time.Now()
+				d.cp.conn(streams - 1).killConn()
+				streams++
+				require.Eventually(t, func() bool { return d.cp.connCount() == streams }, 5*time.Second, time.Millisecond)
+				return dropped, time.Now()
 			}
-			start := time.Now()
-			d.cp.conn(0).killConn()
-			require.Eventually(t, func() bool { return d.cp.connCount() == 2 }, 5*time.Second, time.Millisecond)
+			closed, returned := drop()
 			if tt.early {
-				require.Less(t, time.Since(start), scheduled)
-			} else {
-				require.GreaterOrEqual(t, time.Since(start), scheduled)
+				require.Less(t, returned.Sub(closed), firstMin)
+				_, returned = drop()
 			}
+			require.GreaterOrEqual(t, returned.Sub(closed), firstMin)
+			require.Less(t, returned.Sub(closed), firstMax)
+
+			dropped, returned := drop()
+			require.GreaterOrEqual(t, returned.Sub(dropped), secondMin)
 		})
 	}
 }

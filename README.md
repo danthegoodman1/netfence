@@ -508,34 +508,18 @@ to the floor only after a connection has stayed healthy for 30s, so a
 control plane that accepts connections and immediately drops them keeps
 backing off instead of being hammered at the floor.
 
-DNS `proxy` mode fails while the daemon is disconnected. A daemon with at
-least one `proxy` attachment therefore dials once early after it loses a
-connection that stayed healthy for 30s, at a random point in the next 150ms.
-When the control plane is reachable, a routine close (deploy, maximum
-connection age, load-balancer drain) interrupts proxied DNS for about 75ms plus
-connection setup. The early dial must connect before the backoff's first retry
-is due, about 1s after the close. If it fails or hangs, that retry runs on time
-and the backoff doubles from there. Daemons without a `proxy` attachment follow
-the backoff alone.
+DNS `proxy` mode fails while the daemon is disconnected, so a routine close
+(deploy, maximum connection age, load-balancer drain) interrupts it for about a
+second. `early_reconnect: true` cuts that to about 75ms plus connection setup. A
+daemon with at least one `proxy` attachment then dials once at a random point in
+the 150ms after it loses a connection that stayed healthy for 30s. If that dial
+has not connected when the backoff's first retry is due, the daemon drops it and
+the retry runs on time.
 
-Size each control-plane instance for the `proxy` daemons it can lose at once.
-They all redial within those 150ms, and an instance that is still down gets one
-extra dial from each. An instance that needs more than about a second to accept
-them all spends handshakes on dials their daemons have abandoned, and those
-daemons dial again. With more than about 10s of handshake work, the scheduled
-dials also pass gRPC's 20s connect timeout and repeat. With one core that spends
-8ms on each TLS handshake, 99% of the daemons were back after:
-
-| Daemons dropped | Backoff alone | With the early dial | Dials per daemon |
-|--:|--:|--:|--:|
-| 1,000 | 8.8s | 15.6s | 2 |
-| 1,400 | 11.7s | 33.4s | 3 |
-| 2,000 | 16.4s | 62.0s | 4 |
-
-Keep one instance's full accept time well under 10s, or set
-`disable_early_reconnect: true` to follow the backoff alone. Stagger drains
-(gRPC's `MaxConnectionAge` adds its own ±10% jitter), and give the listener an
-accept queue sized for the daemons one instance serves.
+Enable it when each control-plane instance can accept all its `proxy` daemons in
+well under a second. A slower instance spends handshakes on dials their daemons
+have dropped, and its fleet takes up to several times longer to return: 1,000
+daemons that needed 8s of handshake work took 16s instead of 9s.
 
 ```yaml
 control_plane:
@@ -546,8 +530,9 @@ control_plane:
   keepalive_timeout: 10s
   # Cap on the jittered exponential reconnect backoff (default 30s).
   reconnect_backoff_max: 30s
-  # Follow the backoff alone, without the early dial (default false).
-  disable_early_reconnect: false
+  # Dial once ahead of the backoff when a disconnect stops proxied DNS
+  # (default false).
+  early_reconnect: false
 ```
 
 Zero/unset values mean the defaults — they do **not** disable keepalive or
@@ -904,10 +889,9 @@ idempotently:
 - An event generated concurrently with the (re)connect can race the sync
   snapshot in either direction. Treat an `Unsubscribed` for an unknown or
   already-removed attachment id as a no-op.
-- A daemon can open its next stream within milliseconds of losing the last
-  one. Behind a load balancer, the new stream can reach one replica before
-  another replica sees the old one end. Track each `daemon_id` by its newest
-  stream, so a late close of the old stream leaves the new one in place.
+- A daemon's next stream can arrive before you see its last one end, most often
+  behind a load balancer with `early_reconnect` on. Track each `daemon_id` by its
+  newest stream, so a late close of the old stream leaves the new one in place.
 
 ### Rule lifetimes (TTLs)
 

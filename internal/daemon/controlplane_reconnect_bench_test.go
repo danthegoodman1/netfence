@@ -32,7 +32,7 @@ type reconnectBenchDaemon struct {
 	dns    *DNSServer
 }
 
-func startReconnectBenchDaemon(b *testing.B) reconnectBenchDaemon {
+func startReconnectBenchDaemon(b *testing.B, configure func(*ControlPlaneClient)) reconnectBenchDaemon {
 	b.Helper()
 	cp := &testControlPlane{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -48,6 +48,7 @@ func startReconnectBenchDaemon(b *testing.B) reconnectBenchDaemon {
 	server := newBenchmarkServer(b, 1)
 	client := NewControlPlaneClient(lis.Addr().String(), server, zerolog.Nop(), nil, 0,
 		&ControlPlaneCreds{Transport: insecure.NewCredentials()})
+	configure(client)
 	resolver := server.attachments[id].dns
 	resolver.proxyFunc = client.MakeProxyFunc(id)
 	if err := server.SetDnsMode(id, apiv1.DnsMode_DNS_MODE_PROXY); err != nil {
@@ -70,12 +71,17 @@ func startReconnectBenchDaemon(b *testing.B) reconnectBenchDaemon {
 // BenchmarkControlPlaneReconnect measures how long a daemon stays
 // disconnected after the control plane closes a healthy stream, and how many
 // PROXY-mode DNS queries fail meanwhile at 100 queries/s. Streams age past
-// cpConnectionHealthyAge with the timer stopped, so -benchtime=20x takes about
-// half a minute plus the measured outages.
+// cpConnectionHealthyAge with the timer stopped, so each mode takes about half
+// a minute at -benchtime=20x plus the measured outages.
 func BenchmarkControlPlaneReconnect(b *testing.B) {
+	b.Run("backoff", func(b *testing.B) { benchmarkControlPlaneReconnect(b, func(*ControlPlaneClient) {}) })
+	b.Run("early", func(b *testing.B) { benchmarkControlPlaneReconnect(b, (*ControlPlaneClient).EnableEarlyReconnect) })
+}
+
+func benchmarkControlPlaneReconnect(b *testing.B, configure func(*ControlPlaneClient)) {
 	daemons := make([]reconnectBenchDaemon, reconnectBenchDaemons)
 	for i := range daemons {
-		daemons[i] = startReconnectBenchDaemon(b)
+		daemons[i] = startReconnectBenchDaemon(b, configure)
 	}
 
 	var outages []time.Duration
