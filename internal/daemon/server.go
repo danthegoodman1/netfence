@@ -59,8 +59,6 @@ type Server struct {
 	// dnsMinFilterTTL floors the lifetime of DNS-resolved IPs in the filter
 	// (see config dns.min_filter_ttl).
 	dnsMinFilterTTL time.Duration
-	// dnsEvictIdleAfter is dns.evict_idle_after; zero turns idle eviction off.
-	dnsEvictIdleAfter time.Duration
 	// dnsListenIP is the concrete, startup-resolved listener address returned
 	// to workloads and protected in each attachment's allow map. Wildcard
 	// listeners are rejected because they are not usable resolver endpoints.
@@ -79,7 +77,9 @@ type Server struct {
 	// dnsChurnCeiling bounds the rolling per-attachment exact admission/LRU
 	// budget. Its window is immutable for this daemon generation.
 	dnsChurnCeiling dnsChurnLimits
-	dnsResources    *dnsResources
+	// dnsEvictIdleAfter is dns.evict_idle_after; zero turns idle eviction off.
+	dnsEvictIdleAfter time.Duration
+	dnsResources      *dnsResources
 
 	// pinRoot is the bpffs directory attachment BPF state is pinned under
 	// (config filter.bpf_pin_dir; "" disables pinning). detachOnStop selects
@@ -522,13 +522,13 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		ttlJanitorInterval:   janitorInterval,
 		janitorStop:          make(chan struct{}),
 		dnsMinFilterTTL:      dnsMinFilterTTL,
-		dnsEvictIdleAfter:    cfg.DNS.EvictIdleAfter,
 		dnsListenIP:          dnsListenIP,
 		defaultDNSUpstream:   defaultUpstreams[0],
 		maxRuleEntries:       maxRuleEntries,
 		maxDNSRuleEntries:    maxDNSRuleEntries,
 		dnsAdmissionCeilings: dnsAdmissionCeilings,
 		dnsChurnCeiling:      dnsChurnCeiling,
+		dnsEvictIdleAfter:    cfg.DNS.EvictIdleAfter,
 		dnsResources:         newGlobalDNSResources(cfg.DNS),
 		pinRoot:              pinRoot,
 		detachOnStop:         cfg.Filter.DetachOnStop,
