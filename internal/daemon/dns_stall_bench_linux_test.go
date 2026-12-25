@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -111,6 +113,40 @@ func freezeClients(b *testing.B, s *DNSServer, count int) (stop func()) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	return func() { close(done); wg.Wait() }
+}
+
+// inNewNetworkNamespace runs setup on a thread that then exits. The namespace
+// lives as long as the sockets that setup opens.
+func inNewNetworkNamespace(t testing.TB, setup func() error) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("creating a network namespace requires root")
+	}
+	result := make(chan error, 1)
+	var enter func()
+	enter = func() {
+		runtime.LockOSThread()
+		if unix.Gettid() == unix.Getpid() {
+			// The main thread never exits and /proc/self follows it. Hold it
+			// here while another thread runs setup.
+			defer runtime.UnlockOSThread()
+			done := make(chan struct{})
+			go func() { defer close(done); enter() }()
+			<-done
+			return
+		}
+		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+			result <- err
+			return
+		}
+		result <- setup()
+	}
+	go enter()
+	err := <-result
+	if err == unix.EPERM {
+		t.Skip("creating a network namespace requires CAP_SYS_ADMIN")
+	}
+	require.NoError(t, err)
 }
 
 // newSilentNetwork connects a veth pair to a new network namespace and opens
@@ -210,8 +246,8 @@ func BenchmarkDNSFrozenClient(b *testing.B) {
 }
 
 // BenchmarkDNSFullUDPSocket measures daemon work while clients that never answer
-// ARP keep the UDP socket of one attachment full. Run it with a small fixed
-// -benchtime.
+// ARP keep the UDP socket of one attachment full. Run it with -benchtime=1x:
+// stopping the attacked resolver can take a minute.
 func BenchmarkDNSFullUDPSocket(b *testing.B) {
 	for _, op := range []string{"query-other", "command-same", "command-other", "list", "heartbeat", "ttl-sweep", "detach"} {
 		b.Run(op, func(b *testing.B) {

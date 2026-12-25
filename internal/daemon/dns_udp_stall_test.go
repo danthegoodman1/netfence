@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"net"
 	"os"
 	"sync"
@@ -17,10 +16,11 @@ import (
 )
 
 // fullPacketConn is a UDP socket whose send buffer has no room until a test
-// opens it. It hides the descriptor, so the resolver cannot send around it.
+// opens it.
 type fullPacketConn struct {
 	net.PacketConn
 	open     atomic.Bool
+	closed   atomic.Bool
 	blocked  atomic.Int64
 	mu       sync.Mutex
 	deadline time.Time
@@ -33,10 +33,15 @@ func (c *fullPacketConn) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
+func (c *fullPacketConn) Close() error {
+	c.closed.Store(true)
+	return c.PacketConn.Close()
+}
+
 func (c *fullPacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
 	c.blocked.Add(1)
 	defer c.blocked.Add(-1)
-	for !c.open.Load() {
+	for !c.open.Load() && !c.closed.Load() {
 		c.mu.Lock()
 		expired := !time.Now().Before(c.deadline)
 		c.mu.Unlock()
@@ -137,120 +142,53 @@ func TestDNSStopCutsWaitingUDPAnswers(t *testing.T) {
 	require.Empty(t, s.resources.queries)
 }
 
-// Senders that wait behind a stuck one must give up with it, so a full socket
-// holds each query slot for one timeout.
-func TestDNSUDPDeadlineCoversTurnAndSend(t *testing.T) {
-	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer socket.Close()
-	const senders, timeout = 8, 500 * time.Millisecond
-	conn := newDNSWriteDeadlinePacketConn(context.Background(), &fullPacketConn{PacketConn: socket}, timeout)
-	results := make(chan error, senders)
-	start := time.Now()
-	for range senders {
-		go func() {
-			client := &dnsUDPClient{Addr: socket.LocalAddr(), conn: conn}
-			results <- client.sendTail([]byte("reply"))
-		}()
-	}
-	for range senders {
-		var netErr net.Error
-		require.ErrorAs(t, <-results, &netErr)
-		require.True(t, netErr.Timeout())
-	}
-	require.Less(t, time.Since(start), senders*timeout/2)
-	require.Zero(t, conn.waiting.Load())
-}
+func TestDNSStopSendsUDPAnswersThatFindRoom(t *testing.T) {
+	s := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+	allowLargeAnswers(t, s)
+	full := startWithFullUDPSocket(t, s)
+	clients := stallUDPQueries(t, s, full, 8)
 
-// The kernel wakes a waiting sender only once the buffer is half empty. A new
-// answer that took the room first could starve it.
-func TestDNSUDPAnswerQueuesBehindWaitingSender(t *testing.T) {
-	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer socket.Close()
-	receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer receiver.Close()
-	receive := func(wait time.Duration) string {
-		buffer := make([]byte, 64)
-		require.NoError(t, receiver.SetReadDeadline(time.Now().Add(wait)))
-		n, _, err := receiver.ReadFrom(buffer)
-		if err != nil {
-			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-		}
-		return string(buffer[:n])
-	}
-	conn := newDNSWriteDeadlinePacketConn(context.Background(), socket, 10*time.Second)
-	answer := func(payload string) *dnsUDPClient {
-		client := &dnsUDPClient{Addr: receiver.LocalAddr(), conn: conn}
-		client.answering = true
-		n, err := conn.WriteTo([]byte(payload), client)
+	time.AfterFunc(dnsStopGrace/10, func() { full.open.Store(true) })
+	require.NoError(t, s.Stop())
+	allowed, blocked, failed := s.Stats()
+	require.Equal(t, []uint64{8, 0, 0}, []uint64{allowed, blocked, failed})
+	for _, client := range clients {
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+		resp, err := client.ReadMsg()
 		require.NoError(t, err)
-		require.Equal(t, len(payload), n)
-		return client
+		require.Len(t, resp.Answer, 2)
 	}
-
-	conn.turn <- struct{}{} // a sender that waits for buffer space
-	sent := make(chan error, 1)
-	go func() {
-		_, err := conn.sendInTurn([]byte("first"), receiver.LocalAddr())
-		sent <- err
-	}()
-	require.Eventually(t, func() bool { return conn.waiting.Load() == 1 }, 5*time.Second, time.Millisecond)
-	second := answer("second")
-	require.Equal(t, "second", string(second.tail))
-	require.Empty(t, receive(50*time.Millisecond), "the new answer overtook a waiting sender")
-
-	<-conn.turn
-	require.NoError(t, <-sent)
-	require.Equal(t, "first", receive(5*time.Second))
-	require.NoError(t, second.sendTail(second.tail))
-	require.Equal(t, "second", receive(5*time.Second))
-
-	require.Empty(t, answer("third").tail, "an idle socket takes the answer at once")
-	require.Equal(t, "third", receive(5*time.Second))
 }
 
-func TestDNSUDPSendAvailableAddressesClient(t *testing.T) {
-	for _, tt := range []struct {
-		name, address, zone string
-		sent                bool
-	}{
-		{name: "IPv4", address: "127.0.0.1:0", sent: true},
-		{name: "IPv6", address: "[::1]:0", sent: true},
-		{name: "scoped IPv6", address: "[::1]:0", zone: "lo"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			socket, err := net.ListenPacket("udp", tt.address)
-			if err != nil {
-				t.Skipf("address family unavailable: %v", err)
-			}
-			defer socket.Close()
-			receiver, err := net.ListenPacket("udp", tt.address)
-			require.NoError(t, err)
-			defer receiver.Close()
-			to := *receiver.LocalAddr().(*net.UDPAddr)
-			to.Zone = tt.zone
-			conn := newDNSWriteDeadlinePacketConn(context.Background(), socket, time.Second)
-			sent, err := conn.sendAvailable([]byte("reply"), &to)
-			require.NoError(t, err)
-			require.Equal(t, tt.sent, sent)
-			receive := func(want string) {
-				buffer := make([]byte, 64)
-				require.NoError(t, receiver.SetReadDeadline(time.Now().Add(5*time.Second)))
-				n, from, err := receiver.ReadFrom(buffer)
-				require.NoError(t, err)
-				require.Equal(t, want, string(buffer[:n]))
-				require.Equal(t, socket.LocalAddr().String(), from.String())
-			}
-			if tt.sent {
-				receive("reply")
-			}
-			// miekg/dns sends its own error replies like this one.
-			_, err = conn.WriteTo([]byte("error"), &dnsUDPClient{Addr: &to, conn: conn})
-			require.NoError(t, err)
-			receive("error")
-			require.Zero(t, conn.waiting.Load())
-		})
+// miekg/dns answers malformed queries itself, outside every query slot. Behind a
+// full socket those replies must stay bounded, and a proper answer must still
+// arrive.
+func TestDNSMalformedUDPFloodStaysBounded(t *testing.T) {
+	s := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+	require.NoError(t, s.ReplaceRules(apiv1.DnsMode_DNS_MODE_ALLOWLIST, nil, nil))
+	full := startWithFullUDPSocket(t, s)
+	flood, err := net.Dial("udp", full.LocalAddr().String())
+	require.NoError(t, err)
+	defer flood.Close()
+	socket := s.udp.PacketConn.(*dnsWriteDeadlinePacketConn)
+	for i := range 4 * maxWaitingDNSWrites {
+		_, err := flood.Write(make([]byte, 12)) // a header without a question
+		require.NoError(t, err)
+		if i%64 == 0 {
+			time.Sleep(time.Millisecond)
+		}
 	}
+	require.Eventually(t, func() bool { return socket.writers.Load() == maxWaitingDNSWrites }, 4*time.Second, time.Millisecond)
+
+	raw, err := net.Dial("udp", full.LocalAddr().String())
+	require.NoError(t, err)
+	defer raw.Close()
+	client := &dns.Conn{Conn: raw}
+	require.NoError(t, client.WriteMsg(dnsQuery("refused.example", dns.TypeA)))
+	require.Eventually(t, func() bool { return socket.writers.Load() == maxWaitingDNSWrites+1 }, 4*time.Second, time.Millisecond)
+	full.open.Store(true)
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	resp, err := client.ReadMsg()
+	require.NoError(t, err, "an answer that holds a query slot must wait for the socket")
+	require.Equal(t, dns.RcodeRefused, resp.Rcode)
 }

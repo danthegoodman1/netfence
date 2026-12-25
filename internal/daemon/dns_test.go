@@ -1009,7 +1009,7 @@ func TestDNSWriteDeadlineConnActuallyBoundsBlockedWrite(t *testing.T) {
 	left, right := net.Pipe()
 	defer right.Close()
 	defer left.Close()
-	wrapped := &dnsWriteDeadlineConn{Conn: left, ctx: context.Background(), timeout: 25 * time.Millisecond}
+	wrapped := &dnsWriteDeadlineConn{Conn: left, timeout: 25 * time.Millisecond}
 	start := time.Now()
 	_, err := wrapped.Write(make([]byte, 1<<20))
 	require.Error(t, err)
@@ -1025,14 +1025,15 @@ func TestDNSUDPWriteDeadlineCannotBeResetByConcurrentResponse(t *testing.T) {
 		firstWriteEntered: make(chan struct{}),
 		firstWriteRelease: releaseFirst,
 	}
-	wrapped := newDNSWriteDeadlinePacketConn(context.Background(), underlying, time.Second)
+	wrapped := &dnsWriteDeadlinePacketConn{PacketConn: underlying, timeout: time.Second}
 	firstDone := make(chan error, 1)
 	go func() {
 		_, err := wrapped.WriteTo([]byte("first"), &net.UDPAddr{})
 		firstDone <- err
 	}()
 	<-underlying.firstWriteEntered
-	if len(wrapped.turn) == 0 {
+	if wrapped.mu.TryLock() {
+		wrapped.mu.Unlock()
 		t.Fatal("the first UDP write did not retain the deadline/write critical section")
 	}
 	deadlines, writes := underlying.calls()
