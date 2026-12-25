@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,11 +70,17 @@ func sendDatagram(t testing.TB, conn net.PacketConn, to net.Addr, msg *dns.Msg) 
 	}
 }
 
+// resendBudget is the budget of an attachment that shares its daemon with no other.
+func resendBudget(queries int) *dnsResendBudget {
+	return newDNSResendBudget(make(chan struct{}, queries), new(dnsResendLimit))
+}
+
 // resendBudgets returns one budget per upstream position, as a server holds them.
 func resendBudgets(queries int) []*dnsResendBudget {
 	var budgets []*dnsResendBudget
+	limit := new(dnsResendLimit)
 	for range maxDNSUpstreams {
-		budgets = append(budgets, newDNSResendBudget(make(chan struct{}, queries)))
+		budgets = append(budgets, newDNSResendBudget(make(chan struct{}, queries), limit))
 	}
 	return budgets
 }
@@ -100,7 +107,7 @@ func TestDNSResendRecoversLostQuery(t *testing.T) {
 	})
 	req := dnsQuery("lost.example", dns.TypeA)
 	req.SetEdns0(1232, true)
-	resends := newDNSResendBudget(make(chan struct{}, 4*dnsResendShare))
+	resends := resendBudget(4 * dnsResendShare)
 	require.True(t, resends.take())
 	resp, err := exchangeUpstreams(context.Background(), req, []string{upstream}, []*dnsResendBudget{resends}, 0)
 	require.NoError(t, err)
@@ -116,7 +123,7 @@ func TestDNSResendRecoversLostQuery(t *testing.T) {
 
 func TestDNSResendsBackOffWithinDeadline(t *testing.T) {
 	upstream, received := startDatagramUpstream(t, func(net.PacketConn, net.Addr, *dns.Msg, uint64) {})
-	resends := newDNSResendBudget(make(chan struct{}, 8*dnsResendShare))
+	resends := resendBudget(8 * dnsResendShare)
 	ctx, cancel := context.WithTimeout(context.Background(), dnsResendInterval*5)
 	defer cancel()
 
@@ -230,7 +237,7 @@ func TestDNSUselessResendsExhaustTheBudget(t *testing.T) {
 		}
 		time.AfterFunc(slow, func() { sendDatagram(t, conn, from, addressReply(query, "192.0.2.1")) })
 	})
-	resends := newDNSResendBudget(make(chan struct{}, 4*dnsResendShare))
+	resends := resendBudget(4 * dnsResendShare)
 	require.Len(t, resends.tokens, 4)
 	const queries = 20
 	ask := func(name string) {
@@ -268,7 +275,7 @@ func TestDNSLateAnswerToResendSpendsItsToken(t *testing.T) {
 			time.AfterFunc(dnsResendInterval*8/5, func() { sendDatagram(t, conn, from, addressReply(query, "192.0.2.1")) })
 		}
 	})
-	resends := newDNSResendBudget(make(chan struct{}, 4*dnsResendShare))
+	resends := resendBudget(4 * dnsResendShare)
 	resp, err := exchangeUpstreams(context.Background(), dnsQuery("late.example", dns.TypeA), []string{upstream}, []*dnsResendBudget{resends}, 0)
 	require.NoError(t, err)
 	requireAddress(t, "192.0.2.1", resp)
@@ -281,9 +288,9 @@ func TestDNSResendNeedsAToken(t *testing.T) {
 			sendDatagram(t, conn, from, addressReply(query, "192.0.2.1"))
 		}
 	})
-	resends := newDNSResendBudget(make(chan struct{}, 1))
+	resends := resendBudget(1)
 	require.True(t, resends.take())
-	time.AfterFunc(2*dnsResendInterval, resends.give)
+	time.AfterFunc(2*dnsResendInterval, func() { resends.give() })
 	started := time.Now()
 	resp, err := exchangeUpstreams(context.Background(), dnsQuery("patient.example", dns.TypeA), []string{upstream}, []*dnsResendBudget{resends}, 0)
 	require.NoError(t, err)
@@ -302,7 +309,7 @@ func TestDNSResendProbesWhenEverySlotWaits(t *testing.T) {
 		}
 	})
 	queries := make(chan struct{}, dnsResendShare)
-	resends := newDNSResendBudget(queries)
+	resends := newDNSResendBudget(queries, new(dnsResendLimit))
 	require.True(t, resends.take())
 	for range cap(queries) - 1 {
 		queries <- struct{}{}
@@ -318,6 +325,126 @@ func TestDNSResendProbesWhenEverySlotWaits(t *testing.T) {
 	assert.Equal(t, uint64(2), received.Load())
 	require.True(t, resends.take(), "a useful probe earns tokens")
 	require.False(t, resends.take(), "probes are at least one interval apart")
+}
+
+// Many attachments may share one upstream, so their budgets alone could swamp it.
+func TestDNSSharedLimitBoundsAllAttachments(t *testing.T) {
+	limit := new(dnsResendLimit)
+	attachments := make([]*dnsResendBudget, 200)
+	for i := range attachments {
+		attachments[i] = newDNSResendBudget(make(chan struct{}, 4*dnsResendShare), limit)
+	}
+	resendAll := func() (granted int) {
+		for range 4 {
+			for _, resends := range attachments {
+				if resends.take() {
+					granted++
+				}
+			}
+		}
+		return granted
+	}
+	assert.Equal(t, dnsSharedResends, resendAll())
+	assert.Zero(t, resendAll())
+	spent, full := attachments[0], attachments[dnsSharedResends]
+	assert.Len(t, spent.tokens, 3)
+	assert.Len(t, full.tokens, 4, "a denied resend keeps its attachment's token")
+
+	quickRun := func(resends *dnsResendBudget) {
+		for range dnsQuickAnswersPerToken {
+			resends.recordAnswer(true)
+		}
+	}
+	quickRun(full)
+	assert.Zero(t, resendAll(), "an attachment that spent nothing pays for no other")
+	quickRun(spent)
+	assert.Equal(t, 1, resendAll(), "a spent token returns to both budgets")
+	full.recordUsefulResend()
+	assert.Equal(t, 2, resendAll(), "a useful resend returns two")
+
+	limit.fullAt = limit.fullAt.Add(-dnsSharedResendRefill)
+	assert.Equal(t, 1, resendAll(), "time replaces one token")
+	limit.fullAt = limit.fullAt.Add(-time.Hour)
+	assert.Equal(t, dnsSharedResends, resendAll(), "time never overfills the limit")
+}
+
+func TestDNSRecoveryProbesShareOneInterval(t *testing.T) {
+	limit := new(dnsResendLimit)
+	attachments := make([]*dnsResendBudget, 200)
+	for i := range attachments {
+		queries := make(chan struct{}, 1)
+		queries <- struct{}{}
+		attachments[i] = newDNSResendBudget(queries, limit)
+		<-attachments[i].tokens
+	}
+	probeAll := func() (granted int) {
+		for _, resends := range attachments {
+			if resends.take() {
+				granted++
+			}
+		}
+		return granted
+	}
+	assert.Equal(t, 1, probeAll())
+	limit.lastProbe.Store(time.Now().Add(-dnsResendInterval).UnixNano())
+	for _, resends := range attachments {
+		resends.lastAnswer.Store(0)
+	}
+	assert.Equal(t, 1, probeAll())
+}
+
+// One attachment can spend the whole shared limit on names that never answer. The
+// others then lose resends and nothing else.
+func TestDNSSpentSharedLimitLeavesOtherAttachmentsWorking(t *testing.T) {
+	limit := new(dnsResendLimit)
+	silent, silentReceived := startDatagramUpstream(t, func(net.PacketConn, net.Addr, *dns.Msg, uint64) {})
+	greedy := newDNSResendBudget(make(chan struct{}, 2*dnsSharedResends*dnsResendShare), limit)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*dnsResendInterval)
+	defer cancel()
+	var wg sync.WaitGroup
+	const dead = 2 * dnsSharedResends
+	for range dead {
+		wg.Go(func() {
+			_, err := exchangeUpstreams(ctx, dnsQuery("dead.example", dns.TypeA), []string{silent}, []*dnsResendBudget{greedy}, 0)
+			assert.Error(t, err)
+		})
+	}
+	wg.Wait()
+	require.Equal(t, uint64(dead+dnsSharedResends), silentReceived.Load())
+
+	const slow = dnsResendInterval * 8 / 5
+	upstream, received := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		resp := addressReply(query, "192.0.2.1")
+		switch query.Question[0].Name {
+		case "slow.example.":
+			time.AfterFunc(slow, func() { sendDatagram(t, conn, from, resp) })
+			return
+		case "failing.example.":
+			resp = servFailResponse(query)
+		}
+		sendDatagram(t, conn, from, resp)
+	})
+	next, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		sendDatagram(t, conn, from, addressReply(query, "192.0.2.2"))
+	})
+	other := newDNSResendBudget(make(chan struct{}, 128), limit)
+	for name, want := range map[string]string{"quick.example": "192.0.2.1", "slow.example": "192.0.2.1", "failing.example": "192.0.2.2"} {
+		resp, err := exchangeUpstreams(context.Background(), dnsQuery(name, dns.TypeA), []string{upstream, next}, []*dnsResendBudget{other, other}, 0)
+		require.NoError(t, err)
+		requireAddress(t, want, resp)
+	}
+	assert.Equal(t, uint64(3), received.Load(), "every query sent exactly one datagram")
+	assert.Len(t, other.tokens, 4)
+}
+
+func TestDNSServersOfOneDaemonShareTheResendLimit(t *testing.T) {
+	server, _, _, _, first := newTestServerWithAttachment(t)
+	sink, err := server.newDNSFilterSink("att-2", &fakeFilter{})
+	require.NoError(t, err)
+	second := NewDNSServer("att-2", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), sink, nil, sink.LimitCeilings())
+	for _, resends := range slices.Concat(first.resends, second.resends) {
+		assert.Same(t, &server.dnsResends, resends.shared)
+	}
 }
 
 func TestDNSResentAnswerMayFillAdvertisedEDNSSize(t *testing.T) {

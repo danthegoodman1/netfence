@@ -130,9 +130,11 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		churnCeiling:    churnCeiling,
 	}
 	var resourceConfig config.DNSConfig
+	sharedResends := new(dnsResendLimit)
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
 		server.globalResources = *concrete.server.dnsResources
+		sharedResends = &concrete.server.dnsResends
 		concrete.bindDNS(server)
 	}
 	server.resources = dnsResources{
@@ -140,7 +142,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		connections: make(chan struct{}, defaultPositive(resourceConfig.MaxTCPConnections, 32)),
 	}
 	for range maxDNSUpstreams {
-		server.resends = append(server.resends, newDNSResendBudget(server.resources.queries))
+		server.resends = append(server.resends, newDNSResendBudget(server.resources.queries, sharedResends))
 	}
 	server.queryTimeout = resourceConfig.QueryTimeout
 	if server.queryTimeout <= 0 {

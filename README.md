@@ -200,17 +200,32 @@ the next configured upstream in order.
 
 If an upstream leaves a UDP query unanswered for 250 ms, the daemon resends it to
 the same upstream, then again at doubling intervals for at most five seconds and
-never past the query deadline. A resend counts only if it brings `NOERROR` or
-`NXDOMAIN`. The first copy alone decides when to retry over TCP, report a failure,
-or ask the next upstream. If `dns.query_timeout` exceeds five seconds, five
-seconds of silence is a transport failure.
+never past the query deadline. The first `NOERROR` or `NXDOMAIN` for either copy
+ends the wait. Any other reply to a resend is ignored: the first copy alone decides
+when to retry over TCP, report a failure, or ask the next upstream. An upstream that
+answers its two copies differently can therefore supply an address although its
+reply to the first copy would have been `NXDOMAIN`, `REFUSED`, or `FORMERR`. If
+`dns.query_timeout` exceeds five seconds, five seconds of silence is a transport
+failure.
 
-Each attachment has a small resend budget per upstream: one resend for every 32
-`max_concurrent_queries`. Useful resends refill it, as do runs of eight answers
-that each arrive within 250 ms. Once an upstream falls silent or becomes
-overloaded, the budget runs out and it receives almost no duplicates. If waiting
-queries then fill every slot and no answers arrive, one resend per 250 ms still
-checks whether the upstream has recovered.
+Two budgets limit resends. An attachment starts with one resend per upstream for
+every 32 `max_concurrent_queries`, and all attachments share a limit of eight,
+because they may share an upstream. A resend that is answered within 250 ms returns
+two to both. A run of eight answers that each arrive within 250 ms returns one that
+the attachment has spent, and the shared limit also regains one every five seconds.
+
+While either budget is empty, queries wait as if resends were off. Names that
+never answer spend both. A few attachments that ask for them, or one with several
+silent upstreams, can leave the others without resends for some minutes.
+
+A silent or overloaded upstream uses up the budgets and then receives few
+duplicates. An upstream that drops queries above a rate limit answers enough
+resends to keep them coming: in tests with one attachment it received 1.4 times as
+many datagrams at 1.5 times its limit and 2.7 times as many at three times. An
+upstream that takes longer than 250 ms to answer gains nothing once its budget is
+spent. If waiting queries fill every slot of an attachment and no answers arrive,
+the daemon still sends one resend per 250 ms, across all attachments, to check
+whether the upstream has recovered.
 
 `dns.failover_after` is off by default: a later upstream sees a query only after
 an earlier one fails. Set it to a duration such as `1s` to also ask the next
@@ -223,9 +238,11 @@ applies the same filtering, because any of them may win. If one upstream blocks
 names by dropping or delaying queries, the next one answers them and Netfence
 admits the addresses. Load also grows with the number of silent upstreams. At
 `1s` with every upstream silent, a lone query sends 10 datagrams across two
-upstreams and 21 across eight, instead of 5. With 128 held queries that advertise
+upstreams and 13 across eight, instead of 5. With 128 held queries that advertise
 the largest EDNS size, sockets grow from about 130 to 260 and 650, and heap from
-8.5 MiB to 17 and 43 MiB.
+8.5 MiB to 17 and 42 MiB. If several attachments wait on a silent first upstream,
+they spend the shared resend limit there, and queries lost on the way to the next
+upstream are not resent for some minutes.
 
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
