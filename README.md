@@ -218,6 +218,21 @@ All attachments share the count for an upstream address: names that never answer
 pause resends for every attachment that uses the same upstream. Their queries then
 wait as if resends were off.
 
+`dns.failover_after` is off by default: a later upstream sees a query only after
+an earlier one fails. Set it to a duration such as `1s` to also ask the next
+upstream after that much silence. The silent upstream may still answer. The first
+`NOERROR` or `NXDOMAIN` to arrive wins, whichever upstream sent it; any other
+reply counts only after every earlier upstream has failed.
+
+Turning it on states that every configured upstream serves the same names and
+applies the same filtering, because any of them may win. If one upstream blocks
+names by dropping or delaying queries, the next one answers them and Netfence
+admits the addresses. Load also grows with the number of silent upstreams. At
+`1s` with every upstream silent, a lone query sends 4 datagrams across two
+upstreams and 10 across eight, instead of 2. With 128 held queries that advertise
+the largest EDNS size, sockets grow from about 130 to 270 and 660, and heap from
+9 MiB to 17 and 43 MiB.
+
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
 canonicalized and de-duplicated in first-seen order, and are limited to eight
@@ -232,6 +247,7 @@ dns:
   max_tcp_connections: 32            # per attachment, including idle connections
   max_global_tcp_connections: 1024
   query_timeout: 5s                  # shared across proxy and upstream attempts
+  failover_after: 0s                 # off; silence before the next upstream is also asked
 ```
 
 Zero/unset selects these defaults. Admission never waits for capacity: overload

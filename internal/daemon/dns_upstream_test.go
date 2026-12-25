@@ -649,3 +649,294 @@ func TestDNSResendAdmitsOnlyWhatARepeatedQueryAdmits(t *testing.T) {
 	})
 	assert.Positive(t, gained.Load(), "some resends bring an address that a single query misses")
 }
+
+// silentUpstream reads queries without answering and signals the first one.
+func silentUpstream(t testing.TB) (string, <-chan struct{}) {
+	asked := make(chan struct{})
+	upstream, _ := startDatagramUpstream(t, func(_ net.PacketConn, _ net.Addr, _ *dns.Msg, count uint64) {
+		if count == 1 {
+			close(asked)
+		}
+	})
+	return upstream, asked
+}
+
+func TestDNSSilentUpstreamFailsOverInOrder(t *testing.T) {
+	const failoverAfter = 100 * time.Millisecond
+	started := time.Now()
+	first, firstAsked := silentUpstream(t)
+	secondAsked := make(chan time.Duration, 1)
+	second, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		secondAsked <- time.Since(started)
+		sendDatagram(t, conn, from, addressReply(query, "192.0.2.2"))
+	})
+	third, thirdQueries := startDatagramUpstream(t, func(net.PacketConn, net.Addr, *dns.Msg, uint64) {})
+
+	resp, err := exchangeWithFailover(context.Background(), dnsQuery("silent.example", dns.TypeA), []string{first, second, third}, new(dnsResendLimit), failoverAfter)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(started), 2*time.Second, "an answer must end the silent upstream's wait")
+	requireAddress(t, "192.0.2.2", resp)
+	<-firstAsked
+	assert.GreaterOrEqual(t, <-secondAsked, failoverAfter)
+	assert.Zero(t, thirdQueries.Load())
+}
+
+// A silent upstream pauses its own resends, not those of the next upstream.
+func TestDNSResendRecoversLostQueryAfterFailover(t *testing.T) {
+	first, _ := silentUpstream(t)
+	second, received := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, count uint64) {
+		if count > 1 {
+			sendDatagram(t, conn, from, addressReply(query, "192.0.2.2"))
+		}
+	})
+	limit := new(dnsResendLimit)
+	for limit.allow(first) {
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsResendDelay*5/2)
+	defer cancel()
+	resp, err := exchangeWithFailover(ctx, dnsQuery("lost.example", dns.TypeA), []string{first, second}, limit, dnsResendDelay/5)
+	require.NoError(t, err)
+	requireAddress(t, "192.0.2.2", resp)
+	assert.Equal(t, uint64(2), received.Load())
+}
+
+func TestDNSConclusiveAnswerThatArrivesFirstWins(t *testing.T) {
+	const failoverAfter = 20 * time.Millisecond
+	rcodeReply := func(query *dns.Msg, rcode int) *dns.Msg {
+		resp := new(dns.Msg)
+		resp.SetRcode(query, rcode)
+		return resp
+	}
+	// The second upstream is always asked while the first is pending.
+	for _, test := range []struct {
+		name        string
+		secondRcode int // -1 stays silent
+		firstRcode  int // sent after the second reply; -1 stays silent
+		wantRcode   int
+	}{
+		{"late answer from the first", -1, dns.RcodeSuccess, dns.RcodeSuccess},
+		{"second NXDOMAIN ends the wait", dns.RcodeNameError, -1, dns.RcodeNameError},
+		{"second SERVFAIL waits for the first", dns.RcodeServerFailure, dns.RcodeSuccess, dns.RcodeSuccess},
+		{"second REFUSED waits for the first", dns.RcodeRefused, dns.RcodeSuccess, dns.RcodeSuccess},
+		{"second FORMERR waits for the first", dns.RcodeFormatError, dns.RcodeSuccess, dns.RcodeSuccess},
+		{"second NOTIMP waits for the first", dns.RcodeNotImplemented, dns.RcodeNameError, dns.RcodeNameError},
+		{"second NOTIMP counts once the first fails", dns.RcodeNotImplemented, dns.RcodeRefused, dns.RcodeNotImplemented},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type pending struct {
+				conn  net.PacketConn
+				from  net.Addr
+				query *dns.Msg
+			}
+			firstPending := make(chan pending, 8)
+			first, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+				firstPending <- pending{conn, from, query}
+			})
+			second, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, count uint64) {
+				if test.secondRcode >= 0 {
+					sendDatagram(t, conn, from, rcodeReply(query, test.secondRcode))
+				}
+				if test.firstRcode >= 0 && count == 1 {
+					p := <-firstPending
+					// Let the second reply arrive before the first.
+					time.Sleep(50 * time.Millisecond)
+					sendDatagram(t, p.conn, p.from, rcodeReply(p.query, test.firstRcode))
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resp, err := exchangeWithFailover(ctx, dnsQuery("race.example", dns.TypeA), []string{first, second}, new(dnsResendLimit), failoverAfter)
+			require.NoError(t, err)
+			require.NoError(t, ctx.Err(), "the winning answer must end the query")
+			assert.Equal(t, test.wantRcode, resp.Rcode)
+		})
+	}
+}
+
+func TestDNSFailureAfterFailoverAdvancesAtOnce(t *testing.T) {
+	const failoverAfter = 500 * time.Millisecond
+	first, _ := silentUpstream(t)
+	second, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		resp := new(dns.Msg)
+		resp.SetRcode(query, dns.RcodeRefused)
+		sendDatagram(t, conn, from, resp)
+	})
+	third, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		sendDatagram(t, conn, from, addressReply(query, "192.0.2.3"))
+	})
+	started := time.Now()
+	resp, err := exchangeWithFailover(context.Background(), dnsQuery("advance.example", dns.TypeA), []string{first, second, third}, new(dnsResendLimit), failoverAfter)
+	require.NoError(t, err)
+	requireAddress(t, "192.0.2.3", resp)
+	assert.Less(t, time.Since(started), 2*failoverAfter)
+}
+
+func TestDNSSilentUpstreamTCPRetryFailsOver(t *testing.T) {
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	truncating := &dns.Server{PacketConn: udp, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Truncated = true
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = truncating.ActivateAndServe() }()
+	t.Cleanup(func() { _ = truncating.Shutdown() })
+	// The kernel completes handshakes; nothing reads the queries.
+	tcp, err := net.Listen("tcp", udp.LocalAddr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tcp.Close() })
+	second, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+		sendDatagram(t, conn, from, addressReply(query, "192.0.2.2"))
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := exchangeWithFailover(ctx, dnsQuery("tcp-silent.example", dns.TypeA), []string{udp.LocalAddr().String(), second}, new(dnsResendLimit), 50*time.Millisecond)
+	require.NoError(t, err)
+	requireAddress(t, "192.0.2.2", resp)
+}
+
+// By default a server treats every history of upstream replies as the reference
+// does: the same answer, the same admission and the same datagrams per upstream.
+func TestDNSFailoverOffMatchesReference(t *testing.T) {
+	eachHistory(160, func(seed int64, random *rand.Rand) func() {
+		scripts := []upstreamScript{randomScript(random), randomScript(random)}
+		var upstreams []string
+		var copies []func(string) int
+		for i, script := range scripts {
+			addr, counted := script.start(t, i)
+			upstreams, copies = append(upstreams, addr), append(copies, counted)
+		}
+		const timeout = 2 * time.Second
+		sink := &recordingSink{}
+		server := NewDNSServer("att-1", "127.0.0.1:0", upstreams[0], zerolog.Nop(), sink, nil)
+		assert.NoError(t, server.ReplaceRules(apiv1.DnsMode_DNS_MODE_ALLOWLIST, []*apiv1.DomainEntry{{Domain: "server.example"}}, nil, upstreams))
+		server.resends, server.queryTimeout = noResends(upstreams...), timeout
+		return func() {
+			var want, got *dns.Msg
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				req := dnsQuery("reference.example", dns.TypeA)
+				resp, err := exchangeUpstreamsOnce(ctx, req, upstreams)
+				if err != nil {
+					resp = servFailResponse(req)
+				}
+				want = resp
+			})
+			wg.Go(func() { got = queryServer(server, "server.example", dns.TypeA) })
+			wg.Wait()
+			assert.Equal(t, describeExchange(want, nil), describeExchange(got, nil), "history %d: %+v", seed, scripts)
+			var admitted []string
+			if len(want.Answer) == 1 {
+				admitted = []string{describeExchange(want, nil) + "/32"}
+			}
+			assert.Equal(t, admitted, sink.entries(), "history %d: %+v", seed, scripts)
+			for _, counted := range copies {
+				assert.Equal(t, counted("reference.example"), counted("server.example"), "history %d: %+v", seed, scripts)
+			}
+		}
+	})
+}
+
+// The first upstream filters: it answers NXDOMAIN, but goes silent when
+// overloaded. The second upstream resolves everything, so any answer from it
+// would admit a blocked name.
+func TestDNSSilentFilterKeepsQueriesFromLaterUpstreamByDefault(t *testing.T) {
+	const queries = 120
+	filters := map[string]func(answer func()){
+		"drops above 20 queries per second": func() func(func()) {
+			var window time.Time
+			answered := 0
+			return func(answer func()) {
+				if time.Since(window) > time.Second {
+					window, answered = time.Now(), 0
+				}
+				if answered++; answered <= 20 {
+					answer()
+				}
+			}
+		}(),
+		"takes 12 ms per query": func(answer func()) {
+			time.Sleep(12 * time.Millisecond)
+			answer()
+		},
+	}
+	for name, filter := range filters {
+		t.Run(name, func(t *testing.T) {
+			first, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+				filter(func() {
+					resp := new(dns.Msg)
+					resp.SetRcode(query, dns.RcodeNameError)
+					sendDatagram(t, conn, from, resp)
+				})
+			})
+			second, secondQueries := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+				sendDatagram(t, conn, from, addressReply(query, "192.0.2.66"))
+			})
+			sink := &recordingSink{}
+			server := NewDNSServer("att-1", "127.0.0.1:0", first, zerolog.Nop(), sink, nil)
+			server.queryTimeout = 1500 * time.Millisecond
+			require.NoError(t, server.ReplaceRules(apiv1.DnsMode_DNS_MODE_DENYLIST, nil, nil, []string{first, second}))
+
+			rcodes := make(chan int, queries)
+			for range queries {
+				go func() { rcodes <- queryServer(server, "blocked.example", dns.TypeA).Rcode }()
+			}
+			blocked := 0
+			for range queries {
+				switch rcode := <-rcodes; rcode {
+				case dns.RcodeNameError:
+					blocked++
+				default:
+					assert.Equal(t, dns.RcodeServerFailure, rcode)
+				}
+			}
+			assert.Positive(t, blocked)
+			assert.Zero(t, secondQueries.Load())
+			assert.Zero(t, sink.calls())
+		})
+	}
+}
+
+func TestDNSServerUsesConfiguredFailoverAfter(t *testing.T) {
+	server, _, _, _, _ := newTestServerWithAttachment(t)
+	server.cfg.DNS.FailoverAfter = 3 * time.Second
+	sink, err := server.newDNSFilterSink("att-failover", &fakeFilter{})
+	require.NoError(t, err)
+	dnsServer := NewDNSServer("att-failover", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), sink, nil)
+	assert.Equal(t, 3*time.Second, dnsServer.failoverAfter)
+}
+
+func TestDNSServerStopCancelsEveryUpstreamExchange(t *testing.T) {
+	first, firstAsked := silentUpstream(t)
+	second, secondAsked := silentUpstream(t)
+	listen := freeDNSListenAddress(t)
+	server := NewDNSServer("att-1", listen, first, zerolog.Nop(), nil, nil)
+	server.failoverAfter = 20 * time.Millisecond
+	require.NoError(t, server.ReplaceRules(apiv1.DnsMode_DNS_MODE_DISABLED, nil, nil, []string{first, second}))
+	require.NoError(t, server.Start())
+	conn, err := net.Dial("udp", listen)
+	require.NoError(t, err)
+	defer conn.Close()
+	wire, err := dnsQuery("stopped.example", dns.TypeA).Pack()
+	require.NoError(t, err)
+	_, err = conn.Write(wire)
+	require.NoError(t, err)
+	for _, asked := range []<-chan struct{}{firstAsked, secondAsked} {
+		select {
+		case <-asked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("query did not reach every upstream")
+		}
+	}
+
+	started := time.Now()
+	require.NoError(t, server.Stop())
+	assert.Less(t, time.Since(started), time.Second)
+	assert.Empty(t, server.resources.queries)
+	_, _, queryErrors := server.Stats()
+	assert.Equal(t, uint64(1), queryErrors)
+}

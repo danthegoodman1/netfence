@@ -39,6 +39,11 @@ type DNSConfig struct {
 	PortMin                 int           `mapstructure:"port_min"`
 	PortMax                 int           `mapstructure:"port_max"`
 	Upstream                string        `mapstructure:"upstream"`
+	// FailoverAfter is how long an upstream may stay silent before the next
+	// one is also asked. Zero turns this off: a later upstream sees a query
+	// only after an earlier one fails. Any upstream may then supply the answer,
+	// so set it only when all of them apply the same filtering.
+	FailoverAfter time.Duration `mapstructure:"failover_after"`
 	// MinFilterTTL is the minimum lifetime a DNS-resolved IP stays in the
 	// eBPF filter, regardless of a smaller DNS record TTL (the filter
 	// deadline is max(record TTL, this floor)). Prevents tiny record TTLs
@@ -234,6 +239,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DNS.QueryTimeout < 0 {
 		return fmt.Errorf("dns.query_timeout must not be negative")
+	}
+	if c.DNS.FailoverAfter < 0 {
+		return fmt.Errorf("dns.failover_after must not be negative")
 	}
 	for _, field := range []struct {
 		name  string

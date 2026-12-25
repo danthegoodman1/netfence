@@ -27,15 +27,30 @@ func BenchmarkDNSUpstreamLoss(b *testing.B) {
 					sendDatagram(b, conn, from, addressReply(query, "192.0.2.1"))
 				}
 			})
-			benchmarkDNSOfferedLoad(b, []string{upstream}, 400)
+			benchmarkDNSOfferedLoad(b, []string{upstream}, 400, 0)
 			b.ReportMetric(float64(received.Load())/float64(b.N*400), "datagrams/query")
 		})
 	}
 }
 
-func benchmarkDNSOfferedLoad(b *testing.B, upstreams []string, queriesPerSecond int) {
+// BenchmarkDNSSilentFirstUpstream offers 100 queries in one second to a resolver
+// whose first upstream never answers and whose second always does.
+func BenchmarkDNSSilentFirstUpstream(b *testing.B) {
+	for _, failoverAfter := range []time.Duration{0, time.Second} {
+		b.Run(fmt.Sprintf("failover_after=%s", failoverAfter), func(b *testing.B) {
+			first, _ := startDatagramUpstream(b, func(net.PacketConn, net.Addr, *dns.Msg, uint64) {})
+			second, _ := startDatagramUpstream(b, func(conn net.PacketConn, from net.Addr, query *dns.Msg, _ uint64) {
+				sendDatagram(b, conn, from, addressReply(query, "192.0.2.2"))
+			})
+			benchmarkDNSOfferedLoad(b, []string{first, second}, 100, failoverAfter)
+		})
+	}
+}
+
+func benchmarkDNSOfferedLoad(b *testing.B, upstreams []string, queriesPerSecond int, failoverAfter time.Duration) {
 	listen := freeDNSListenAddress(b)
 	server := NewDNSServer("bench", listen, upstreams[0], zerolog.Nop(), &recordingSink{}, nil)
+	server.failoverAfter = failoverAfter
 	if err := server.ReplaceRules(apiv1.DnsMode_DNS_MODE_ALLOWLIST,
 		[]*apiv1.DomainEntry{{Domain: "example.com", IncludeSubdomains: true}}, nil, upstreams); err != nil {
 		b.Fatal(err)

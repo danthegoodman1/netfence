@@ -90,6 +90,7 @@ type DNSServer struct {
 	globalResources dnsResources
 	queryTimeout    time.Duration
 	resends         *dnsResendLimit
+	failoverAfter   time.Duration
 
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
@@ -144,6 +145,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 	if server.queryTimeout <= 0 {
 		server.queryTimeout = dnsExchangeTimeout
 	}
+	server.failoverAfter = resourceConfig.FailoverAfter
 	return server
 }
 
@@ -918,7 +920,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams, s.resends)
+	resp, err := exchangeWithFailover(queryCtx, req, snapshot.upstreams, s.resends, s.failoverAfter)
 	if err != nil {
 		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
