@@ -115,7 +115,6 @@ type ControlPlaneClient struct {
 	keepaliveTime       time.Duration
 	keepaliveTimeout    time.Duration
 	reconnectBackoffMax time.Duration
-	probeInterval       time.Duration // see dnsDecisionPool.nextProbe
 
 	mu     sync.RWMutex
 	state  apiv1.ConnectionState
@@ -154,6 +153,8 @@ type ControlPlaneClient struct {
 	// daemon Stop flips it before canceling the current stream so Run cannot
 	// reconnect and an already-received ordinary command cannot mutate state.
 	admissionStopped atomic.Bool
+
+	probeInterval time.Duration // see dnsDecisionPool.nextProbe
 }
 
 type outboundEvent struct {
