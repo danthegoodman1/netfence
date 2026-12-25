@@ -56,6 +56,7 @@ type DNSServer struct {
 	listenAddr      string
 	defaultUpstream string
 	logger          zerolog.Logger
+	failures        *dnsFailureLog
 	sink            DNSFilterSink
 	proxyFunc       DnsProxyFunc
 
@@ -127,6 +128,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
 	}
+	server.failures = &dnsFailureLog{logger: server.logger}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
@@ -444,6 +446,7 @@ func (s *DNSServer) Stop() error {
 	if serveDone != nil {
 		<-serveDone
 	}
+	s.failures.reportAll()
 
 	s.serverMu.Lock()
 	if state != nil {
@@ -875,7 +878,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		if snapshot.proxyFunc == nil {
-			s.logger.Warn().Str("domain", domain).Msg("DNS proxy unavailable")
+			s.failures.event(dnsFailureProxyUnavailable).Str("domain", domain).Msg("DNS proxy unavailable")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -885,7 +888,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		// preserving the original question name in the eventual DNS response.
 		decision, err := snapshot.proxyFunc(queryCtx, dns.Fqdn(snapshot.queryDomain), queryType)
 		if err != nil {
-			s.logger.Error().Err(err).Str("domain", domain).Msg("control plane query failed")
+			s.failures.event(dnsFailureProxyQuery).Err(err).Str("domain", domain).Msg("control plane query failed")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -900,7 +903,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		if len(decision.IPs) > 0 {
 			resp, err := s.proxyResponse(req, domain, decision.IPs, decision.TTLSeconds)
 			if err != nil {
-				s.logger.Error().Err(err).Str("domain", domain).Msg("invalid proxy override response")
+				s.failures.event(dnsFailureProxyAnswer).Err(err).Str("domain", domain).Msg("invalid proxy override response")
 				s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 				return
 			}
@@ -917,7 +920,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams)
 	if err != nil {
-		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
+		s.failures.event(upstreamFailureKind(err)).Err(err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
@@ -1017,7 +1020,7 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 			// sustained resolver pressure cannot bypass that limiter.
 			s.logger.Debug().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response rejected by bounded admission pressure")
 		} else {
-			s.logger.Warn().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
+			s.failures.event(dnsFailureAdmission).Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
 		}
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
@@ -1099,7 +1102,7 @@ func (s *DNSServer) writeOutcome(w dns.ResponseWriter, req, resp *dns.Msg, outco
 	}
 	if err := w.WriteMsg(resp); err != nil {
 		s.queriesErrors.Add(1)
-		s.logger.Error().Err(err).Msg("failed to write DNS response")
+		s.failures.event(dnsFailureResponseWrite).Err(err).Msg("failed to write DNS response")
 		return
 	}
 	switch outcome {
