@@ -1830,10 +1830,10 @@ func (m *dnsOwnershipManager) reconcileWithChurn(limits dnsAdmissionLimits, chur
 
 // editPolicyDomain records whether domain has a configured rule, for an edit
 // that reconcile would answer by keeping every edge: the limits stay the same,
-// the tracked domains fit, no edge has expired, and no owned query equals
+// the tracked domains fit, every edge is settled, and no owned query equals
 // domain or lies under it. Otherwise it changes nothing and reports false.
 func (m *dnsOwnershipManager) editPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool {
-	if limits != m.limits || churn != m.churnLimits || m.ownsQueryIn(domain) || m.hasExpiredEdge(m.now()) {
+	if limits != m.limits || churn != m.churnLimits || m.ownsQueryIn(domain) || m.hasUnsettledEdge(m.now()) {
 		return false
 	}
 	tracked := m.trackedDomains
@@ -1873,14 +1873,18 @@ func (m *dnsOwnershipManager) ownsQueryIn(domain string) bool {
 	return false
 }
 
-func (m *dnsOwnershipManager) hasExpiredEdge(now time.Time) bool {
-	expired := func(deadline time.Time) bool { return !deadline.IsZero() && !deadline.After(now) }
+// hasUnsettledEdge reports whether an edge has expired or, after a restart, still
+// waits for the attachment's first policy.
+func (m *dnsOwnershipManager) hasUnsettledEdge(now time.Time) bool {
+	unsettled := func(edge dnsOwnershipKey, deadline time.Time) bool {
+		return edge.owner.kind == dnsOwnerProvisional || !deadline.IsZero() && !deadline.After(now)
+	}
 	for _, entry := range m.entries {
-		if expired(entry.owners.inlineDeadline) {
+		if unsettled(entry.owners.inlineKey, entry.owners.inlineDeadline) {
 			return true
 		}
-		for _, state := range entry.owners.overflow {
-			if expired(state.deadline) {
+		for edge, state := range entry.owners.overflow {
+			if unsettled(edge, state.deadline) {
 				return true
 			}
 		}

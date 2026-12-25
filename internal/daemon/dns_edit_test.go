@@ -243,6 +243,27 @@ func TestDomainEditRemovesExpiredOwnership(t *testing.T) {
 	}
 }
 
+// A restart leaves pinned addresses without an owner until the first
+// authoritative policy, and edits reconcile until then.
+func TestDomainEditReconcilesDuringRestore(t *testing.T) {
+	f := newDomainEditFixture(t, newFakeClock())
+	f.filter.dnsAllowed = []string{"192.0.2.1"}
+	require.NoError(t, f.sink.SeedPinned())
+	f.dns.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
+	require.NoError(t, f.dns.AllowDomain("a.example", true))
+	require.NoError(t, f.admit("a.example", time.Minute, "192.0.2.1"))
+	require.NoError(t, f.dns.AllowDomain("b.example", false))
+	require.Equal(t, 2, f.sink.reconciles)
+	exact, _ := f.filter.dnsSnapshot()
+	require.Equal(t, []string{"192.0.2.1"}, exact)
+
+	require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST,
+		AllowDomains: []*apiv1.DomainEntry{{Domain: "a.example"}}}))
+	f.sink.reconciles = 0
+	require.NoError(t, f.dns.AllowDomain("b.example", false))
+	require.Zero(t, f.sink.reconciles)
+}
+
 // Edits in PROXY and DISABLED mode always reconcile.
 func TestDomainEditReconcilesOutsideRuleModes(t *testing.T) {
 	for _, mode := range []apiv1.DnsMode{apiv1.DnsMode_DNS_MODE_PROXY, apiv1.DnsMode_DNS_MODE_DISABLED} {
