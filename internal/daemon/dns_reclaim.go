@@ -145,6 +145,10 @@ type dnsReclaimIndex struct {
 	owners  map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
 }
 
+func newDNSReclaimIndex(m *dnsOwnershipManager) *dnsReclaimIndex {
+	return &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
+}
+
 type dnsQueryEdge struct {
 	addr  netip.Addr
 	owner dnsPolicyOwner
@@ -315,6 +319,28 @@ func (m *dnsOwnershipManager) planIndexed(edge dnsOwnershipKey, deadlines map[ne
 	if m.reclaimOff {
 		return nil
 	}
+	p := m.newDNSReclaimPlan(edge, deadlines, now)
+	if (!p.overDomains() && !p.overOwned()) || len(deadlines) > int(m.limits.maxIPsPerPolicyDomain) {
+		return nil
+	}
+	if m.reclaimRest != 0 {
+		m.reclaimRest--
+		return nil
+	}
+	if m.reclaim == nil {
+		m.reclaim = newDNSReclaimIndex(m)
+	}
+	p.idx = m.reclaim
+	p.idx.used = now
+	if !p.reclaim() {
+		m.reclaim, m.reclaimRest = nil, dnsReclaimRestPlans
+		return nil
+	}
+	m.reclaimPlans++
+	return p
+}
+
+func (m *dnsOwnershipManager) newDNSReclaimPlan(edge dnsOwnershipKey, deadlines map[netip.Addr]time.Time, now time.Time) *dnsReclaimPlan {
 	p := &dnsReclaimPlan{
 		m: m, now: now, edge: edge,
 		// The plan escapes. Copying keeps the caller's map on its stack, where a
@@ -324,37 +350,35 @@ func (m *dnsOwnershipManager) planIndexed(edge dnsOwnershipKey, deadlines map[ne
 		edges:    m.edgeCount, domains: m.trackedDomains,
 	}
 	p.count(deadlines)
-	maxDomains, maxOwned := uint64(m.limits.maxTrackedDomains), uint64(m.limits.maxIPsPerPolicyDomain)
-	if (p.domains <= maxDomains && p.ownerIPs <= maxOwned) || uint64(len(deadlines)) > maxOwned {
-		return nil
-	}
-	if m.reclaimRest != 0 {
-		m.reclaimRest--
-		return nil
-	}
-	if m.reclaim == nil {
-		m.reclaim = &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
-	}
-	p.idx = m.reclaim
-	p.idx.used = now
-	if !p.reclaim(maxDomains, maxOwned) {
-		m.reclaim, m.reclaimRest = nil, dnsReclaimRestPlans
-		return nil
-	}
-	m.reclaimPlans++
 	return p
+}
+
+func (p *dnsReclaimPlan) overDomains() bool {
+	return p.domains > uint64(p.m.limits.maxTrackedDomains)
+}
+
+func (p *dnsReclaimPlan) overOwned() bool {
+	return p.ownerIPs > uint64(p.m.limits.maxIPsPerPolicyDomain)
+}
+
+// fits reports whether the counters meet every limit.
+func (p *dnsReclaimPlan) fits() bool {
+	limits, capacity := p.m.limits, p.m.capacity
+	return !p.overDomains() && !p.overOwned() && p.edges <= uint64(limits.maxOwnershipEdges) &&
+		p.keys[0] <= uint64(min(limits.maxIPsPerFamily, capacity.IPv4Capacity)) &&
+		p.keys[1] <= uint64(min(limits.maxIPsPerFamily, capacity.IPv6Capacity))
 }
 
 // reclaim selects the expired edges and the victims, and reports whether the
 // result meets every limit.
-func (p *dnsReclaimPlan) reclaim(maxDomains, maxOwned uint64) bool {
+func (p *dnsReclaimPlan) reclaim() bool {
 	m := p.m
 	if !p.now.Before(p.idx.due) && !p.scan() {
 		return false
 	}
-	if p.domains > maxDomains {
+	if p.overDomains() {
 		q := p.idx.domainQueue(p)
-		if uint64(len(p.idx.queries)+len(m.policyDomains)) != m.trackedDomains {
+		if !p.idx.tracksDomains() {
 			return false
 		}
 		for addr := range p.incoming {
@@ -364,34 +388,54 @@ func (p *dnsReclaimPlan) reclaim(maxDomains, maxOwned uint64) bool {
 			}
 		}
 		if victims := q.pick(1, p.rankQuery); len(victims) != 0 {
-			p.victim = victims[0]
-			if _, configured := m.policyDomains[p.victim]; configured {
-				return false
-			}
-			for edge := range p.idx.queries[p.victim] {
-				key := dnsOwnershipKey{query: p.victim, owner: edge.owner}
-				if deadline, _ := m.entries[edge.addr].owners.get(key); !dnsDeadlineExpired(deadline, p.now) {
-					p.evict(edge.addr, key)
-				}
-			}
+			p.evictQuery(victims[0])
 		}
 	}
-	if p.ownerIPs > maxOwned {
-		q := p.idx.ownerQueue(p)
-		if refs := m.ownerIPRefs[p.edge.owner]; q.Len() != refs.uniqueLen() {
-			return false
-		}
-		for _, addr := range q.pick(p.ownerIPs-maxOwned, p.rankOwned) {
-			m.entries[addr].owners.each(func(key dnsOwnershipKey, deadline time.Time) {
-				if key.owner == p.edge.owner && p.keeps(key, deadline) {
-					p.evict(addr, key)
-				}
-			})
+	if p.overOwned() {
+		for _, addr := range p.pickOwned() {
+			p.evictOwned(addr)
 		}
 	}
-	return p.domains <= maxDomains && p.ownerIPs <= maxOwned && p.edges <= uint64(m.limits.maxOwnershipEdges) &&
-		p.keys[0] <= uint64(min(m.limits.maxIPsPerFamily, m.capacity.IPv4Capacity)) &&
-		p.keys[1] <= uint64(min(m.limits.maxIPsPerFamily, m.capacity.IPv6Capacity))
+	return p.fits()
+}
+
+// tracksDomains reports whether the index and the configured names add up to the
+// tracked domains.
+func (idx *dnsReclaimIndex) tracksDomains() bool {
+	return uint64(len(idx.queries)+len(idx.m.policyDomains)) == idx.m.trackedDomains
+}
+
+// evictQuery drops every live edge of a query, unless a policy rule configures
+// it.
+func (p *dnsReclaimPlan) evictQuery(query string) {
+	if _, configured := p.m.policyDomains[query]; configured {
+		return
+	}
+	p.victim = query
+	for edge := range p.idx.queries[query] {
+		key := dnsOwnershipKey{query: query, owner: edge.owner}
+		if deadline, _ := p.m.entries[edge.addr].owners.get(key); !dnsDeadlineExpired(deadline, p.now) {
+			p.evict(edge.addr, key)
+		}
+	}
+}
+
+// pickOwned selects as many addresses as edge.owner holds over its limit, or
+// none when the index has lost track of them.
+func (p *dnsReclaimPlan) pickOwned() []netip.Addr {
+	q := p.idx.ownerQueue(p)
+	if refs := p.m.ownerIPRefs[p.edge.owner]; q.Len() != refs.uniqueLen() {
+		return nil
+	}
+	return q.pick(p.ownerIPs-uint64(p.m.limits.maxIPsPerPolicyDomain), p.rankOwned)
+}
+
+func (p *dnsReclaimPlan) evictOwned(addr netip.Addr) {
+	p.m.entries[addr].owners.each(func(key dnsOwnershipKey, deadline time.Time) {
+		if key.owner == p.edge.owner && p.keeps(key, deadline) {
+			p.evict(addr, key)
+		}
+	})
 }
 
 // count adds the response to the counters.
