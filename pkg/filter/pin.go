@@ -561,27 +561,15 @@ func keyToIPv6CIDR(k IPv6LPMKey) *net.IPNet {
 // dumpRuleMaps lists every CIDR currently present in an IPv4 + IPv6 rule map
 // pair. Used to re-adopt rule state from pinned maps after a daemon restart.
 func dumpRuleMaps(m4, m6 *ebpf.Map) ([]*net.IPNet, error) {
-	var out []*net.IPNet
-	var value uint8
-
-	var k4 IPv4LPMKey
-	iter := m4.Iterate()
-	for iter.Next(&k4, &value) {
-		out = append(out, keyToIPv4CIDR(k4))
+	v4, err := readLPMKeys(m4, keyToIPv4CIDR)
+	if err != nil {
+		return nil, fmt.Errorf("reading IPv4 rules: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("iterating IPv4 rules: %w", err)
+	v6, err := readLPMKeys(m6, keyToIPv6CIDR)
+	if err != nil {
+		return nil, fmt.Errorf("reading IPv6 rules: %w", err)
 	}
-
-	var k6 IPv6LPMKey
-	iter = m6.Iterate()
-	for iter.Next(&k6, &value) {
-		out = append(out, keyToIPv6CIDR(k6))
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("iterating IPv6 rules: %w", err)
-	}
-	return out, nil
+	return append(v4, v6...), nil
 }
 
 // loadPinnedMaps fills dsts from pinned maps under dir. On error the caller

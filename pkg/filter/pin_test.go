@@ -530,10 +530,22 @@ func TestCgroupFilterPinRestoreRoundTrip(t *testing.T) {
 		}
 	}
 
+	cgroupLinks := []string{pinLinkConnect4, pinLinkConnect6, pinLinkSendmsg4, pinLinkSendmsg6}
+	programs := make(map[string]ebpf.ProgramID)
+	for _, name := range cgroupLinks {
+		programs[name] = pinnedLinkProgramID(t, filepath.Join(pinDir, name))
+	}
+
 	// Simulated restart: re-adopt from pins in a brand-new filter value.
 	restored, err := LoadPinnedCgroupFilter(cgroupPath, pinDir)
 	if err != nil {
 		t.Fatalf("re-adopting pinned filter: %v", err)
+	}
+	// An adopted attachment keeps the program it was created with.
+	for _, name := range cgroupLinks {
+		if got := pinnedLinkProgramID(t, filepath.Join(pinDir, name)); got != programs[name] {
+			t.Fatalf("restore replaced the %s program: %d -> %d", name, programs[name], got)
+		}
 	}
 	mode, err := restored.GetMode()
 	if err != nil {
@@ -648,9 +660,14 @@ func TestTCFilterPinRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("kernel must keep enforcing after Close: expected 1 TCX egress program, got %d", n)
 	}
 
+	program := pinnedLinkProgramID(t, filepath.Join(pinDir, pinLinkTCX))
 	restored, err := LoadPinnedTCFilter(iface, DirectionEgress, pinDir)
 	if err != nil {
 		t.Fatalf("re-adopting pinned TC filter: %v", err)
+	}
+	// An adopted attachment keeps the program it was created with.
+	if got := pinnedLinkProgramID(t, filepath.Join(pinDir, pinLinkTCX)); got != program {
+		t.Fatalf("restore replaced the TCX program: %d -> %d", program, got)
 	}
 	mode, err := restored.GetMode()
 	if err != nil {

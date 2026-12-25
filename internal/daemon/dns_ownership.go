@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -599,6 +600,10 @@ type dnsOwnershipManager struct {
 	churnLimits         dnsChurnLimits
 	churnBudget         dnsChurnBudget
 	workBudget          dnsChurnBudget
+	reclaim             *dnsReclaimIndex // nil until an admission needs it
+	reclaimRest         int              // plans which must leave the index alone
+	reclaimPlans        uint64
+	reclaimOff          bool // an audit found the index wrong
 	workScale           uint32
 	workMaxItems        uint64
 	lastClock           time.Time
@@ -611,6 +616,8 @@ type dnsOwnershipManager struct {
 	publishedHighWater6 atomic.Uint32
 	publishedEvictions  atomic.Uint64
 	publishedVersion    atomic.Uint64
+	expiry              expiryBound
+	lateEdges           int // expired edges which the latest tick found and an earlier one skipped
 }
 
 type dnsOwnershipStats struct {
@@ -870,6 +877,7 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 			ttl = m.minTTL
 		}
 		deadline := now.Add(ttl)
+		m.expiry.include(deadline)
 		if old, ok := deadlines[addr]; !ok || old.Before(deadline) {
 			deadlines[addr] = deadline
 		}
@@ -909,6 +917,7 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 			entry.lastObserved = observedAt
 			m.entries[addr] = entry
 		}
+		m.reclaim.refreshed(query, observedAt)
 		m.lastClock = observedAt
 		m.churnBudget.commit(reservation)
 		return dnsAdmissionOutcome{}, nil
@@ -954,6 +963,14 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	}
 	m.workBudget.commit(workReservation)
 
+	// The index answers the common case without copying the graph. Every other
+	// admission, and a regular audit of the index, takes the full plan below.
+	indexed := m.planIndexed(edge, deadlines, now)
+	audit := indexed != nil && m.reclaimPlans%dnsReclaimAuditPeriod == 0
+	if indexed != nil && !audit {
+		return m.commitIndexed(indexed, observedAt)
+	}
+
 	// Expiry, incoming ownership, LRU reclamation, and the final exact-map
 	// replacement are one projected transaction. A later capacity, budget, or
 	// kernel failure therefore leaves every pre-call live and expired edge
@@ -972,6 +989,9 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	}
 
 	evicted, err := selectDNSLRUEvictions(projected, incoming, edge, m.limits, m.policyDomains, m.capacity)
+	if audit {
+		m.reclaim, m.reclaimOff = nil, err != nil || !indexed.matches(projected)
+	}
 	if err != nil {
 		return dnsAdmissionOutcome{}, err
 	}
@@ -1126,6 +1146,15 @@ func (m *dnsOwnershipManager) tryAdmitWithoutPressure(deadlines map[netip.Addr]t
 			return true, 0, err
 		}
 	}
+	m.insertEdges(deadlines, edge, observedAt)
+	m.lastClock = observedAt
+	m.churnBudget.commit(reservation)
+	m.publishStats()
+	return true, uint64(len(toAdd)), nil
+}
+
+// insertEdges adds one admitted response to the graph and its aggregates.
+func (m *dnsOwnershipManager) insertEdges(deadlines map[netip.Addr]time.Time, edge dnsOwnershipKey, observedAt time.Time) {
 	for addr, deadline := range deadlines {
 		entry, physicalExists := m.entries[addr]
 		if !physicalExists {
@@ -1159,6 +1188,7 @@ func (m *dnsOwnershipManager) tryAdmitWithoutPressure(deadlines map[netip.Addr]t
 		entry.owners.putMaxObserved(edge, deadline, observedAt)
 		entry.lastObserved = observedAt
 		m.entries[addr] = entry
+		m.reclaim.inserted(addr, entry.owners.inlineKey, edge, deadline)
 	}
 	if m.physicalIPv4 > uint64(m.highWater4) {
 		m.highWater4 = saturatingDNSCount(m.physicalIPv4)
@@ -1166,10 +1196,6 @@ func (m *dnsOwnershipManager) tryAdmitWithoutPressure(deadlines map[netip.Addr]t
 	if m.physicalIPv6 > uint64(m.highWater6) {
 		m.highWater6 = saturatingDNSCount(m.physicalIPv6)
 	}
-	m.lastClock = observedAt
-	m.churnBudget.commit(reservation)
-	m.publishStats()
-	return true, uint64(len(toAdd)), nil
 }
 
 func checkedAddUint64(value, increment uint64) (uint64, bool) {
@@ -1827,6 +1853,70 @@ func (m *dnsOwnershipManager) reconcileWithChurn(limits dnsAdmissionLimits, chur
 	return nil
 }
 
+// editPolicyDomain records whether domain has a configured rule, for an edit
+// that reconcile would answer by keeping every edge: the limits stay the same,
+// the tracked domains fit, every edge is settled, and no owned query equals
+// domain or lies under it. Otherwise it changes nothing and reports false.
+func (m *dnsOwnershipManager) editPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool {
+	if limits != m.limits || churn != m.churnLimits || m.ownsQueryIn(domain) || m.hasUnsettledEdge(m.now()) {
+		return false
+	}
+	tracked := m.trackedDomains
+	if _, present := m.policyDomains[domain]; configured && !present {
+		tracked++
+	} else if !configured && present {
+		tracked--
+	}
+	if tracked > uint64(limits.maxTrackedDomains) {
+		return false
+	}
+	m.trackedDomains = tracked
+	if configured {
+		m.policyDomains[domain] = struct{}{}
+	} else {
+		delete(m.policyDomains, domain)
+	}
+	return true
+}
+
+// ownsQueryIn reports whether an owned query equals domain or lies under it.
+// An escaped dot inside a label can also match, which only selects the full
+// reconciliation.
+func (m *dnsOwnershipManager) ownsQueryIn(domain string) bool {
+	if domain == "." {
+		return len(m.queryRefs) != 0
+	}
+	if m.queryRefs[domain] != 0 {
+		return true
+	}
+	parent := "." + domain
+	for query := range m.queryRefs {
+		if strings.HasSuffix(query, parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnsettledEdge reports whether an edge has expired or, after a restart, still
+// waits for the attachment's first policy.
+func (m *dnsOwnershipManager) hasUnsettledEdge(now time.Time) bool {
+	unsettled := func(edge dnsOwnershipKey, deadline time.Time) bool {
+		return edge.owner.kind == dnsOwnerProvisional || !deadline.IsZero() && !deadline.After(now)
+	}
+	for _, entry := range m.entries {
+		if unsettled(entry.owners.inlineKey, entry.owners.inlineDeadline) {
+			return true
+		}
+		for edge, state := range entry.owners.overflow {
+			if unsettled(edge, state.deadline) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *dnsOwnershipManager) preflightReconcile(limits dnsAdmissionLimits, policyDomains map[string]struct{}, resolve dnsOwnershipResolver, authoritative bool) error {
 	return m.preflightReconcileWithChurn(limits, m.churnLimits, policyDomains, resolve, authoritative)
 }
@@ -1877,18 +1967,31 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 }
 
 // expire leaves the graph and every reverse index untouched until the
-// exact-map batch succeeds. A tick scans all deadlines but retains only
-// addresses with an expired edge. Permanent and provisional owners survive.
+// exact-map batch succeeds. A scan visits every edge but retains only addresses
+// with an expired one. Permanent and provisional owners survive. A scan that
+// returns early leaves the graph due.
+//
+// Between scans, an admission lowers the bound to each earlier deadline it
+// computes. Code that replaces the graph rebuilds its indexes, which forgets the
+// bound, so a replacement may hold any deadline.
 func (m *dnsOwnershipManager) expire(now time.Time) error {
+	m.lateEdges = 0
+	if !m.expiry.due(now) {
+		return nil
+	}
+	scan := m.expiry.scan(now)
 	var changed []netip.Addr
 	var remove []net.IP
+	if m.reclaim.idle(now) {
+		m.reclaim = nil
+	}
 	for addr, entry := range m.entries {
 		expired := 0
-		if d := entry.owners.inlineDeadline; !d.IsZero() && !d.After(now) {
+		if d := entry.owners.inlineDeadline; d.Before(scan.next) && scan.expired(d) {
 			expired++
 		}
 		for _, state := range entry.owners.overflow {
-			if !state.deadline.IsZero() && !state.deadline.After(now) {
+			if state.deadline.Before(scan.next) && scan.expired(state.deadline) {
 				expired++
 			}
 		}
@@ -1900,7 +2003,9 @@ func (m *dnsOwnershipManager) expire(now time.Time) error {
 			remove = append(remove, net.IP(addr.AsSlice()))
 		}
 	}
+	m.lateEdges = scan.late
 	if len(changed) == 0 {
+		m.expiry = scan.bound()
 		return nil
 	}
 	if len(remove) != 0 {
@@ -1914,6 +2019,9 @@ func (m *dnsOwnershipManager) expire(now time.Time) error {
 			m.rebuildOwnershipIndexes()
 			return nil
 		}
+	}
+	if len(changed) > dnsReclaimMaxExpired {
+		m.reclaim = nil
 	}
 	for _, addr := range changed {
 		entry := m.entries[addr]
@@ -1947,6 +2055,7 @@ func (m *dnsOwnershipManager) expire(now time.Time) error {
 		}
 	}
 	m.publishStats()
+	m.expiry = scan.bound()
 	return nil
 }
 
@@ -1966,12 +2075,14 @@ func (m *dnsOwnershipManager) releaseEdge(addr netip.Addr, edge dnsOwnershipKey)
 	} else {
 		m.ownerIPRefs[edge.owner] = refs
 	}
+	m.reclaim.released(addr, edge, refs.count(addr) != 0)
 }
 
 func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {
 	m.normalIPv4, m.normalIPv6, m.physicalIPv4, m.physicalIPv6, m.edgeCount = 0, 0, 0, 0, 0
 	m.queryRefs = make(map[string]uint64)
 	m.ownerIPRefs = make(map[dnsPolicyOwner]dnsOwnerIPRefSet)
+	m.expiry = expiryBound{}
 	var physical4, physical6 uint64
 	for addr, entry := range m.entries {
 		if addr.Is4() {
@@ -2009,6 +2120,7 @@ func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {
 	if physical6 > uint64(m.highWater6) {
 		m.highWater6 = saturatingDNSCount(physical6)
 	}
+	m.reclaim = nil
 	m.publishStats()
 }
 

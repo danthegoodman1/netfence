@@ -37,7 +37,7 @@ type protectedRegistryEntrySnapshot struct {
 }
 
 func snapshotProtectedRegistry(reg *ttlRegistry) map[ttlKey]protectedRegistryEntrySnapshot {
-	reg.mu.Lock()
+	reg.mu.lockKeepingBound()
 	defer reg.mu.Unlock()
 	out := make(map[ttlKey]protectedRegistryEntrySnapshot, len(reg.entries))
 	for key, entry := range reg.entries {

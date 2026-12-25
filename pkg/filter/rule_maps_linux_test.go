@@ -51,7 +51,10 @@ func TestMappedCIDRBulkAndIncrementalUseSameKernelKey(t *testing.T) {
 	keys, err := canonicalProtectedRuleKeys([]*net.IPNet{v6}, nil)
 	require.NoError(t, err)
 	b := bpfProtectedRuleBackend{allowedIPv4: maps.allowed4, allowedIPv6: maps.allowed6}
-	require.NoError(t, b.put(keys[0]))
+	require.Len(t, keys, 1)
+	for key := range keys {
+		require.NoError(t, b.put(key))
+	}
 	require.NoError(t, c.RemoveAllowedIP(v6))
 	require.ErrorIs(t, maps.allowed6.Lookup(ipv6CIDRToKey(v6), &value), ebpf.ErrKeyNotExist)
 }

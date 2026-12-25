@@ -203,6 +203,16 @@ attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
 canonicalized and de-duplicated in first-seen order, and are limited to eight
 unique servers. An empty list selects the global fallback.
 
+The daemon sends each upstream query with its own random ID and accepts a reply
+only if it is a response that repeats that ID and the question. Over UDP it drops
+any other packet and keeps waiting. Over TCP such a reply is a transport failure.
+
+Some servers leave the question out of a reply that turns a query away. If such a
+UDP reply has the right ID, the daemon ignores its contents but ends the wait.
+`FORMERR`, `SERVFAIL`, `NOTIMP`, and `REFUSED` count as a transport failure, and
+truncation starts the TCP retry. A server that leaves the question out of any
+other reply counts as silent.
+
 Resolver resources are bounded independently of DNS map ownership:
 
 ```yaml
@@ -237,6 +247,9 @@ successfully answered policy-allowed queries (including NXDOMAIN),
 `dns_queries_blocked` counts policy `REFUSED` responses, and
 `dns_queries_errors` counts resolver, proxy, filter-admission, response-write,
 and other error paths. A processed query increments exactly one bucket.
+Each attachment logs its first five failures of a kind in 30 seconds, then one
+line with the count of the rest; to log every failure, set `log_level: debug`
+or `NETFENCE_LOG_LEVEL=debug` and restart the daemon.
 
 Every address-bearing response in a filtering DNS mode is admitted to the
 attachment's exact IPv4/IPv6 HASH tier as one transaction before any A/AAAA
@@ -273,6 +286,15 @@ protects its physical key until authoritative reconciliation, but unrelated
 normal DNS metadata sharing that key may still be reclaimed. Authoritative
 control-plane/system allows and every deny remain in separate LPM tiers and
 are never candidates for DNS reclamation.
+
+A full reclamation plan scans the whole ownership graph. An attachment which
+meets its tracked-domain or per-policy-domain limit also keeps an index of the
+next hosts to evict, and finds the same victims from it without the scan. The
+full plan still decides when the edge or family limit binds, restored keys
+remain, or more than 256 edges have expired. It also checks one indexed plan in
+1,024; a different answer switches that attachment to full plans for good and
+logs an error. The index takes up to 2.5 MB at the default ceilings, and an
+expiry pass frees it a minute after the last indexed plan.
 
 The rolling per-attachment churn budget charges one unit for a new physical
 exact key and one for each live physical DNS key evicted; a full old-to-new
@@ -604,14 +626,22 @@ Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative
   reconciliation. On each control-plane connection the daemon sends the
   `SyncRequest` first, then a complete `Subscribed` declaration for each
-  restored attachment still needing reconciliation. The sender keeps up to
-  32 restore declarations outstanding and resumes as replies or timeouts
-  free slots. Ordinary event queue pressure cannot discard these declarations.
-  The response timer starts after the stream accepts the send. Reply with a fresh
+  restored attachment still needing reconciliation. The sender has 32 slots for
+  restore declarations. A reply frees its slot, and so does
+  `subscribe_ack_timeout` (5s when set to 0), so a silent control plane receives
+  at most 32 declarations per timeout. Ordinary event queue pressure cannot
+  discard these declarations. The response timer starts after the stream accepts
+  the send. The daemon declares each attachment once per connection, and an ack
+  that arrives after the timeout still applies on that connection unless a policy
+  command from either API was running at the declaration or arrived after it.
+  Compose each ack from current policy when you send it, and send any later
+  change as a command. TTLs count from the ack's arrival. Reply with a fresh
   `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
-  desired state. The daemon applies a delta (unchanged CIDRs are never
-  removed), and clears the restore marker only after the entire ack applies.
+  desired state. The daemon applies a delta (unchanged CIDRs are never removed),
+  and clears the restore marker only after the entire ack applies.
   A timeout, disconnect, or validation failure leaves enforcement unchanged.
+  A disconnect or failed ack ends the attempt, and the next connection declares
+  the attachment again.
   A filter/map/DNS/store apply failure can leave a partial delta, but the
   reconcile does not use a wholesale map clear or remove/re-add unchanged
   survivors; the restore marker remains set and the daemon retries after a
@@ -706,14 +736,15 @@ cgroup attachments.
 - A valid initial policy that reaches a protected-map/store failure is the deliberate committed-error exception: the daemon retains the attachment in durable `BLOCK_ALL` instead of destructively rolling it back. With a bounded timeout, `Attach` returns an error containing the retained attachment ID; the caller can discover that ID by matching the target in `List`, and the control plane must recover it with a complete `BulkUpdate`.
 - With `subscribe_ack_timeout: 0`, a new `Attach` returns after queuing
   `Subscribed`; a later ack is still validated and applied. This zero value
-  does not disable restored-attachment reconciliation: restore attempts wait
-  up to 5s in the background and retry on a later connection if needed. If
-  that later ack hits protected pressure, the already-returned attachment is
-  retained in `BLOCK_ALL`; `SubscribedAck` emits neither `CommandResult` nor
-  error `Unsubscribed`, and the daemon does not automatically re-drive the
-  declaration before restart. Detect `policy_degraded` plus its reason,
-  occupancy/capacity, and `map_full_drops` in `Heartbeat`, then send a complete
-  `BulkUpdate` with `command_id` to obtain an explicit recovery result.
+  does not disable restored-attachment reconciliation, which runs in the
+  background and accepts a late ack unless a policy command was running at the
+  declaration or arrived after it. If a new attachment's later ack hits
+  protected pressure, that attachment is retained in `BLOCK_ALL`;
+  `SubscribedAck` emits neither `CommandResult` nor error `Unsubscribed`, and
+  the daemon does not automatically re-drive the declaration before restart.
+  Detect `policy_degraded` plus its reason, occupancy/capacity, and
+  `map_full_drops` in `Heartbeat`, then send a complete `BulkUpdate` with
+  `command_id` to obtain an explicit recovery result.
 - Daemon watches for target removal and sends `Unsubscribed` automatically
 
 **RPC:**
@@ -804,7 +835,8 @@ registry, fail-closed recovery path, and policy owner. There is deliberately no
 local-versus-control-plane ownership arbitration: conflicting operations on an
 individual policy list take effect in their committed order, regardless of
 source. In particular, a later complete control-plane `BulkUpdate` or
-`SubscribedAck` can replace local state.
+`SubscribedAck` can replace local state. An overdue restore ack yields to any
+policy command that was running at its declaration or arrived after it.
 
 `GetRules`/`netfenced rules` returns a coherent, deterministic userspace
 registry snapshot. Each CIDR reports allow/deny list, local-or-control-plane
@@ -883,7 +915,7 @@ idempotently:
 
 ### Rule lifetimes (TTLs)
 
-- CIDR entries (`AllowCIDR`/`DenyCIDR` commands, and the CIDR lists in `SubscribedAck`/`BulkUpdate`) carry an optional TTL. TTL'd rules are removed by a daemon janitor once they expire (scan interval `ttl_janitor_interval`, default 1s); rules without a TTL are permanent.
+- CIDR entries (`AllowCIDR`/`DenyCIDR` commands, and the CIDR lists in `SubscribedAck`/`BulkUpdate`) carry an optional TTL. TTL'd rules are removed by a daemon janitor once they expire (check interval `ttl_janitor_interval`, default 1s); rules without a TTL are permanent.
 - Incremental `AllowCIDR`/`DenyCIDR` re-adds extend a CIDR to the later deadline — they never shorten one — and an incremental re-add without a TTL makes it permanent. In contrast, the complete state in `SubscribedAck`/`BulkUpdate` replaces each control-plane lifetime exactly, so authoritative reconciliation can shorten a TTL or change permanent to finite without removing/re-adding the live map entry. Use `RemoveCIDR` to drop an incremental rule early.
 - DNS-resolved IPs enter only the exact tier with the record TTL floored by `dns.min_filter_ttl` (default 60s; zero/unset means the default, not "no floor"). An upstream TTL of zero therefore lives for the floor; an omitted PROXY TTL is explicitly defaulted to 300s before the floor is applied. A permanent or longer-lived CIDR rule covering the same address remains independently installed in the protected LPM tier when exact DNS ownership expires.
 - Authoritative/system allow CIDRs and deny CIDRs remain in four protected, non-evictable LPM maps sized by `filter.max_rule_entries` per attachment (default 4096 each); see “Protected CIDR capacity and fail-closed recovery” above. DNS-derived host addresses use separate exact-match HASH maps sized by `filter.max_dns_rule_entries` (default 4096 per IP family), so they cannot consume or evict authoritative or deny capacity. Complete DNS-response admission validates/canonicalizes every address and preflights physical and logical capacity before mutation. A DNS exact-map kernel error restores its exact pre-call snapshot; if that rollback cannot be proven, the resolver suppresses the answer and quarantines the attachment in durable IP `BLOCK_ALL`. Restart the daemon to inventory the physical keys and replay a complete policy. The current process rejects further mutations on that attachment. After restart, the persisted reason prevents incremental activation until replay succeeds.
