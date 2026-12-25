@@ -363,7 +363,9 @@ asking again. Zero or unset means the daemon asks for every lookup.
 - **Probes:** While it holds a reusable decision, the daemon sends about one
   `StreamProbe` a second and waits for each answer. Answer with a `StreamProbeAck`
   that repeats the `id`, on the same stream and after every command due to the
-  daemon. Without answers, each question buys at most 10 seconds of reuse.
+  daemon. If one node of your control plane can lose touch with policy changes,
+  that node should withhold its answers. Without answers, each question buys at
+  most 10 seconds of reuse.
 - **Long outages:** `outage_ttl_seconds` replaces those 10 seconds for one
   decision, up to 120 seconds. The control plane cannot revoke the decision during
   an outage, so grant only what is safe that long. The decision still ends with

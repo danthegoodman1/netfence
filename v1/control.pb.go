@@ -1438,7 +1438,8 @@ func (x *StreamProbe) GetId() uint64 {
 
 // StreamProbeAck answers a StreamProbe with its id. Send it on the same stream,
 // after every command that is due to the daemon. It tells the daemon that no
-// revocation from before the probe is still on its way.
+// revocation from before the probe is still on its way, so withhold it while the
+// answering node cannot learn of revocations.
 type StreamProbeAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`

@@ -318,7 +318,8 @@ message StreamProbe { uint64 id = 1; }
 
 // StreamProbeAck answers a StreamProbe with its id. Send it on the same stream,
 // after every command that is due to the daemon. It tells the daemon that no
-// revocation from before the probe is still on its way.
+// revocation from before the probe is still on its way, so withhold it while the
+// answering node cannot learn of revocations.
 message StreamProbeAck { uint64 id = 1; }
 
 // SubscribedAck acknowledges a Subscribed event and provides complete,
