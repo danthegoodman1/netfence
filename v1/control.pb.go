@@ -1586,7 +1586,9 @@ type DnsConfig struct {
 	// them in first-seen order and accepts at most 8 unique servers. Empty uses
 	// the daemon-global dns.upstream fallback. Resolution tries each server in
 	// order; a truncated UDP reply is retried over TCP against that same server
-	// before failover continues.
+	// before failover continues. If the daemon sets dns.failover_after, any listed
+	// server may supply the answer, so list only servers that serve the same names
+	// and apply the same filtering.
 	UpstreamServers []string `protobuf:"bytes,4,rep,name=upstream_servers,json=upstreamServers,proto3" json:"upstream_servers,omitempty"`
 	// Per-attachment logical DNS exact-tier ceiling for each IP family. It may
 	// not exceed either the daemon's dns.max_ips_per_family ceiling or the

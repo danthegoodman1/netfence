@@ -89,7 +89,8 @@ type DNSServer struct {
 	resources       dnsResources
 	globalResources dnsResources
 	queryTimeout    time.Duration
-	resends         *dnsResendBudget
+	resends         []*dnsResendBudget // by upstream position
+	failoverAfter   time.Duration
 
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
@@ -138,11 +139,14 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		queries:     make(chan struct{}, defaultPositive(resourceConfig.MaxConcurrentQueries, 128)),
 		connections: make(chan struct{}, defaultPositive(resourceConfig.MaxTCPConnections, 32)),
 	}
-	server.resends = newDNSResendBudget(server.resources.queries)
+	for range maxDNSUpstreams {
+		server.resends = append(server.resends, newDNSResendBudget(server.resources.queries))
+	}
 	server.queryTimeout = resourceConfig.QueryTimeout
 	if server.queryTimeout <= 0 {
 		server.queryTimeout = dnsExchangeTimeout
 	}
+	server.failoverAfter = resourceConfig.FailoverAfter
 	return server
 }
 
@@ -917,7 +921,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams, s.resends)
+	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams, s.resends, s.failoverAfter)
 	if err != nil {
 		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
@@ -1126,47 +1130,65 @@ func servFailResponse(req *dns.Msg) *dns.Msg {
 	return resp
 }
 
-// exchangeUpstreams performs deterministic ordered failover. Each upstream is
-// tried over UDP first; a truncated response is retried against that same
-// upstream over TCP. A failed TCP retry never leaks the truncated UDP answer.
-func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string, resends *dnsResendBudget) (*dns.Msg, error) {
+// exchangeUpstreams asks upstreams in order, moving on when one fails. If
+// failoverAfter is positive, it also asks the next upstream after that much
+// silence and leaves the silent exchange running. The first NOERROR or NXDOMAIN
+// to arrive then wins; any other reply waits until every earlier upstream fails.
+func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string, resends []*dnsResendBudget, failoverAfter time.Duration) (*dns.Msg, error) {
 	if len(upstreams) == 0 {
 		return nil, fmt.Errorf("no DNS upstreams configured")
 	}
-	var errs []error
-	for _, upstream := range upstreams {
-		if err := ctx.Err(); err != nil {
-			return nil, errors.Join(append(errs, err)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(upstreams) == 1 {
+		return exchangeUpstream(ctx, req, upstreams[0], resends[0])
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Failure and silence can both start the later upstreams; they run once.
+	later := sync.OnceValues(func() (*dns.Msg, error) {
+		resp, err := exchangeUpstreams(ctx, req, upstreams[1:], resends[1:], failoverAfter)
+		if err == nil && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
+			cancel()
 		}
-		resp, err := exchangeUDP(ctx, req, upstream, resends)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s UDP: %w", upstream, err))
-			continue
-		}
-		if !resp.Truncated {
-			if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
-				errs = append(errs, fmt.Errorf("%s UDP returned %s", upstream, dns.RcodeToString[resp.Rcode]))
-				continue
-			}
-			return resp, nil
-		}
-		tcpClient := &dns.Client{Net: "tcp", Timeout: dnsExchangeTimeout}
-		resp, err = exchangeDNSContext(ctx, tcpClient, req.Copy(), upstream)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s TCP retry after truncated UDP: %w", upstream, err))
-			continue
-		}
-		if resp.Truncated {
-			errs = append(errs, fmt.Errorf("%s TCP response was truncated", upstream))
-			continue
-		}
-		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
-			errs = append(errs, fmt.Errorf("%s TCP returned %s", upstream, dns.RcodeToString[resp.Rcode]))
-			continue
-		}
+		return resp, err
+	})
+	if failoverAfter > 0 {
+		defer time.AfterFunc(failoverAfter, func() { _, _ = later() }).Stop()
+	}
+	resp, err := exchangeUpstream(ctx, req, upstreams[0], resends[0])
+	if err == nil {
 		return resp, nil
 	}
-	return nil, errors.Join(errs...)
+	laterResp, laterErr := later()
+	if laterErr != nil {
+		return nil, errors.Join(err, laterErr)
+	}
+	return laterResp, nil
+}
+
+// exchangeUpstream tries one upstream over UDP first, with lost queries resent;
+// a truncated response is retried over TCP. A failed TCP retry never leaks the
+// truncated UDP answer.
+func exchangeUpstream(ctx context.Context, req *dns.Msg, upstream string, resends *dnsResendBudget) (*dns.Msg, error) {
+	network := "UDP"
+	resp, err := exchangeUDP(ctx, req, upstream, resends)
+	if err == nil && resp.Truncated {
+		network = "TCP retry after truncated UDP"
+		tcpClient := &dns.Client{Net: "tcp", Timeout: dnsExchangeTimeout}
+		resp, err = exchangeDNSContext(ctx, tcpClient, req.Copy(), upstream)
+		if err == nil && resp.Truncated {
+			err = fmt.Errorf("response was truncated")
+		}
+	}
+	if err == nil && (resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused) {
+		err = fmt.Errorf("returned %s", dns.RcodeToString[resp.Rcode])
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", upstream, network, err)
+	}
+	return resp, nil
 }
 
 // exchangeDNSContext augments miekg/dns's deadline support with immediate

@@ -26,6 +26,14 @@ func TestValidateIndependentDNSExactMapCapacity(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsNegativeDNSFailoverAfter(t *testing.T) {
+	cfg := validBase()
+	cfg.DNS.FailoverAfter = -time.Second
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "dns.failover_after") {
+		t.Fatalf("negative failover delay should name its knob, got %v", err)
+	}
+}
+
 func TestValidateDNSOwnershipLimitRelationships(t *testing.T) {
 	tests := []struct {
 		name   string

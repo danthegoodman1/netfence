@@ -205,12 +205,27 @@ never past the query deadline. A resend counts only if it brings `NOERROR` or
 or ask the next upstream. If `dns.query_timeout` exceeds five seconds, five
 seconds of silence is a transport failure.
 
-Each attachment has a small resend budget: one resend for every 32
+Each attachment has a small resend budget per upstream: one resend for every 32
 `max_concurrent_queries`. Useful resends refill it, as do runs of eight answers
 that each arrive within 250 ms. Once an upstream falls silent or becomes
 overloaded, the budget runs out and it receives almost no duplicates. If waiting
 queries then fill every slot and no answers arrive, one resend per 250 ms still
 checks whether the upstream has recovered.
+
+`dns.failover_after` is off by default: a later upstream sees a query only after
+an earlier one fails. Set it to a duration such as `1s` to also ask the next
+upstream after that much silence. The silent upstream may still answer. The first
+`NOERROR` or `NXDOMAIN` to arrive wins, whichever upstream sent it; any other
+reply counts only after every earlier upstream has failed.
+
+Turning it on states that every configured upstream serves the same names and
+applies the same filtering, because any of them may win. If one upstream blocks
+names by dropping or delaying queries, the next one answers them and Netfence
+admits the addresses. Load also grows with the number of silent upstreams. At
+`1s` with every upstream silent, a lone query sends 10 datagrams across two
+upstreams and 21 across eight, instead of 5. With 128 held queries that advertise
+the largest EDNS size, sockets grow from about 130 to 260 and 650, and heap from
+8.5 MiB to 17 and 43 MiB.
 
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
@@ -226,6 +241,7 @@ dns:
   max_tcp_connections: 32            # per attachment, including idle connections
   max_global_tcp_connections: 1024
   query_timeout: 5s                  # shared across proxy and upstream attempts
+  failover_after: 0s                 # off; silence before the next upstream is also asked
 ```
 
 Zero/unset selects these defaults. Admission never waits for capacity: overload
