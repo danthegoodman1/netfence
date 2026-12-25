@@ -1014,7 +1014,7 @@ func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
 // and winning owner are revalidated; the entire response address set is one
 // exact-tier transaction; and writeUnderLease ends the lease. ReplaceRules
 // therefore cannot remove an admission before the client socket takes the
-// answer, unless that takes longer than the lease write limit.
+// answer, unless a client of this attachment has stalled.
 func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {
 	records, err := dnsAdmissionRecords(resp)
 	if err != nil {
