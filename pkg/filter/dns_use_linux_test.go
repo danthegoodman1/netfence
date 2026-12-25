@@ -104,6 +104,11 @@ func TestTCProgramRecordsDNSUse(t *testing.T) {
 			require.Zero(t, send(busy, 0))
 			requireDNSUse(t, &f.ruleMapCore, busy, true, "a CIDR rule allows it too")
 
+			backdateDNSUse(t, &f.ruleMapCore)
+			require.NoError(t, f.ReplaceDNSAllowedIPs([]net.IP{quiet.AsSlice()}, []net.IP{blocked.AsSlice()}))
+			requireDNSUse(t, &f.ruleMapCore, blocked, true, "it was added just now")
+			require.NoError(t, f.ReplaceDNSAllowedIPs([]net.IP{blocked.AsSlice()}, []net.IP{quiet.AsSlice()}))
+
 			// Only a rule change which leaves the allowlist mode ends the record.
 			backdateDNSUse(t, &f.ruleMapCore)
 			require.NoError(t, f.ReplaceProtectedRules([]*net.IPNet{cidr}, nil, ModeAllowlist))
@@ -131,6 +136,7 @@ func TestTCProgramRecordsDNSUseOnceASecond(t *testing.T) {
 	f.syncRuleMaps()
 	require.NoError(t, f.SetMode(ModeAllowlist))
 	require.NoError(t, f.AddDNSAllowedIPs([]net.IP{{198, 51, 100, 7}}))
+	f.recordingSince = 1
 	packet := resolverTestPacket(false, 17, 443)
 	copy(packet[30:34], []byte{198, 51, 100, 7})
 	for _, test := range []struct {
