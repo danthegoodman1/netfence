@@ -635,7 +635,8 @@ func (r *ttlRegistry) hasExpiredRemovableAllow(now time.Time) bool {
 	if !r.mu.expiry.due(now) {
 		return false
 	}
-	scan := r.mu.expiry.scan(now, expiryRescanInterval)
+	bound := r.mu.expiry // a copy, so the sweep still knows the last skipped tick
+	scan := bound.scan(now)
 	work := false
 	for key, entry := range r.entries {
 		if entry.cp == cpNone && !entry.system || entry.cp == cpFinite && entry.deadline.Before(scan.next) && scan.expired(entry.deadline) {
@@ -683,7 +684,7 @@ func (r *ttlRegistry) expire(f filter.Filter, now time.Time) []sweptEntry {
 		return nil
 	}
 
-	scan := r.mu.expiry.scan(now, expiryRescanInterval)
+	scan := r.mu.expiry.scan(now)
 	retry := false
 	var swept []sweptEntry
 	for key, entry := range r.entries {

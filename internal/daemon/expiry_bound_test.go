@@ -163,8 +163,8 @@ func TestCIDRExpiryBoundMatchesFullScan(t *testing.T) {
 }
 
 // Small limits keep admissions moving between the refresh, fast and reclaiming
-// paths while policy, clock and filter failures change underneath them. Half the
-// TTLs are below the floor that keeps new deadlines behind the bound.
+// paths while policy, clock and filter failures change underneath them. Every
+// deadline falls before the next rescan, so each admission must lower the bound.
 func TestDNSExpiryBoundMatchesFullScan(t *testing.T) {
 	type edgeState struct{ deadline, observed time.Time }
 	snapshot := func(m *dnsOwnershipManager) map[netip.Addr]map[dnsOwnershipKey]edgeState {
@@ -305,42 +305,66 @@ func TestIdleJanitorTicksVisitNoEntriesUntilRescan(t *testing.T) {
 		entry.owners.inlineDeadline = clock.Now()
 		manager.entries[addr] = entry
 	}
-	for elapsed := time.Second; elapsed < expiryRescanInterval; elapsed += time.Second {
+	rescan := clock.Now().Add(expiryRescanInterval)
+	for range int(expiryRescanInterval * 3 / 4 / time.Second) {
 		clock.Advance(time.Second)
 		server.sweepExpiredTTLs(clock.Now())
 	}
 	assert.Zero(t, visits(), "ticks before the bound must visit no entries")
 	assert.Empty(t, logs.String())
 
-	clock.Advance(time.Second)
+	clock.Advance(rescan.Sub(clock.Now()))
 	server.sweepExpiredTTLs(clock.Now())
 	assert.Equal(t, 3*n, visits(), "the rescan must visit every entry")
 	assert.Equal(t, 2*n, strings.Count(logs.String(), "CIDR outlived its TTL"))
 	assert.Contains(t, logs.String(), `"edges":64,"message":"DNS allows outlived their TTL`)
 }
 
-// Attachments filled together must not all rescan on the same tick, in the first
-// round of rescans or in later ones.
+// After a failed pass and a backward clock step, a new deadline can precede the
+// last skipped tick. Closing it is on time and must raise no report.
+func TestFailedScanForgetsLastTick(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	bound := expiryBound{next: now.Add(time.Second), seen: now}
+	bound.scan(now.Add(time.Second)) // a failed pass drops this scan
+	deadline := now.Add(-time.Second)
+	bound.include(deadline)
+	require.True(t, bound.due(now.Add(2*time.Second)))
+	scan := bound.scan(now.Add(2 * time.Second))
+	require.True(t, scan.expired(deadline))
+	require.Zero(t, scan.late)
+}
+
+// Attachments filled together must not all rescan on the same tick. A pause of the
+// daemon makes them all due at once, and later rescans must spread out again.
 func TestExpiryRescansSpreadOverTicks(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	bounds := make([]expiryBound, 1000)
-	for tick := 0; tick < 200; tick++ {
+	tick := func() int {
 		scans := 0
 		for i := range bounds {
 			if bounds[i].due(now) {
-				scan := bounds[i].scan(now, expiryRescanInterval)
+				scan := bounds[i].scan(now)
 				bounds[i] = scan.bound()
 				scans++
 			}
 		}
-		if tick > 0 {
-			assert.Less(t, scans, 100, "tick %d", tick)
-		}
 		now = now.Add(time.Second)
+		return scans
+	}
+	require.Len(t, bounds, tick())
+	for range 200 {
+		require.Less(t, tick(), 100)
+	}
+	now = now.Add(expiryRescanInterval)
+	require.Len(t, bounds, tick())
+	for range 240 {
+		tick()
+	}
+	for range 200 {
+		require.Less(t, tick(), 200)
 	}
 }
 
-// A tick exactly on the earliest deadline must scan.
 func TestExpiryBoundIncludesItsDeadline(t *testing.T) {
 	ff := &fakeFilter{}
 	reg := newTTLRegistry()
@@ -402,21 +426,44 @@ func TestDNSGraphReplacementForgetsExpiryBound(t *testing.T) {
 	assert.Empty(t, open)
 }
 
-// Query goroutines may read the manager's clock without its mutation lane. The
-// race detector covers the first half. An admission holds the lane, so it alone
-// forgets the bound when the clock steps back.
+// An admission may write a deadline that falls before the next rescan.
+func TestShortDNSDeadlineClosesOnTime(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	ff := &fakeFilter{}
+	m, err := newDNSOwnershipManager(ff, dnsAdmissionLimits{4096, 64, 4096, 64, 4096}, time.Second, func() time.Time { return now })
+	require.NoError(t, err)
+	admit := func(ip string, ttl time.Duration) {
+		require.NoError(t, m.admit(dnsAdmissionRequest{
+			queryDomain: ip, owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: "example"},
+			records: []dnsAdmissionRecord{{ip: net.ParseIP(ip), ttl: ttl}},
+		}))
+	}
+	require.NoError(t, m.expire(now))
+	m.expiry.next = now.Add(expiryRescanInterval)
+	admit("192.0.2.1", time.Hour)
+	require.Equal(t, now.Add(expiryRescanInterval), m.expiry.next)
+
+	const ttl = expiryRescanInterval / 3
+	admit("192.0.2.2", ttl)
+	now = now.Add(ttl - 1)
+	require.NoError(t, m.expire(now))
+	require.Len(t, m.entries, 2)
+	now = now.Add(1)
+	require.NoError(t, m.expire(now))
+	require.Len(t, m.entries, 1)
+	require.Zero(t, m.lateEdges)
+	open, _ := ff.dnsSnapshot()
+	assert.Equal(t, []string{"192.0.2.1"}, open)
+}
+
+// Query goroutines may read the manager's clock without its mutation lane, so a
+// read must leave the bound alone. The race detector covers the first half.
 func TestDNSClockReadsLeaveExpiryBoundAlone(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(1700000000)
-	m, err := newDNSOwnershipManager(&fakeFilter{}, dnsAdmissionLimits{4096, 64, 4096, 64, 4096}, time.Minute,
+	m, err := newDNSOwnershipManager(&fakeFilter{}, dnsAdmissionLimits{4096, 64, 4096, 64, 4096}, time.Second,
 		func() time.Time { return time.Unix(clock.Load(), 0) })
 	require.NoError(t, err)
-	admit := func() {
-		require.NoError(t, m.admit(dnsAdmissionRequest{
-			queryDomain: "a.example", owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: "a.example"},
-			records: []dnsAdmissionRecord{{ip: net.ParseIP("192.0.2.1"), ttl: time.Hour}},
-		}))
-	}
 
 	stop, reader := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -430,18 +477,19 @@ func TestDNSClockReadsLeaveExpiryBoundAlone(t *testing.T) {
 			}
 		}
 	}()
-	for i := 0; i < 200; i++ {
-		admit()
+	for i := range 200 {
+		require.NoError(t, m.admit(dnsAdmissionRequest{
+			queryDomain: "a.example", owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: "a.example"},
+			records: []dnsAdmissionRecord{{ip: net.ParseIP("192.0.2.1"), ttl: time.Duration(i%60) * time.Second}},
+		}))
 		require.NoError(t, m.expire(time.Unix(clock.Add(1), 0)))
 	}
 	close(stop)
 	<-reader
 
 	bound := m.expiry
-	require.False(t, bound.next.IsZero())
+	require.False(t, bound.seen.IsZero())
 	clock.Add(-10)
 	m.now()
 	require.Equal(t, bound, m.expiry)
-	admit()
-	require.Zero(t, m.expiry)
 }
