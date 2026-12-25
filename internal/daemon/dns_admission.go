@@ -133,8 +133,9 @@ func (s *DNSServer) releaseQuery(held time.Duration) {
 		s.passSlotLocked()
 		return
 	}
-	// An answer this slow comes too late for whoever waited for it, so the slot
-	// goes to the next arrival.
+	// Slow answers come too late for most waiters, so the slot goes to the next
+	// arrival. That answers more queries under sustained overload, although
+	// waiters can expire while slots stand free.
 	if dnsSlotsExhausted(s.resources.queries) {
 		s.waiters.slowUntil = time.Now().Add(s.maxQueryWait())
 	}

@@ -222,8 +222,10 @@ Zero/unset selects these defaults.
 The waiting room absorbs query bursts. A query that finds every active slot of
 its attachment busy waits up to 500 ms for one, or half of `query_timeout` if
 that is shorter. A freed slot goes to the newest waiter, whose client is the
-likeliest to still want the answer. Only plain queries wait: one question and at
-most an OPT record with eight options.
+likeliest to still want the answer. The slot of a query slower than that limit
+goes to the next arrival instead, so waiters can expire while slots stand free.
+Only plain queries wait: one question and at most an OPT record with eight
+options.
 
 The room closes when waiting stops helping, and Netfence then rejects excess
 queries at once:
@@ -241,8 +243,8 @@ rejections, and debug logs name the reason. Shutdown and detach cancel active
 and waiting queries and release connection slots. Client socket writes retain
 their separate five-second bound.
 
-A full default waiting room holds about 6 MB per attachment and 45 MB across the
-daemon. The kernel holds a burst until Netfence reads it, so each attachment's
+A full default waiting room holds about 5.3 MB per attachment and 42 MB across
+the daemon. The kernel holds a burst until Netfence reads it, so each attachment's
 UDP listener also requests a receive buffer of 400 bytes per active slot and
 waiting place, up to 1 MiB. Linux doubles the request: at the defaults, unread
 packets can take 0.9 MB of kernel memory per attachment, or 0.9 GB across 1,000
