@@ -59,6 +59,11 @@ type DNSServer struct {
 	sink            DNSFilterSink
 	proxyFunc       DnsProxyFunc
 
+	// onFirstRefusal, if set before Serve, runs once: when policy first refuses
+	// a query. It must not block.
+	onFirstRefusal func()
+	firstRefusal   sync.Once
+
 	mu             sync.RWMutex
 	mode           apiv1.DnsMode
 	allowedDomains map[string]bool // domain -> includeSubdomains
@@ -910,6 +915,9 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 	}
 
 	if !shouldResolve {
+		if s.onFirstRefusal != nil {
+			s.firstRefusal.Do(s.onFirstRefusal)
+		}
 		s.logger.Debug().Str("domain", domain).Msg("DNS query blocked")
 		s.writeIfCurrent(w, req, refusedResponse(req), snapshot, dnsOutcomeBlocked)
 		return

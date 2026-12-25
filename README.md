@@ -609,6 +609,11 @@ Notes on re-adopted state:
   reconcile does not use a wholesale map clear or remove/re-add unchanged
   survivors; the restore marker remains set and the daemon retries after a
   later connection.
+- The daemon declares restored attachments in random order, except that every
+  other declaration goes to the attachment that has waited longest since its
+  resolver first refused a query. The daemon gives up to 32 such turns after each
+  start, and each attachment gets at most one. Workloads waiting for DNS get
+  their policy early, and no attachment moves back more than 32 places.
 - Rule TTL deadlines themselves are not persisted. Re-adopted rules are
   provisionally treated as permanent until the fresh `SubscribedAck` lands;
   that authoritative ack replaces their lifetimes exactly, including

@@ -431,10 +431,10 @@ func (c *ControlPlaneClient) sendLoop(ctx context.Context, stream grpc.BidiStrea
 
 	// Required declarations never compete for space in the lossy event
 	// queue. A full window disables only the restore arm of the select.
-	candidates := c.server.restoreCandidates()
+	restores := c.server.newRestoreQueue()
 	window := make(chan struct{}, maxPendingRestores)
 	for {
-		if len(candidates) == 0 {
+		if restores.empty() {
 			window = nil
 		}
 		var outbound outboundEvent
@@ -442,9 +442,7 @@ func (c *ControlPlaneClient) sendLoop(ctx context.Context, stream grpc.BidiStrea
 		case <-ctx.Done():
 			return
 		case window <- struct{}{}:
-			candidate := candidates[0]
-			candidates = candidates[1:]
-			pending := c.registerRestore(ctx, epoch, candidate, window)
+			pending := c.registerRestore(ctx, epoch, restores.next(), window)
 			if pending == nil {
 				<-window
 				continue
@@ -467,6 +465,7 @@ func (c *ControlPlaneClient) sendLoop(ctx context.Context, stream grpc.BidiStrea
 			return
 		}
 		if outbound.pending != nil && outbound.pending.purpose == subscriptionPurposeRestore {
+			restores.declared()
 			c.armRestoreTimeout(outbound.pending)
 		}
 	}
