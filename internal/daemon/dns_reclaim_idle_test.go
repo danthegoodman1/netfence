@@ -6,13 +6,18 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
+	"github.com/danthegoodman1/netfence/internal/config"
+	"github.com/danthegoodman1/netfence/internal/store"
 	"github.com/danthegoodman1/netfence/pkg/filter"
 )
 
@@ -46,6 +51,13 @@ func (f *dnsIdleFixture) resolve(i, addresses int, wildcard bool) error {
 	return f.m.admit(req)
 }
 
+func (f *dnsIdleFixture) spendAllowance(tb testing.TB) {
+	tb.Helper()
+	reservation, err := f.m.workBudget.reserveWork(f.now, f.m.currentWorkLimit(), uint64(f.m.currentWorkLimit()))
+	require.NoError(tb, err)
+	f.m.workBudget.commit(reservation)
+}
+
 // TestDNSIdleEvictionContinuesPastTheAllowance resolves 20 new hosts a second.
 // Without the setting the planning allowance answers 45 of them a minute. With
 // it, each host which stays idle for a minute gives way to a new one.
@@ -69,6 +81,56 @@ func TestDNSIdleEvictionContinuesPastTheAllowance(t *testing.T) {
 	}
 }
 
+// TestDNSIdleEvictionFollowsTheDaemonConfig sets the time in a config file and
+// resolves 20 new hosts a second on an attachment of that daemon.
+func TestDNSIdleEvictionFollowsTheDaemonConfig(t *testing.T) {
+	for setting, want := range map[string]int{"# default": 45, "evict_idle_after: 1m": 1024} {
+		t.Run(setting, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "data_dir: %q\nfilter:\n  bpf_pin_dir: ''\ndns:\n  listen_addr: 127.0.0.1\n  %s\n", dir, setting), 0600))
+			cfg, err := config.Load(path)
+			require.NoError(t, err)
+			st, err := store.New(cfg.DBPath())
+			require.NoError(t, err)
+			defer st.Close()
+			server, err := NewServer(cfg, st, zerolog.Nop(), "test")
+			require.NoError(t, err)
+			sink, err := server.newDNSFilterSink("att-1", &fakeFilter{})
+			require.NoError(t, err)
+
+			f := &dnsIdleFixture{m: sink.manager, now: time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)}
+			f.m.now = func() time.Time { return f.now }
+			answered := make([]int, 4)
+			for i := range 1200 * len(answered) {
+				f.now = f.now.Add(50 * time.Millisecond)
+				if f.resolve(i, 1, false) == nil {
+					answered[i/1200]++
+				}
+			}
+			require.InDelta(t, want, answered[3], 3, "answers in minutes 1 to 4: %v", answered)
+		})
+	}
+}
+
+// TestDNSIdleEvictionStopsAfterAFailedAudit refuses a new host although every
+// other one has been idle long enough.
+func TestDNSIdleEvictionStopsAfterAFailedAudit(t *testing.T) {
+	limits := dnsStockLimits
+	limits.maxTrackedDomains = 4
+	f := newDNSIdleFixture(t, limits, time.Second)
+	for i := range 4 {
+		require.NoError(t, f.resolve(i, 1, false))
+	}
+	f.spendAllowance(t)
+	f.now = f.now.Add(2 * time.Second)
+	f.m.reclaimOff = true
+	require.ErrorIs(t, f.resolve(4, 1, false), errDNSAdmissionWorkBudget)
+	require.Nil(t, f.m.reclaim)
+	f.m.reclaimOff = false
+	require.NoError(t, f.resolve(4, 1, false))
+}
+
 // TestDNSIdleEvictionWaitsForAnIdleHost spends the allowance and then looks at
 // one eviction at a time.
 func TestDNSIdleEvictionWaitsForAnIdleHost(t *testing.T) {
@@ -81,9 +143,7 @@ func TestDNSIdleEvictionWaitsForAnIdleHost(t *testing.T) {
 		f.now = f.now.Add(time.Second)
 		require.NoError(t, f.resolve(i, 1, false))
 	}
-	reservation, err := f.m.workBudget.reserveWork(f.now, f.m.currentWorkLimit(), uint64(f.m.currentWorkLimit()))
-	require.NoError(t, err)
-	f.m.workBudget.commit(reservation)
+	f.spendAllowance(t)
 	tracked := func() []string { return slices.Sorted(maps.Keys(f.m.queryRefs)) }
 	hosts := func(indexes ...int) (names []string) {
 		for _, i := range indexes {
