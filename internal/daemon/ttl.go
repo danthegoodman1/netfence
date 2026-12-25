@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -300,7 +302,16 @@ func (r *ttlRegistry) reconcileAuthoritative(f filter.Filter, mode filter.Policy
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	projected := make(map[ttlKey]protectedEntry, len(allow)+len(deny)+len(r.entries))
+	// The projection replaces r.entries only after the filter holds every key,
+	// so each projected entry already claims registry presence.
+	projected := make(map[ttlKey]protectedEntry, len(allow)+len(deny))
+	// Rules follow a fixed order: system keys sorted, then control-plane order.
+	// The filter sorts the keys it writes.
+	rules := [...][]*net.IPNet{
+		listAllow: make([]*net.IPNet, 0, len(allow)+1),
+		listDeny:  make([]*net.IPNet, 0, len(deny)+1),
+	}
+	var system []ttlKey
 	// System ownership is outside CP desired state and must survive every
 	// replacement. Source-less retry entries and old CP-only entries disappear
 	// from the projection; the physical transaction removes them on success.
@@ -310,14 +321,21 @@ func (r *ttlRegistry) reconcileAuthoritative(f filter.Filter, mode filter.Policy
 		}
 		current.cp = cpNone
 		current.deadline = time.Time{}
+		current.registryPresent = true
 		projected[key] = current
+		system = append(system, key)
+	}
+	slices.SortFunc(system, func(a, b ttlKey) int { return strings.Compare(a.cidr, b.cidr) })
+	for _, key := range system {
+		rules[key.list] = append(rules[key.list], projected[key].cidr)
 	}
 	projectList := func(list ruleList, desired []parsedCIDR) {
 		for _, d := range desired {
-			key := ttlKey{cidr: filter.CIDRString(d.cidr), list: list}
+			key := ttlKey{cidr: d.key(), list: list}
 			entry, exists := projected[key]
 			if !exists {
-				entry = protectedEntry{cidr: d.cidr}
+				entry = protectedEntry{cidr: d.cidr, registryPresent: true}
+				rules[list] = append(rules[list], d.cidr)
 			}
 			if d.ttl <= 0 {
 				entry.cp, entry.deadline = cpPermanent, time.Time{}
@@ -330,29 +348,10 @@ func (r *ttlRegistry) reconcileAuthoritative(f filter.Filter, mode filter.Policy
 	projectList(listAllow, allow)
 	projectList(listDeny, deny)
 
-	allowed := make([]*net.IPNet, 0, len(projected))
-	denied := make([]*net.IPNet, 0, len(projected))
-	for key, entry := range projected {
-		if !entry.system && !entry.policyOwned() {
-			continue
-		}
-		if key.list == listAllow {
-			allowed = append(allowed, entry.cidr)
-		} else {
-			denied = append(denied, entry.cidr)
-		}
-	}
-	sort.Slice(allowed, func(i, j int) bool { return filter.CIDRString(allowed[i]) < filter.CIDRString(allowed[j]) })
-	sort.Slice(denied, func(i, j int) bool { return filter.CIDRString(denied[i]) < filter.CIDRString(denied[j]) })
-
 	r.occupancyValid = false
-	if err := f.ReplaceProtectedRules(allowed, denied, mode); err != nil {
+	if err := f.ReplaceProtectedRules(rules[listAllow], rules[listDeny], mode); err != nil {
 		r.recordMapFullLocked(err, true)
 		return err
-	}
-	for key, entry := range projected {
-		entry.registryPresent = true
-		projected[key] = entry
 	}
 	r.entries = projected
 	r.setProtectedCurrentFromEntriesLocked(projected)
