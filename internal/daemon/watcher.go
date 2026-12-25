@@ -496,6 +496,9 @@ func (w *TargetWatcher) watchCgroups(watcher *fsnotify.Watcher) {
 				return
 			}
 			w.logger.Warn().Err(err).Msg("cgroup watcher error")
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.reconcileCgroups()
+			}
 		}
 	}
 }
@@ -517,6 +520,48 @@ func (w *TargetWatcher) checkCgroup(token watchToken) error {
 		err = fmt.Errorf("cgroup %d still exists at %q", token.identity, path)
 	}
 	return err
+}
+
+// reconcileCgroups checks every watched cgroup. An overflow report means that
+// events are missing, and a lost removal is never reported again.
+func (w *TargetWatcher) reconcileCgroups() {
+	var failed int
+	var firstErr error
+	fail := func(err error) {
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	w.mu.Lock()
+	if w.cgWatcher == nil {
+		w.mu.Unlock()
+		return
+	}
+	// A kernel watch ends with its directory. Adding a parent again gives a
+	// recreated one a new watch and leaves a live watch as it is. The identity
+	// checks come after it, because fsnotify then skips the events still
+	// queued for the old directory.
+	for dir := range w.dirRefs {
+		if err := w.cgWatcher.Add(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			fail(err)
+		}
+	}
+	watched := make([]watchToken, 0, len(w.cgroups))
+	for _, token := range w.cgroups {
+		watched = append(watched, token)
+	}
+	w.mu.Unlock()
+
+	for _, token := range watched {
+		if err := w.checkCgroup(token); err != nil {
+			fail(err)
+		}
+	}
+	if failed > 0 {
+		w.logger.Warn().Err(firstErr).Int("failures", failed).Msg("could not confirm every cgroup after a watcher overflow; keeping the unconfirmed ones")
+	}
 }
 
 // dispatchInterfaceRemoved hands a removed interface to the dispatch workers.
