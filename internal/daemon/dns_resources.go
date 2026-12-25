@@ -9,14 +9,12 @@ import (
 
 const (
 	// The default room and the active slots absorb 256 lookups of A and AAAA.
-	// Their receive buffer fits a net.core.rmem_max of 208 KiB.
 	defaultMaxWaitingQueries       = 384
-	defaultMaxGlobalWaitingQueries = 2048
+	defaultMaxGlobalWaitingQueries = 4096
 
 	// Linux doubles the requested buffer and charges about 960 bytes for a small
-	// query, so 400 bytes per query hold five sixths of a burst. The reader
-	// drains the rest as it arrives.
-	dnsReceiveBytesPerQuery  = 400
+	// query, so the socket holds a whole burst while the reader waits for a CPU.
+	dnsReceiveBytesPerQuery  = 480
 	maxDNSReceiveBufferBytes = 1 << 20
 )
 

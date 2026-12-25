@@ -28,7 +28,7 @@ type Config struct {
 }
 
 type DNSConfig struct {
-	// Zero selects the defaults: 128/4096 active queries, 384/2048 queries
+	// Zero selects the defaults: 128/4096 active queries, 384/4096 queries
 	// waiting for an active slot, and 32/1024 accepted TCP connections per
 	// attachment/daemon, with a 5s query deadline that covers the wait.
 	MaxConcurrentQueries    int `mapstructure:"max_concurrent_queries"`

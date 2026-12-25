@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"fmt"
 	"net"
 	"syscall"
 	"testing"
@@ -16,25 +17,32 @@ import (
 
 // Queries arrive before the reader starts, so the socket alone must hold them.
 func TestDNSReceiveBufferHoldsBurst(t *testing.T) {
-	s := NewDNSServer("buffer", "127.0.0.1:0", startTestUpstream(t), zerolog.Nop(), nil, nil)
-	require.Eventually(t, func() bool { return s.Bind() == nil }, 5*time.Second, time.Millisecond)
-	t.Cleanup(func() { s.Stop() })
-	conn, err := net.Dial("udp", s.udpConn.LocalAddr().String())
-	require.NoError(t, err)
-	defer conn.Close()
-	burst := (cap(s.resources.queries) + cap(s.resources.waiting)) * 4 / 5
-	for i := range burst {
-		req := new(dns.Msg)
-		req.SetQuestion("example.com.", dns.TypeA)
-		req.Id = uint16(i)
-		wire, err := req.Pack()
-		require.NoError(t, err)
-		_, err = conn.Write(wire)
-		require.NoError(t, err)
+	for _, lookups := range []int{200, 224, 256} {
+		t.Run(fmt.Sprintf("lookups_%d", lookups), func(t *testing.T) {
+			s := NewDNSServer("buffer", "127.0.0.1:0", startTestUpstream(t), zerolog.Nop(), nil, nil)
+			require.Eventually(t, func() bool { return s.Bind() == nil }, 5*time.Second, time.Millisecond)
+			t.Cleanup(func() { s.Stop() })
+			burst := 2 * lookups // A and AAAA
+			if dnsReceiveBufferSize(t, s.udpConn) < 2*s.resources.receiveBufferBytes() && lookups > 200 {
+				t.Skip("net.core.rmem_max limits the receive buffer")
+			}
+			conn, err := net.Dial("udp", s.udpConn.LocalAddr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			for i := range burst {
+				req := new(dns.Msg)
+				req.SetQuestion("example.com.", dns.TypeA)
+				req.Id = uint16(i)
+				wire, err := req.Pack()
+				require.NoError(t, err)
+				_, err = conn.Write(wire)
+				require.NoError(t, err)
+			}
+			require.NoError(t, s.Serve())
+			require.Eventually(t, func() bool { return s.queriesAllowed.Load() == uint64(burst) }, 10*time.Second, 5*time.Millisecond)
+			require.Zero(t, s.queriesErrors.Load())
+		})
 	}
-	require.NoError(t, s.Serve())
-	require.Eventually(t, func() bool { return s.queriesAllowed.Load() == uint64(burst) }, 10*time.Second, 5*time.Millisecond)
-	require.Zero(t, s.queriesErrors.Load())
 }
 
 func dnsReceiveBufferSize(t *testing.T, conn net.PacketConn) (bytes int) {
@@ -45,12 +53,6 @@ func dnsReceiveBufferSize(t *testing.T, conn net.PacketConn) (bytes int) {
 	}))
 	require.NoError(t, err)
 	return bytes
-}
-
-func TestDNSDefaultReceiveBufferFitsCommonLimit(t *testing.T) {
-	const commonMax = 212992 // net.core.rmem_max on kernels that keep the traditional default
-	s := NewDNSServer("limit", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil, nil)
-	require.LessOrEqual(t, s.resources.receiveBufferBytes(), commonMax)
 }
 
 func TestDNSReceiveBufferOnlyGrows(t *testing.T) {

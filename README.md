@@ -210,7 +210,7 @@ dns:
   max_concurrent_queries: 128        # active, per attachment
   max_global_queries: 4096           # active, across this daemon
   max_waiting_queries: 384           # waiting for an active slot, per attachment
-  max_global_waiting_queries: 2048   # waiting, across this daemon
+  max_global_waiting_queries: 4096   # waiting, across this daemon
   disable_query_waiting: false       # true rejects queries beyond the active limits at once
   max_tcp_connections: 32            # per attachment, including idle connections
   max_global_tcp_connections: 1024
@@ -244,14 +244,15 @@ and waiting queries and release connection slots. Client socket writes retain
 their separate five-second bound.
 
 The default room and the active slots absorb a burst of 256 lookups, each asking
-for A and AAAA. A full default room holds about 2 MB per attachment and 11 MB
+for A and AAAA. A full default room holds about 2 MB per attachment and 23 MB
 across the daemon. The kernel holds a burst until Netfence reads it, so each
-attachment's UDP listener also requests a receive buffer of 400 bytes per active
+attachment's UDP listener also requests a receive buffer of 480 bytes per active
 slot and waiting place, up to 1 MiB. Linux doubles the request: at the defaults,
-unread packets can take 0.4 MB of kernel memory per attachment, or 0.4 GB across
+unread packets can take 0.5 MB of kernel memory per attachment, or 0.5 GB across
 1,000 flooded attachments, against 0.2 MB and 0.2 GB with the usual kernel
-default. `net.core.rmem_max` limits the request, so raise it to at least that
-size when you raise `max_waiting_queries`. `disable_query_waiting: true` also
+default. `net.core.rmem_max` limits the request. A limit of 208 KiB, the default
+on many kernels, holds about 220 lookups; larger bursts need at least 240 KiB,
+and more when you raise `max_waiting_queries`. `disable_query_waiting: true`
 keeps the kernel's default buffer.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
