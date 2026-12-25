@@ -53,8 +53,7 @@ func upstreamFailureKind(err error) dnsFailureKind {
 	return dnsFailureUpstreamAnswer
 }
 
-// dnsFailureLog limits one attachment's per-query failure lines. Its timers
-// outlive the DNSServer by up to one window, so it holds no reference to it.
+// dnsFailureLog limits one attachment's per-query failure lines.
 type dnsFailureLog struct {
 	logger  zerolog.Logger
 	mu      sync.Mutex
@@ -62,24 +61,25 @@ type dnsFailureLog struct {
 }
 
 type dnsFailureWindow struct {
+	timer *time.Timer // reports the window when it ends
 	count uint64
 	last  error // the latest failure past the burst
 }
 
-// event starts the log line for one failure. The first failure of a window
-// schedules that window's report.
+// event starts the log line for one failure. The first failure of a kind
+// opens its window.
 func (l *dnsFailureLog) event(kind dnsFailureKind, err error) *zerolog.Event {
 	l.mu.Lock()
 	window := &l.windows[kind]
 	window.count++
 	count := window.count
+	if count == 1 {
+		window.timer = time.AfterFunc(dnsFailureLogWindow, func() { l.report(kind) })
+	}
 	if count > dnsFailureLogBurst {
 		window.last = err
 	}
 	l.mu.Unlock()
-	if count == 1 {
-		time.AfterFunc(dnsFailureLogWindow, func() { l.report(kind) })
-	}
 	level := dnsFailures[kind].level
 	if count > dnsFailureLogBurst {
 		level = zerolog.DebugLevel
@@ -92,6 +92,9 @@ func (l *dnsFailureLog) report(kind dnsFailureKind) {
 	l.mu.Lock()
 	window := l.windows[kind]
 	l.windows[kind] = dnsFailureWindow{}
+	if window.timer != nil {
+		window.timer.Stop()
+	}
 	l.mu.Unlock()
 	if window.count <= dnsFailureLogBurst {
 		return

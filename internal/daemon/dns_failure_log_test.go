@@ -258,6 +258,28 @@ func TestDNSFailureLogReportsTheLastSuppressedError(t *testing.T) {
 	})
 }
 
+func TestDNSFailureLogKeepsItsLimitAfterEarlyReports(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs logBuffer
+		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(&logs), nil, failingProxy)
+		require.NoError(t, server.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
+		for range 10 { // as Stop does
+			queryServer(server, "example.com", dns.TypeA)
+			server.failures.reportAll()
+			time.Sleep(time.Second)
+		}
+		logs.Reset()
+		for range 1000 {
+			queryServer(server, "example.com", dns.TypeA)
+			time.Sleep(dnsFailureLogWindow / 100)
+		}
+		time.Sleep(dnsFailureLogWindow)
+		synctest.Wait()
+		_, reports := dnsLogLines(t, &logs)
+		assert.InDelta(t, 10, len(reports), 1, "each window reports once")
+	})
+}
+
 // An ambiguous rollback on an attachment that is already degraded has one
 // line. Ordinary admission failures before it must leave that line visible.
 func TestDNSFailureLogAlwaysShowsAnAmbiguousRollback(t *testing.T) {
