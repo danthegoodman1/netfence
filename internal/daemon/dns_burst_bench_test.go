@@ -71,16 +71,17 @@ func BenchmarkDNSLookupBurst(b *testing.B) {
 }
 
 // BenchmarkDNSLookupBurstAcrossAttachments starts 200 lookups in each attachment
-// of one daemon at the same moment. A lookup that needs its second try has
-// waited five seconds.
+// of one daemon at the same moment. Each attachment has its own upstream, so only
+// Netfence can drop a query. A lookup that needs its second try has waited five
+// seconds.
 func BenchmarkDNSLookupBurstAcrossAttachments(b *testing.B) {
 	const lookups = 200
-	upstream := startDelayedTestUpstream(b, 20*time.Millisecond)
 	for _, attachments := range []int{8, 10, 16} {
 		b.Run(fmt.Sprintf("attachments_%d", attachments), func(b *testing.B) {
 			global := newGlobalDNSResources(config.DNSConfig{})
 			var conns []net.Conn
 			for i := range attachments {
+				upstream := startDelayedTestUpstream(b, 20*time.Millisecond)
 				server := NewDNSServer(fmt.Sprint("burst", i), "127.0.0.1:0", upstream, zerolog.Nop(), nil, nil)
 				server.globalResources = *global
 				startBenchmarkDNSServer(b, server)
