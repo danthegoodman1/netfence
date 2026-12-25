@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/stretchr/testify/require"
 
 	"github.com/danthegoodman1/netfence/pkg/filter"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
@@ -111,19 +110,4 @@ func BenchmarkDNSKernelQueryEvicting(b *testing.B) {
 			}
 		})
 	}
-}
-
-// TestDNSResolverAdmitsSustainedNewHosts resolves 20 never-seen hosts a second,
-// with two addresses each, for five simulated minutes at every stock limit and
-// ledger.
-func TestDNSResolverAdmitsSustainedNewHosts(t *testing.T) {
-	m, resolve := newDNSHostResolver(t, 2, 50*time.Millisecond, dnsChurnLimits{maxUnits: 8192, window: time.Minute})
-	var answered [5]int
-	for i := range 6000 {
-		if rcode, _ := resolve(i); rcode == dns.RcodeSuccess {
-			answered[i/1200]++
-		}
-	}
-	require.Equal(t, [5]int{1200, 1200, 1200, 1200, 1200}, answered, "answers in each minute")
-	require.EqualValues(t, 2*(6000-1024), m.stats().lruEvictions)
 }

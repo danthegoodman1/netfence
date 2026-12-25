@@ -50,6 +50,7 @@ type dnsFilterSink struct {
 	budgetThrottles   atomic.Uint64
 	pressureActive    atomic.Uint32
 	pressureReported  atomic.Uint32
+	reclaimFault      sync.Once
 }
 
 func (s *dnsFilterSink) bindDNS(server *DNSServer) {
@@ -99,6 +100,11 @@ const (
 )
 
 func (s *dnsFilterSink) recordAdmissionResult(err error, outcome dnsAdmissionOutcome) error {
+	if s.manager.reclaimOff {
+		s.reclaimFault.Do(func() {
+			s.logger.Error().Msg("DNS eviction index failed its audit; every eviction on this attachment now scans the whole ownership graph; please report this")
+		})
+	}
 	if err == nil {
 		s.logPressureRecovery(outcome)
 		return nil

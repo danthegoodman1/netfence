@@ -114,11 +114,10 @@ as one transaction.
 | --- | ---: | ---: |
 | Cold new-key admission, empty ownership graph | ~370.3 ns | 232 B, 5 allocs/op |
 | Cold new-key admission, 4,095 unrelated entries | ~451.2 ns | 232 B, 5 allocs/op |
-| Eviction at 1,024 tracked domains, index in place | ~3.682 us | 2,433 B, 22 allocs/op |
-| Physical-capacity pressure and LRU replacement, index build included | ~1.842 ms | ~1.92 MB (1,920,993 B), 4,239 allocs/op |
+| Physical-capacity pressure and LRU replacement | ~3.820 ms | ~4.23 MB (4,226,243 B), 4,336 allocs/op |
 | Exhausted physical-budget precheck | ~611.9 ns | 344 B, 9 allocs/op |
-| Maximum-edge pressure, 64-address response, index build included | ~748.6 us | ~99.5 KB (99,496 B), 182 allocs/op |
-| Maximum-graph work guard, permitted full plan | ~103.6 us | ~56.9 KB (56,866 B), 99 allocs/op |
+| Maximum-edge pressure, 64-address response | ~6.849 ms | ~7.66 MB (7,658,774 B), 2,233 allocs/op |
+| Maximum-graph work guard, permitted full plan | ~2.763 ms | ~4.26 MB (4,264,386 B), 3,074 allocs/op |
 | Maximum-graph work guard, exhausted pre-projection rejection | ~10.935 us | 8.76 KB (8,760 B), 14 allocs/op |
 | Churn-budget operation near the numeric ceiling | ~18.98 ns | 0 B, 0 allocs/op |
 | Coherent ownership-stats snapshot | ~2.094 ns | 0 B, 0 allocs/op |
@@ -268,11 +267,14 @@ normal DNS metadata sharing that key may still be reclaimed. Authoritative
 control-plane/system allows and every deny remain in separate LPM tiers and
 are never candidates for DNS reclamation.
 
-The first admission to meet a limit sorts the ownership graph into an eviction
-index for that limit, and later ones read little beyond the edges they reclaim.
-The index holds up to 6 MB per attachment at the default ceilings. A policy
-change drops it, and so does the expiry of more than an eighth of all edges at
-once. Attachments which stay below their limits never build one.
+A full reclamation plan scans the whole ownership graph. An attachment which
+meets its tracked-domain or per-policy-domain limit also keeps an index of the
+next hosts to evict, and finds the same victims from it without the scan. The
+full plan still decides when the edge or family limit binds, restored keys
+remain, or more than 256 edges have expired. It also checks one indexed plan in
+1,024; a different answer switches that attachment to full plans for good and
+logs an error. The index takes up to 2.5 MB at the default ceilings, and an
+expiry pass frees it a minute after the last indexed plan.
 
 The rolling per-attachment churn budget charges one unit for a new physical
 exact key and one for each live physical DNS key evicted; a full old-to-new
@@ -284,21 +286,17 @@ changed by the control plane, and changing the daemon ceiling/window requires
 a restart. Lowering and later raising an attachment limit does not forget
 still-active history.
 
-A separate rolling work ledger bounds eviction planning. Fast refreshes and
-ordinary admissions never touch it. A response under pressure may plan while any
-allowance remains, and then pays for the work it did: the edges it read,
-reclaimed or restored and the index entries it filed or moved. The charge stands
-when the plan proves impossible or the exact-map transaction fails, so retries
-which change nothing still spend the allowance. The physical-churn accounting
-above stays transactional.
-
-Work units are fixed by the immutable daemon/map ceilings. At the default
-ceilings the allowance pays for eight passes over a maximum graph per window,
-or for about 8,000 evictions of a single-address host, so ordinary turnover
-meets the physical-churn ceiling first. The last plan in a window may overrun
-the allowance by its own cost. Lowering `DnsConfig.max_churn_units` retains at
-least one pass. Lowering and later raising the limit never rescales or forgets
-active work history.
+A separate rolling work ledger bounds expensive ownership-graph planning. Fast
+refreshes and ordinary admissions never touch it. Before a pressure path clones
+or analyzes the graph, Netfence charges stable work units derived from current
+physical keys, ownership edges, tracked domains, and response size relative to
+their immutable daemon/map ceilings. That attempt charge is retained even when
+the plan proves impossible or a later exact-map transaction fails, closing the
+zero-mutation retry path for CPU/allocation pressure without changing the
+transactional physical-churn accounting above. At the default ceilings, the
+allowance admits eight maximum-equivalent graph passes per window; lowering
+`DnsConfig.max_churn_units` retains at least one. Lowering and later raising the
+limit never rescales or forgets active work history.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`
