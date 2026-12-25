@@ -704,6 +704,50 @@ func TestDNSSilentUpstreamTCPRetryFailsOver(t *testing.T) {
 	requireAddress(t, "192.0.2.2", resp)
 }
 
+// By default a server treats every history of upstream replies as the reference
+// does: the same answer, the same admission and the same datagrams per upstream.
+func TestDNSFailoverOffMatchesReference(t *testing.T) {
+	eachHistory(160, func(seed int64, random *rand.Rand) func() {
+		scripts := []upstreamScript{randomScript(random), randomScript(random)}
+		var upstreams []string
+		var copies []func(string) int
+		for i, script := range scripts {
+			addr, counted := script.start(t, i)
+			upstreams, copies = append(upstreams, addr), append(copies, counted)
+		}
+		const timeout = 2 * time.Second
+		sink := &recordingSink{}
+		server := NewDNSServer("att-1", "127.0.0.1:0", upstreams[0], zerolog.Nop(), sink, nil)
+		assert.NoError(t, server.ReplaceRules(apiv1.DnsMode_DNS_MODE_ALLOWLIST, []*apiv1.DomainEntry{{Domain: "server.example"}}, nil, upstreams))
+		server.resends, server.queryTimeout = noResends(upstreams...), timeout
+		return func() {
+			var want, got *dns.Msg
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				req := dnsQuery("reference.example", dns.TypeA)
+				resp, err := exchangeUpstreamsOnce(ctx, req, upstreams)
+				if err != nil {
+					resp = servFailResponse(req)
+				}
+				want = resp
+			})
+			wg.Go(func() { got = queryServer(server, "server.example", dns.TypeA) })
+			wg.Wait()
+			assert.Equal(t, describeExchange(want, nil), describeExchange(got, nil), "history %d: %+v", seed, scripts)
+			var admitted []string
+			if len(want.Answer) == 1 {
+				admitted = []string{describeExchange(want, nil) + "/32"}
+			}
+			assert.Equal(t, admitted, sink.entries(), "history %d: %+v", seed, scripts)
+			for _, counted := range copies {
+				assert.Equal(t, counted("reference.example"), counted("server.example"), "history %d: %+v", seed, scripts)
+			}
+		}
+	})
+}
+
 // The first upstream filters: it answers NXDOMAIN, but goes silent when
 // overloaded. The second upstream resolves everything, so any answer from it
 // would admit a blocked name.
