@@ -228,8 +228,9 @@ applies the current policy to that address.
 
 The resolver sends each UDP answer whole while it holds the attachment's policy.
 An attachment's UDP answers share one socket. Client addresses that never answer
-ARP can fill it; each queued answer then waits up to five seconds in turn, and a
-rule change or shutdown waits for all of them.
+ARP can fill it; each queued answer then waits up to five seconds in turn. Rule
+changes, `List`, heartbeats, and shutdown wait for all of them, and so do
+commands for other attachments queued behind them.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
