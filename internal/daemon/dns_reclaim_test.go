@@ -122,11 +122,16 @@ func (h *dnsReclaimHistory) ip() net.IP {
 }
 
 // both runs one operation against each manager with the same injected error.
+// The reference plans without a work ledger, so it sits out a throttled
+// admission, which must leave the other manager unchanged too.
 func (h *dnsReclaimHistory) both(injected error, run func(*dnsOwnershipManager) (dnsAdmissionOutcome, error)) (dnsAdmissionOutcome, error, error) {
 	h.referenceF.err, h.indexF.err = injected, injected
-	want, wantErr := run(h.reference)
+	defer func() { h.referenceF.err, h.indexF.err = nil, nil }()
 	got, gotErr := run(h.indexed)
-	h.referenceF.err, h.indexF.err = nil, nil
+	if errors.Is(gotErr, errDNSAdmissionWorkBudget) {
+		return got, gotErr, nil
+	}
+	want, wantErr := run(h.reference)
 	if got != want || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
 		return want, wantErr, fmt.Errorf("got %+v, %v; want %+v, %v", got, gotErr, want, wantErr)
 	}
@@ -283,6 +288,7 @@ func (h *dnsReclaimHistory) admit() (string, error) {
 func (h *dnsReclaimHistory) request(req dnsAdmissionRequest, injected error) error {
 	m := h.reference
 	usage, evictions := analyzeDNSOwnedState(m.entries, m.policyDomains), m.lruEvictions
+	before := m.entries // a reference plan replaces the map
 	backlog := usage.edges - analyzeDNSOwnedState(projectUnexpiredDNSOwnedEntries(m.entries, h.now), nil).edges
 	pins := func() (pinned, shared int) {
 		for _, entry := range m.entries {
@@ -304,12 +310,15 @@ func (h *dnsReclaimHistory) request(req dnsAdmissionRequest, injected error) err
 		return m.admitDetailed(req)
 	})
 	left, _ := pins()
+	planned := err == nil && outcome.resolvedPressure&dnsWorkPressure != 0
+	if changed := changedDNSEdges(before, m.entries); mismatch == nil && planned && 2*h.indexed.planWork < changed {
+		mismatch = fmt.Errorf("the plan charged %d items for %d changed edges", h.indexed.planWork, changed)
+	}
 	mark := func(name string, reached bool) {
 		if reached {
 			h.reached[name]++
 		}
 	}
-	planned := err == nil && outcome.resolvedPressure&dnsWorkPressure != 0
 	family := usage.normal4 == uint64(m.limits.maxIPsPerFamily) || usage.normal6 == uint64(m.limits.maxIPsPerFamily)
 	mark("work error", errors.Is(err, errDNSAdmissionWorkBudget))
 	mark("churn error", errors.Is(err, errDNSAdmissionBudget))
@@ -329,15 +338,29 @@ func (h *dnsReclaimHistory) request(req dnsAdmissionRequest, injected error) err
 	return mismatch
 }
 
-// compare requires identical graphs, recency, aggregates, ledgers and exact-map
-// transactions, and a coherent index.
+// changedDNSEdges counts the edges which only one of two graphs holds.
+func changedDNSEdges(before, after map[netip.Addr]dnsOwnedIP) uint64 {
+	missing := func(from, in map[netip.Addr]dnsOwnedIP) (n uint64) {
+		for addr, entry := range from {
+			entry.owners.each(func(key dnsOwnershipKey, _ time.Time) {
+				if _, kept := in[addr].owners.get(key); !kept {
+					n++
+				}
+			})
+		}
+		return n
+	}
+	return missing(before, after) + missing(after, before)
+}
+
+// compare requires identical graphs, recency, aggregates, churn ledgers and
+// exact-map transactions, and a coherent index.
 func (h *dnsReclaimHistory) compare() error {
 	want, got := h.reference, h.indexed
 	aggregates := func(m *dnsOwnershipManager) string {
 		return fmt.Sprint(m.normalIPv4, m.normalIPv6, m.physicalIPv4, m.physicalIPv6, m.edgeCount, m.trackedDomains,
 			m.lruEvictions, m.highWater4, m.highWater6, m.lastClock, m.stats(), m.queryRefs,
-			m.churnBudget.activeUnits, m.churnBudget.buckets[m.churnBudget.head:],
-			m.workBudget.activeUnits, m.workBudget.buckets[m.workBudget.head:])
+			m.churnBudget.activeUnits, m.churnBudget.buckets[m.churnBudget.head:])
 	}
 	if err := compareDNSGraphs(got.entries, want.entries); err != nil {
 		return err
@@ -645,6 +668,75 @@ func BenchmarkDNSReclaimRefresh(b *testing.B) {
 			for i := range b.N {
 				shape.admit(b, m, &now, i%shape.fill)
 			}
+		})
+	}
+}
+
+// TestDNSSustainedTurnoverStaysAdmitted resolves 20 new hosts a second for five
+// minutes at the stock limits. Each eviction is cheap, so the work ledger must
+// leave the physical churn ceiling as the only throttle.
+func TestDNSSustainedTurnoverStaysAdmitted(t *testing.T) {
+	now := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
+	f := newDNSSetFilter(4096)
+	f.disableLog = true
+	m, err := newDNSOwnershipManagerWithChurn(f, dnsAdmissionLimits{4096, 64, 1024, 1024, 8192},
+		dnsChurnLimits{maxUnits: 8192, window: time.Minute}, time.Minute, func() time.Time { return now })
+	require.NoError(t, err)
+	shape := dnsPressureShapes()[0]
+	var admitted [5]int
+	for i := range 6000 {
+		now = now.Add(50 * time.Millisecond)
+		if _, err := m.admitCanonicalDetailed(shape.request(i)); err == nil {
+			admitted[i/1200]++
+		}
+	}
+	require.Equal(t, [5]int{1200, 1200, 1200, 1200, 1200}, admitted, "admissions in each minute")
+}
+
+// TestDNSWorkLedgerBoundsPlannerWork spends a whole window on each hostile load.
+// The ledger admits its allowance plus at most the remainder of one plan. The
+// reference planner counts the changed edges on its own, and even the cheapest
+// plan pays for them.
+func TestDNSWorkLedgerBoundsPlannerWork(t *testing.T) {
+	for _, load := range dnsWindowLoads() {
+		t.Run(load.name, func(t *testing.T) {
+			m, next := load.start(t)
+			request := next()
+
+			reference, err := newDNSOwnershipManager(nil, m.limits, m.minTTL, m.now)
+			require.NoError(t, err)
+			reference.churnLimits.maxUnits = math.MaxUint32
+			reference.entries, reference.policyDomains = cloneDNSOwnedEntries(m.entries), m.policyDomains
+			oracleRebuildOwnershipIndexes(reference)
+			_, err = oracleAdmitDetailed(reference, dnsAdmissionRequest{
+				queryDomain: string(request.queryDomain),
+				owner:       dnsPolicyOwner{kind: request.owner.kind, domain: string(request.owner.domain)},
+				records:     request.records,
+			})
+			require.True(t, err == nil || load.name == "impossible", "reference plan: %v", err)
+			changed := changedDNSEdges(m.entries, reference.entries)
+
+			var spent, costliest uint64
+			cheapest := uint64(math.MaxUint64)
+			var elapsed time.Duration
+			plans := 0
+			for ; ; plans++ {
+				start := time.Now()
+				_, err := m.admitCanonicalDetailed(request)
+				elapsed += time.Since(start)
+				if errors.Is(err, errDNSAdmissionWorkBudget) || (m.lruEvictions != 0 && errors.Is(err, errDNSAdmissionBudget)) {
+					break
+				}
+				spent += m.planWork
+				cheapest, costliest = min(cheapest, m.planWork), max(costliest, m.planWork)
+				request = next()
+			}
+			allowance := 8 * m.workMaxItems
+			t.Logf("%d plans did %d of %d items in %v, %d ns each; one plan did %d to %d and changed %d edges",
+				plans, spent, allowance, elapsed.Round(time.Microsecond), uint64(elapsed)/spent, cheapest, costliest, changed)
+			require.LessOrEqual(t, spent, allowance+costliest)
+			require.LessOrEqual(t, costliest, 2*m.workMaxItems)
+			require.GreaterOrEqual(t, 2*cheapest, changed)
 		})
 	}
 }

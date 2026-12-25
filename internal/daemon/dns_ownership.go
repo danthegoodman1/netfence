@@ -618,6 +618,16 @@ func (b *dnsChurnBudget) reserveWithError(now time.Time, limit uint32, units uin
 	return dnsChurnReservation{stamp: stamp, units: uint32(units), prunedHead: prunedHead, activeUnits: active}, nil
 }
 
+// charge records work which has already happened. It saturates at the ceiling,
+// which blocks further work until the window recovers.
+func (b *dnsChurnBudget) charge(now time.Time, units uint64) {
+	_, active := b.activeAt(now)
+	units = min(units, uint64(b.ceiling)-active)
+	if reservation, err := b.reserve(now, b.ceiling, units); err == nil {
+		b.commit(reservation)
+	}
+}
+
 func (b *dnsChurnBudget) commit(reservation dnsChurnReservation) {
 	for i := b.head; i < reservation.prunedHead; i++ {
 		b.buckets[i] = dnsChurnBucket{}
@@ -690,6 +700,7 @@ type dnsOwnershipManager struct {
 	workBudget          dnsChurnBudget
 	workScale           uint32
 	workMaxItems        uint64
+	planWork            uint64 // work items of the current plan
 	lastClock           time.Time
 	highWater4          uint32
 	highWater6          uint32
@@ -820,6 +831,10 @@ func newDNSOwnershipManagerWithChurn(f filter.Filter, limits dnsAdmissionLimits,
 	return m, nil
 }
 
+// dnsMinWorkPass is the smallest pass, in work items, that the ledger prices.
+// Tiny ceilings would otherwise price one eviction as several whole passes.
+const dnsMinWorkPass = 1024
+
 func (m *dnsOwnershipManager) initializeWorkBudget(churn dnsChurnLimits) {
 	m.workScale = churn.maxUnits
 	if m.workScale > 1024 {
@@ -829,8 +844,8 @@ func (m *dnsOwnershipManager) initializeWorkBudget(churn dnsChurnLimits) {
 	// the two logical family ceilings, and the fact that every normal key needs
 	// at least one ownership edge. Using that tight immutable aggregate prevents
 	// oversized backing maps from diluting ordinary graph-work charges. Restored
-	// provisional keys above the normal bound remain in the runtime numerator
-	// and therefore clamp naturally to one full-equivalent pass.
+	// provisional keys above the normal bound add to the work a plan counts, never
+	// to the size of a pass.
 	normalPhysicalMax := uint64(m.capacity.IPv4Capacity) + uint64(m.capacity.IPv6Capacity)
 	logicalPhysicalMax := uint64(m.limits.maxIPsPerFamily) * 2
 	if logicalPhysicalMax < normalPhysicalMax {
@@ -847,9 +862,7 @@ func (m *dnsOwnershipManager) initializeWorkBudget(churn dnsChurnLimits) {
 	} {
 		m.workMaxItems = saturatingAddUint64(m.workMaxItems, value)
 	}
-	if m.workMaxItems == 0 {
-		m.workMaxItems = 1
-	}
+	m.workMaxItems = max(m.workMaxItems, dnsMinWorkPass)
 	ledgerCeiling := churn.maxUnits
 	if ledgerCeiling < m.workScale {
 		ledgerCeiling = m.workScale
@@ -1029,16 +1042,14 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 		}
 	}
 
-	// Account for planning in a distinct, stable-unit ledger before it starts so
-	// even an impossible or filter-failed plan consumes its share of the rolling
-	// attempt allowance. This never commits or prunes the physical mutation
-	// ledger, whose reservation remains transactional with the exact-map write.
-	workCost := m.slowPlanWorkCost(len(deadlines))
-	workReservation, err := m.workBudget.reserveWork(observedAt, m.currentWorkLimit(), workCost)
-	if err != nil {
+	// A distinct, stable-unit ledger bounds planning. A plan starts while any
+	// allowance remains and pays afterwards for the work it did, so even an
+	// impossible or filter-failed plan consumes its share. This never commits or
+	// prunes the physical mutation ledger, whose reservation remains
+	// transactional with the exact-map write.
+	if _, err := m.workBudget.reserveWork(observedAt, m.currentWorkLimit(), 1); err != nil {
 		return dnsAdmissionOutcome{}, err
 	}
-	m.workBudget.commit(workReservation)
 
 	// Expiry, incoming ownership, LRU reclamation, and the final exact-map
 	// replacement are one transaction. A capacity, budget, or kernel failure
@@ -1047,7 +1058,8 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	plan := m.newReclaimPlan(edge, deadlines)
 	var units uint64
 	var reservation dnsChurnReservation
-	if err = plan.run(now, observedAt); err == nil {
+	err := plan.run(now, observedAt)
+	if err == nil {
 		units = uint64(len(plan.added) + plan.evicted)
 		reservation, err = m.churnBudget.reserve(observedAt, m.churnLimits.maxUnits, units)
 	}
@@ -1064,6 +1076,9 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	}
 	if err != nil {
 		plan.rollback()
+	}
+	m.workBudget.charge(observedAt, m.workUnits(m.planWork))
+	if err != nil {
 		return dnsAdmissionOutcome{}, err
 	}
 	m.lruEvictions = saturatingAddUint64(m.lruEvictions, uint64(plan.evicted))
@@ -1085,39 +1100,15 @@ func (m *dnsOwnershipManager) currentWorkLimit() uint32 {
 	return m.workScale
 }
 
-func (m *dnsOwnershipManager) slowPlanWorkCost(uniqueIncoming int) uint64 {
-	items := uint64(0)
-	for _, value := range []uint64{
-		m.physicalIPv4,
-		m.physicalIPv6,
-		m.edgeCount,
-		m.trackedDomains,
-		uint64(uniqueIncoming),
-	} {
-		items = saturatingAddUint64(items, value)
-	}
-	if items > m.workMaxItems {
-		items = m.workMaxItems
-	}
-	if items == 0 {
-		return 1
-	}
+// workUnits converts work items to ledger units. workScale units pay for one
+// pass over a graph which fills every immutable ceiling, and every plan costs at
+// least one unit.
+func (m *dnsOwnershipManager) workUnits(items uint64) uint64 {
 	scale := uint64(m.workScale)
 	if items > ^uint64(0)/scale {
-		return scale
+		return ^uint64(0)
 	}
-	scaled := items * scale
-	cost := scaled / m.workMaxItems
-	if scaled%m.workMaxItems != 0 {
-		cost++
-	}
-	if cost == 0 {
-		return 1
-	}
-	if cost > scale {
-		return scale
-	}
-	return cost
+	return max(1, (items*scale+m.workMaxItems-1)/m.workMaxItems)
 }
 
 // tryAdmitWithoutPressure preserves the ordinary cold path's O(response)
@@ -1443,6 +1434,10 @@ func dnsDeadlineExpired(deadline, now time.Time) bool {
 	return !deadline.IsZero() && !deadline.After(now)
 }
 
+// dnsWorkPerEdgeChange is the price, in work items, of moving one edge in or out
+// of the graph and its aggregates.
+const dnsWorkPerEdgeChange = 2
+
 // dnsEdgeChange is the state of one edge before a change.
 type dnsEdgeChange struct {
 	addr    netip.Addr
@@ -1466,6 +1461,7 @@ func (m *dnsOwnershipManager) putEdge(addr netip.Addr, key dnsOwnershipKey, dead
 		entry.addr = addr
 		*physical++
 	}
+	m.planWork += dnsWorkPerEdgeChange
 	counted := key.owner.kind != dnsOwnerProvisional
 	if counted && !entryHasNormalOwner(entry) {
 		*normal++
@@ -1500,6 +1496,7 @@ func (m *dnsOwnershipManager) dropEdges(changes []dnsEdgeChange, addr netip.Addr
 	if len(keys) == 0 {
 		return changes
 	}
+	m.planWork += dnsWorkPerEdgeChange * uint64(len(keys))
 	entry := m.entries[addr]
 	wasNormal, newest := entryHasNormalOwner(entry), false
 	for _, key := range keys {
@@ -1517,6 +1514,7 @@ func (m *dnsOwnershipManager) dropEdges(changes []dnsEdgeChange, addr netip.Addr
 	}
 	if newest {
 		entry.lastObserved = dnsEntryLastObserved(entry)
+		m.scanned(entry.owners.len())
 	}
 	if entry.owners.len() == 0 {
 		delete(m.entries, addr)

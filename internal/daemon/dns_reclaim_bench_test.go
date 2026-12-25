@@ -40,10 +40,8 @@ func dnsPressureShapes() []dnsPressureShape {
 	}
 }
 
-// admit resolves host i one millisecond after the previous host.
-func (shape dnsPressureShape) admit(tb testing.TB, m *dnsOwnershipManager, now *time.Time, i int) dnsAdmissionOutcome {
-	tb.Helper()
-	*now = now.Add(time.Millisecond)
+// request is the answer for host i.
+func (shape dnsPressureShape) request(i int) dnsCanonicalAdmissionRequest {
 	owner := shape.owner(i)
 	req := dnsCanonicalAdmissionRequest{
 		queryDomain: dnsCanonicalDomain(dnsPressureHost(i)),
@@ -56,7 +54,14 @@ func (shape dnsPressureShape) admit(tb testing.TB, m *dnsOwnershipManager, now *
 		}
 		req.records = append(req.records, dnsAdmissionRecord{ip: benchmarkOwnershipIPv4(index + 1), ttl: 1000 * time.Hour})
 	}
-	outcome, err := m.admitCanonicalDetailed(req)
+	return req
+}
+
+// admit resolves host i one millisecond after the previous host.
+func (shape dnsPressureShape) admit(tb testing.TB, m *dnsOwnershipManager, now *time.Time, i int) dnsAdmissionOutcome {
+	tb.Helper()
+	*now = now.Add(time.Millisecond)
+	outcome, err := m.admitCanonicalDetailed(shape.request(i))
 	if err != nil {
 		tb.Fatalf("host %d: %v", i, err)
 	}
@@ -189,7 +194,9 @@ func (w *dnsWorstPlan) refresh(tb testing.TB) {
 			tb.Fatal(err)
 		}
 	}
-	w.now = w.now.Add(time.Minute)
+	if w.expired != 0 {
+		w.now = w.now.Add(time.Minute)
+	}
 }
 
 // BenchmarkDNSPressureWorstPlan times only the plan. The rebuilt cases drop
@@ -221,5 +228,145 @@ func BenchmarkDNSPressureWorstPlan(b *testing.B) {
 				})
 			}
 		}
+	}
+}
+
+// dnsWindowLoad is a hostile workload at stock limits. next prepares the
+// following attempt.
+type dnsWindowLoad struct {
+	name  string
+	start func(testing.TB) (m *dnsOwnershipManager, next func() dnsCanonicalAdmissionRequest)
+}
+
+func dnsWindowLoads() []dnsWindowLoad {
+	stock := dnsAdmissionLimits{4096, 64, 1024, 1024, 8192}
+	churn := dnsChurnLimits{maxUnits: 8192, window: time.Minute}
+	open := func(m *dnsOwnershipManager) {
+		m.churnLimits, m.churnBudget, m.workBudget = churn, newDNSChurnBudget(churn), newDNSChurnBudget(churn)
+	}
+	crawl := func(name string, fill, addresses, pool int) dnsWindowLoad {
+		return dnsWindowLoad{name, func(tb testing.TB) (*dnsOwnershipManager, func() dnsCanonicalAdmissionRequest) {
+			shape := dnsPressureShape{limits: stock, fill: fill, addresses: addresses, pool: pool, owner: dnsPressureShapes()[0].owner}
+			now, host := new(time.Time), shape.fill
+			m := shape.filled(tb, nil, now)
+			open(m)
+			return m, func() dnsCanonicalAdmissionRequest {
+				*now = now.Add(time.Microsecond)
+				host++
+				return shape.request(host)
+			}
+		}}
+	}
+	worst := func(name string, shared bool, expired int, rebuilt bool) dnsWindowLoad {
+		return dnsWindowLoad{name, func(tb testing.TB) (*dnsOwnershipManager, func() dnsCanonicalAdmissionRequest) {
+			w := newDNSWorstPlan(tb, shared, expired, churn)
+			open(w.m)
+			return w.m, func() dnsCanonicalAdmissionRequest {
+				if expired == 0 {
+					w.refresh(tb)
+				}
+				if rebuilt {
+					w.m.rebuildOwnershipIndexes()
+				}
+				return w.request
+			}
+		}}
+	}
+	return []dnsWindowLoad{
+		crawl("crawl/keys1024", 1024, 1, 0),
+		crawl("crawl/keys4096", 1024, 4, 0),
+		crawl("names/shared1", 1024, 1, 1),
+		crawl("names/shared256", 1024, 8, 256),
+		crawl("edges/shared256", 128, 64, 256),
+		worst("worst/distinct", false, 0, false),
+		worst("worst/distinct_rebuilt", false, 0, true),
+		worst("worst/shared", true, 0, false),
+		worst("backlog/distinct", false, 1024, false),
+		worst("backlog/distinct_eighth", false, 128, false),
+		worst("backlog/shared", true, 1024, false),
+		worst("backlog/shared_eighth", true, 128, false),
+		{"rollback/shared4", newDNSRollbackLoad},
+		{"impossible", func(tb testing.TB) (*dnsOwnershipManager, func() dnsCanonicalAdmissionRequest) {
+			m, request := newDNSMaxGraphWorkGuardBenchmarkFixture(tb)
+			open(m)
+			return m, func() dnsCanonicalAdmissionRequest { return request }
+		}},
+	}
+}
+
+// newDNSRollbackLoad makes every plan reclaim 4,096 edges and restore them. The
+// four oldest of 4,096 addresses each belong to 1,024 names, and the churn
+// ledger has room for the four new addresses but not for the four evictions.
+func newDNSRollbackLoad(tb testing.TB) (*dnsOwnershipManager, func() dnsCanonicalAdmissionRequest) {
+	tb.Helper()
+	now := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
+	churn := dnsChurnLimits{maxUnits: 8192, window: time.Minute}
+	m, err := newDNSOwnershipManagerWithChurn(nil, dnsAdmissionLimits{4096, 64, 1024, 1024, 8192}, churn, time.Minute, func() time.Time { return now })
+	if err != nil {
+		tb.Fatal(err)
+	}
+	policy := make(map[string]struct{})
+	for name := range 1024 {
+		policy[dnsPressureHost(name)] = struct{}{}
+	}
+	if err := m.reconcile(m.limits, policy, nil, true); err != nil {
+		tb.Fatal(err)
+	}
+	request := func(name int, addresses ...int) dnsCanonicalAdmissionRequest {
+		req := dnsCanonicalAdmissionRequest{
+			queryDomain: dnsCanonicalDomain(dnsPressureHost(name)),
+			owner:       dnsCanonicalPolicyOwner{kind: dnsOwnerRule, domain: dnsCanonicalDomain(dnsPressureHost(name))},
+		}
+		for _, index := range addresses {
+			req.records = append(req.records, dnsAdmissionRecord{ip: benchmarkOwnershipIPv4(index), ttl: 1000 * time.Hour})
+		}
+		return req
+	}
+	for name := range 1024 {
+		err = errors.Join(err, m.admitCanonical(request(name, 1, 2, 3, 4)))
+	}
+	now = now.Add(time.Second)
+	for i := range 4092 {
+		err = errors.Join(err, m.admitCanonical(request(i%1024, 5+i)))
+	}
+	reservation, reserveErr := m.churnBudget.reserve(now, churn.maxUnits, 8192-4096-4)
+	if err = errors.Join(err, reserveErr); err != nil {
+		tb.Fatal(err)
+	}
+	m.churnBudget.commit(reservation)
+	return m, func() dnsCanonicalAdmissionRequest { return request(0, 5001, 5002, 5003, 5004) }
+}
+
+// BenchmarkDNSPressureWindow repeats a hostile workload until the rolling work
+// ledger refuses it, and reports the admission time which one window grants.
+func BenchmarkDNSPressureWindow(b *testing.B) {
+	for _, load := range dnsWindowLoads() {
+		b.Run(load.name, func(b *testing.B) {
+			var total, longest time.Duration
+			attempts, admitted := 0, 0
+			for range b.N {
+				m, next := load.start(b)
+				for {
+					request := next()
+					start := time.Now()
+					_, err := m.admitCanonicalDetailed(request)
+					elapsed := time.Since(start)
+					if errors.Is(err, errDNSAdmissionWorkBudget) || (admitted != 0 && errors.Is(err, errDNSAdmissionBudget)) {
+						break
+					}
+					total += elapsed
+					longest = max(longest, elapsed)
+					attempts++
+					if err == nil {
+						admitted++
+					}
+				}
+			}
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(float64(total.Microseconds())/1000/float64(b.N), "ms/window")
+			b.ReportMetric(float64(attempts)/float64(b.N), "plans/window")
+			b.ReportMetric(float64(admitted)/float64(b.N), "admitted/window")
+			b.ReportMetric(float64(longest.Microseconds())/1000, "longest-ms")
+		})
 	}
 }

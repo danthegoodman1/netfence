@@ -686,25 +686,27 @@ func newDNSMaxWorkGuardFixture(t testing.TB, clock *fakeClock) (*dnsOwnershipMan
 	return manager, ff, request
 }
 
-func TestDNSSlowPlanWorkGuardAllowsEightMaxPassesThenRejectsBeforePlanner(t *testing.T) {
+func TestDNSWorkGuardChargesPlansThenRejectsBeforePlanner(t *testing.T) {
 	clock := newFakeClock()
 	manager, ff, request := newDNSMaxWorkGuardFixture(t, clock)
 	assert.Equal(t, uint32(1024), manager.workScale)
-	assert.Equal(t, uint64(12), manager.workMaxItems)
-	assert.Equal(t, uint64(1024), manager.slowPlanWorkCost(len(request.records)),
-		"the fixture fills every immutable work dimension")
+	assert.Equal(t, uint64(dnsMinWorkPass), manager.workMaxItems)
 	beforeEntries := cloneDNSOwnedEntries(manager.entries)
 	beforeMutationBudget := manager.churnBudget
 	beforeAllowed, beforeAdds := ff.dnsSnapshot()
 
-	for attempt := 1; attempt <= 8; attempt++ {
+	var charged uint64
+	for charged < 8192 {
 		err := manager.admit(request)
-		require.ErrorIs(t, err, errDNSAdmissionCapacity, "max-shape plan %d must run before the work allowance is exhausted", attempt)
+		require.ErrorIs(t, err, errDNSAdmissionCapacity, "a plan runs while any allowance remains")
 		require.NotErrorIs(t, err, errDNSAdmissionWorkBudget)
-		assert.Equal(t, uint64(attempt*1024), manager.workBudget.activeUnits)
+		charged = min(8192, charged+manager.workUnits(manager.planWork))
+		require.Equal(t, charged, manager.workBudget.activeUnits, "each plan pays for its own work")
 	}
+	plans := manager.reclaim.plan
 	err := manager.admit(request)
-	require.ErrorIs(t, err, errDNSAdmissionWorkBudget, "the ninth full-equivalent attempt must be rejected before graph projection")
+	require.ErrorIs(t, err, errDNSAdmissionWorkBudget, "an exhausted allowance rejects the attempt before planning")
+	assert.Equal(t, plans, manager.reclaim.plan)
 	assert.Equal(t, uint64(8192), manager.workBudget.activeUnits)
 	assert.Equal(t, beforeEntries, manager.entries)
 	assert.Equal(t, beforeMutationBudget.buckets, manager.churnBudget.buckets)
@@ -719,14 +721,17 @@ func TestDNSSlowPlanWorkGuardAllowsEightMaxPassesThenRejectsBeforePlanner(t *tes
 	require.ErrorIs(t, err, errDNSAdmissionCapacity,
 		"work history expires at age exactly equal to the immutable window")
 	require.NotErrorIs(t, err, errDNSAdmissionWorkBudget)
-	assert.Equal(t, uint64(1024), manager.workBudget.activeUnits)
+	assert.Equal(t, manager.workUnits(manager.planWork), manager.workBudget.activeUnits)
 }
 
 func TestDNSSlowPlanWorkGuardLowerRaiseRetainsStableHistory(t *testing.T) {
 	clock := newFakeClock()
 	manager, _, request := newDNSMaxWorkGuardFixture(t, clock)
-	require.ErrorIs(t, manager.admit(request), errDNSAdmissionCapacity)
-	assert.Equal(t, uint64(1024), manager.workBudget.activeUnits)
+	for manager.workBudget.activeUnits < 1024 {
+		require.ErrorIs(t, manager.admit(request), errDNSAdmissionCapacity)
+	}
+	charged := manager.workBudget.activeUnits
+	require.Less(t, charged, uint64(8192))
 	assert.Equal(t, uint32(8192), manager.currentWorkLimit())
 
 	resolver := func(query string) (dnsPolicyOwner, bool) {
@@ -737,46 +742,34 @@ func TestDNSSlowPlanWorkGuardLowerRaiseRetainsStableHistory(t *testing.T) {
 	assert.Equal(t, uint32(1024), manager.currentWorkLimit(),
 		"lowering physical churn below the immutable scale still retains one max-equivalent pass")
 	require.ErrorIs(t, manager.admit(request), errDNSAdmissionWorkBudget,
-		"the prior full-pass unit remains active after lowering")
-	assert.Equal(t, uint64(1024), manager.workBudget.activeUnits)
+		"the prior work remains active after lowering")
+	assert.Equal(t, charged, manager.workBudget.activeUnits)
 
 	require.NoError(t, manager.reconcileWithChurn(manager.limits,
 		dnsChurnLimits{maxUnits: 8192, window: time.Minute}, manager.policyDomains, resolver, true))
 	require.ErrorIs(t, manager.admit(request), errDNSAdmissionCapacity,
 		"raising permits more work without reinterpreting or forgetting the prior stable-unit history")
-	assert.Equal(t, uint64(2048), manager.workBudget.activeUnits)
+	assert.Equal(t, min(8192, charged+manager.workUnits(manager.planWork)), manager.workBudget.activeUnits)
 }
 
-func TestDNSSlowPlanWorkCostUsesSaturatingArithmetic(t *testing.T) {
-	clock := newFakeClock()
-	manager, _, _ := newDNSMaxWorkGuardFixture(t, clock)
-	manager.physicalIPv4 = math.MaxUint64
-	manager.physicalIPv6 = math.MaxUint64
-	manager.edgeCount = math.MaxUint64
-	manager.trackedDomains = math.MaxUint64
-	assert.Equal(t, uint64(manager.workScale), manager.slowPlanWorkCost(math.MaxInt),
-		"corrupt or saturated counters must clamp to one full-equivalent pass without wrapping")
-
-	manager.physicalIPv4, manager.physicalIPv6 = 0, 0
-	manager.edgeCount, manager.trackedDomains = 0, 0
-	assert.Equal(t, uint64(1), manager.slowPlanWorkCost(0), "every slow-plan attempt costs at least one stable work unit")
-
+func TestDNSWorkUnitsRoundUpAndSaturate(t *testing.T) {
 	oversized := &fakeFilter{dnsCapacity4: math.MaxUint32, dnsCapacity6: math.MaxUint32}
 	limits := dnsAdmissionLimits{4096, 64, 1024, 1024, 8192}
 	manager, err := newDNSOwnershipManagerWithChurn(oversized, limits,
-		dnsChurnLimits{maxUnits: 8192, window: time.Minute}, time.Second, clock.Now)
+		dnsChurnLimits{maxUnits: 8192, window: time.Minute}, time.Second, newFakeClock().Now)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(17_472), manager.workMaxItems,
 		"oversized raw maps must not dilute the normal bound of min(capacity, two families, ownership edges)")
-	manager.physicalIPv4, manager.physicalIPv6 = 4096, 4096
-	manager.edgeCount, manager.trackedDomains = 8192, 1024
-	assert.Equal(t, uint64(1024), manager.slowPlanWorkCost(64),
-		"a maximum valid normal graph remains one full-equivalent pass with oversized backing maps")
 
-	manager.physicalIPv4, manager.physicalIPv6 = math.MaxUint32, math.MaxUint32
-	manager.edgeCount, manager.trackedDomains = 0, 0
-	assert.Equal(t, uint64(1024), manager.slowPlanWorkCost(1),
-		"restored provisional physical excess above normal ceilings clamps to a full-equivalent pass")
+	assert.Equal(t, uint64(1), manager.workUnits(0), "every plan costs at least one stable work unit")
+	assert.Equal(t, uint64(1), manager.workUnits(17))
+	assert.Equal(t, uint64(2), manager.workUnits(18))
+	assert.Equal(t, uint64(1024), manager.workUnits(17_472), "one pass over a maximum graph costs the immutable scale")
+	assert.Equal(t, uint64(2048), manager.workUnits(2*17_472), "a plan pays for every pass")
+	assert.Equal(t, uint64(math.MaxUint64), manager.workUnits(math.MaxUint64), "the conversion must not wrap")
+
+	manager.workBudget.charge(manager.now(), math.MaxUint64)
+	assert.Equal(t, uint64(8192), manager.workBudget.activeUnits, "a charge saturates at the immutable ceiling")
 }
 
 func TestDNSBudgetLowerBoundRejectsNewPhysicalKeyButAllowsZeroCostMetadataPressure(t *testing.T) {
@@ -898,14 +891,18 @@ func TestDNSFailedForwardReplacementDoesNotPruneBudgetOrAdvanceClock(t *testing.
 	assert.Equal(t, beforeClock, manager.lastClock)
 	assert.Greater(t, manager.workBudget.activeUnits, beforeWork,
 		"the expensive attempt is retained even though the downstream exact replacement failed")
+	for manager.workBudget.activeUnits < uint64(manager.currentWorkLimit()) {
+		require.ErrorIs(t, admitDNSLRUTest(t, manager, "new.example", "new.example", time.Hour, "192.0.2.2"), injected)
+	}
+	replaceCalls := ff.dnsReplaceCalls
 
 	ff.dnsReplaceErr = nil
 	clock.Advance(-30 * time.Second)
 	err = admitDNSLRUTest(t, manager, "new.example", "new.example", time.Hour, "192.0.2.2")
 	require.ErrorIs(t, err, errDNSAdmissionWorkBudget,
-		"a failed forward plan consumes work allowance, and the backward retry must retain that committed attempt history")
+		"failed forward plans consume work allowance, and the backward retry must retain that committed attempt history")
 	assert.Equal(t, beforeEntries, manager.entries)
-	assert.Equal(t, 1, ff.dnsReplaceCalls, "budget throttle must not make a second filter call")
+	assert.Equal(t, replaceCalls, ff.dnsReplaceCalls, "budget throttle must not make another filter call")
 }
 
 func TestDNSChurnPolicyLowerRaiseRetainsHistoryAndRejectsWindowChanges(t *testing.T) {

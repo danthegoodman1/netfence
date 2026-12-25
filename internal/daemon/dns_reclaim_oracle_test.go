@@ -108,18 +108,6 @@ func oracleAdmitDetailed(m *dnsOwnershipManager, req dnsAdmissionRequest) (dnsAd
 		}
 	}
 
-	// Slow planning clones and analyzes the bounded ownership graph. Account
-	// for that work in a distinct, stable-unit ledger before projection so even
-	// an impossible or filter-failed plan consumes its share of the rolling
-	// attempt allowance. This never commits or prunes the physical mutation
-	// ledger, whose reservation remains transactional with the exact-map write.
-	workCost := m.slowPlanWorkCost(len(deadlines))
-	workReservation, err := m.workBudget.reserveWork(observedAt, m.currentWorkLimit(), workCost)
-	if err != nil {
-		return dnsAdmissionOutcome{}, err
-	}
-	m.workBudget.commit(workReservation)
-
 	// Expiry, incoming ownership, LRU reclamation, and the final exact-map
 	// replacement are one projected transaction. A later capacity, budget, or
 	// kernel failure therefore leaves every pre-call live and expired edge

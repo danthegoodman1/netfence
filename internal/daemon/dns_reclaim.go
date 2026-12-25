@@ -90,6 +90,7 @@ func (q *dnsReclaimQueue[K]) lower(key K, rank dnsReclaimRank) {
 	if q == nil {
 		return
 	}
+	q.idx.m.planWork++
 	item := q.byKey[key]
 	if item == nil {
 		item = &dnsReclaimItem[K]{key: key, rank: rank}
@@ -113,6 +114,7 @@ func (q *dnsReclaimQueue[K]) lower(key K, rank dnsReclaimRank) {
 
 func (q *dnsReclaimQueue[K]) remove(key K) {
 	if q.has(key) {
+		q.idx.m.planWork++
 		heap.Remove(q, q.byKey[key].pos)
 		delete(q.byKey, key)
 	}
@@ -120,6 +122,7 @@ func (q *dnsReclaimQueue[K]) remove(key K) {
 
 // rerank moves one item to its exact rank.
 func (q *dnsReclaimQueue[K]) rerank(item *dnsReclaimItem[K]) {
+	q.idx.m.planWork++
 	rank, ok := q.exact(item.key)
 	if !ok {
 		q.remove(item.key)
@@ -174,6 +177,19 @@ type dnsQueryEdge struct {
 	owner dnsPolicyOwner
 }
 
+// dnsScansPerWorkItem is how many edges of one address a plan can scan in about
+// the time of one queue move.
+const dnsScansPerWorkItem = 16
+
+// scanned charges the current plan for reading every edge of one address.
+func (m *dnsOwnershipManager) scanned(edges int) {
+	m.planWork += uint64(edges / dnsScansPerWorkItem)
+}
+
+// visited charges the current plan for looking up, copying or filing addresses,
+// edges or queries, two to a work item.
+func (m *dnsOwnershipManager) visited(items int) { m.planWork += uint64(items) / 2 }
+
 func newDNSReclaimIndex(m *dnsOwnershipManager) *dnsReclaimIndex {
 	return &dnsReclaimIndex{m: m, owners: make(map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr])}
 }
@@ -193,9 +209,12 @@ func (idx *dnsReclaimIndex) eachAddress(fn func(netip.Addr)) {
 
 func (idx *dnsReclaimIndex) expiryQueue() *dnsReclaimQueue[netip.Addr] {
 	if idx.expiry == nil {
+		idx.m.visited(len(idx.m.entries))
 		idx.expiry = newDNSReclaimQueue(idx, len(idx.m.entries), idx.eachAddress, func(addr netip.Addr) (dnsReclaimRank, bool) {
 			rank := dnsReclaimRank{addr: addr}
-			idx.m.entries[addr].owners.each(func(_ dnsOwnershipKey, deadline time.Time) {
+			owners := idx.m.entries[addr].owners
+			idx.m.scanned(owners.len())
+			owners.each(func(_ dnsOwnershipKey, deadline time.Time) {
 				if !deadline.IsZero() && (rank.stamp.IsZero() || deadline.Before(rank.stamp)) {
 					rank.stamp = deadline
 				}
@@ -208,9 +227,11 @@ func (idx *dnsReclaimIndex) expiryQueue() *dnsReclaimQueue[netip.Addr] {
 
 func (idx *dnsReclaimIndex) edgeQueue() *dnsReclaimQueue[netip.Addr] {
 	if idx.edges == nil {
+		idx.m.visited(len(idx.m.entries))
 		idx.edges = newDNSReclaimQueue(idx, len(idx.m.entries), idx.eachAddress, func(addr netip.Addr) (dnsReclaimRank, bool) {
 			rank, found := dnsReclaimRank{addr: addr}, false
 			owners := idx.m.entries[addr].owners
+			idx.m.scanned(owners.len())
 			if owners.len() == 1 {
 				rank.collateral = 1
 			}
@@ -229,6 +250,7 @@ func (idx *dnsReclaimIndex) edgeQueue() *dnsReclaimQueue[netip.Addr] {
 func (idx *dnsReclaimIndex) addressQueues(family int) (keys, restored *dnsReclaimQueue[netip.Addr]) {
 	if idx.keys[family] == nil {
 		fill := func(pinned bool) *dnsReclaimQueue[netip.Addr] {
+			idx.m.visited(len(idx.m.entries))
 			return newDNSReclaimQueue(idx, 0, func(file func(netip.Addr)) {
 				for addr, entry := range idx.m.entries {
 					if dnsFamily(addr) == family && entryHasNormalOwner(entry) && entryHasProvisionalOwner(entry) == pinned {
@@ -248,9 +270,12 @@ func (idx *dnsReclaimIndex) addressQueues(family int) (keys, restored *dnsReclai
 func (idx *dnsReclaimIndex) ownerQueue(owner dnsPolicyOwner) *dnsReclaimQueue[netip.Addr] {
 	if idx.owners[owner] == nil {
 		refs := idx.m.ownerIPRefs[owner]
+		idx.m.visited(refs.uniqueLen())
 		idx.owners[owner] = newDNSReclaimQueue(idx, refs.uniqueLen(), refs.each, func(addr netip.Addr) (dnsReclaimRank, bool) {
 			rank := dnsReclaimRank{collateral: 1, addr: addr}
-			idx.m.entries[addr].owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
+			owners := idx.m.entries[addr].owners
+			idx.m.scanned(owners.len())
+			owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
 				if key.owner != owner {
 					rank.collateral = 0
 				} else if rank.stamp.Before(observed) {
@@ -268,6 +293,7 @@ func (idx *dnsReclaimIndex) ownerQueue(owner dnsPolicyOwner) *dnsReclaimQueue[ne
 // than a complete, more-useful single-address query.
 func (idx *dnsReclaimIndex) domainQueue() *dnsReclaimQueue[string] {
 	if idx.domains == nil {
+		idx.m.visited(len(idx.m.entries) + int(idx.m.edgeCount))
 		idx.queries = make(map[string]map[dnsQueryEdge]struct{})
 		for addr, entry := range idx.m.entries {
 			entry.owners.each(func(key dnsOwnershipKey, _ time.Time) { idx.fileQueryEdge(addr, key) })
@@ -278,6 +304,7 @@ func (idx *dnsReclaimIndex) domainQueue() *dnsReclaimQueue[string] {
 			}
 		}, func(query string) (dnsReclaimRank, bool) {
 			rank := dnsReclaimRank{query: query}
+			idx.m.visited(len(idx.queries[query]))
 			freed := make(map[netip.Addr]struct{})
 			for edge := range idx.queries[query] {
 				owners := idx.m.entries[edge.addr].owners
@@ -426,6 +453,7 @@ func (m *dnsOwnershipManager) expiryBacklogLimit() uint64 { return 8 + m.edgeCou
 // those edges. It stops once the count exceeds limit.
 func (m *dnsOwnershipManager) expiredAddresses(now time.Time, limit uint64) (addrs []netip.Addr, count uint64) {
 	if m.reclaim == nil {
+		m.scanned(len(m.entries) + int(m.edgeCount))
 		for addr, entry := range m.entries {
 			if edges := entry.owners.countExpired(now); edges != 0 {
 				count += uint64(edges)
@@ -446,7 +474,10 @@ func (m *dnsOwnershipManager) expiredAddresses(now time.Time, limit uint64) (add
 			continue
 		}
 		next = append(next, 2*i+1, 2*i+2)
-		if edges := m.entries[q.items[i].key].owners.countExpired(now); edges != 0 {
+		owners := m.entries[q.items[i].key].owners
+		m.planWork++
+		m.scanned(owners.len())
+		if edges := owners.countExpired(now); edges != 0 {
 			count += uint64(edges)
 			addrs = append(addrs, q.items[i].key)
 		} else {
@@ -473,6 +504,7 @@ type dnsReclaimPlan struct {
 }
 
 func (m *dnsOwnershipManager) newReclaimPlan(edge dnsOwnershipKey, incoming map[netip.Addr]time.Time) *dnsReclaimPlan {
+	m.planWork = uint64(len(incoming))
 	// The plan escapes. Copying keeps the caller's map on its stack, where a
 	// refresh allocates nothing; maps.Clone would let it escape too.
 	plan := &dnsReclaimPlan{m: m, edge: edge, incoming: make(map[netip.Addr]time.Time, len(incoming))}
@@ -483,6 +515,13 @@ func (m *dnsOwnershipManager) newReclaimPlan(edge dnsOwnershipKey, incoming map[
 		}
 	}
 	return plan
+}
+
+// dropMatching scans the edges of addr and removes those which match.
+func (p *dnsReclaimPlan) dropMatching(addr netip.Addr, match func(dnsOwnershipKey, time.Time) bool) {
+	owners := p.m.entries[addr].owners
+	p.m.scanned(owners.len())
+	p.drop(addr, owners.keys(match)...)
 }
 
 func (p *dnsReclaimPlan) drop(addr netip.Addr, keys ...dnsOwnershipKey) {
@@ -519,6 +558,9 @@ func (p *dnsReclaimPlan) expire(now time.Time) {
 	m := p.m
 	limit := m.expiryBacklogLimit()
 	addrs, count := m.expiredAddresses(now, limit)
+	if count > limit || m.reclaim == nil {
+		m.visited(len(m.entries) + int(m.edgeCount+m.trackedDomains))
+	}
 	if count <= limit {
 		if m.reclaim == nil {
 			// Recount first, so that an aggregate which drifted high cannot evict.
@@ -634,7 +676,7 @@ func (p *dnsReclaimPlan) takeOwner(addr netip.Addr) bool {
 	if _, incoming := p.incoming[addr]; incoming {
 		return false
 	}
-	p.drop(addr, p.m.entries[addr].owners.keys(func(key dnsOwnershipKey, _ time.Time) bool { return key.owner == p.edge.owner })...)
+	p.dropMatching(addr, func(key dnsOwnershipKey, _ time.Time) bool { return key.owner == p.edge.owner })
 	return true
 }
 
@@ -642,7 +684,9 @@ func (p *dnsReclaimPlan) takeEdge(addr netip.Addr) bool {
 	_, incoming := p.incoming[addr]
 	var victim dnsEdgeCandidate
 	found := false
-	p.m.entries[addr].owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
+	owners := p.m.entries[addr].owners
+	p.m.scanned(owners.len())
+	owners.eachObserved(func(key dnsOwnershipKey, _, observed time.Time) {
 		candidate := dnsEdgeCandidate{addr: addr, edge: key, observed: observed}
 		if key.owner.kind == dnsOwnerProvisional || (incoming && key == p.edge) || (found && !lessDNSEdgeCandidate(candidate, victim)) {
 			return
@@ -659,7 +703,7 @@ func (p *dnsReclaimPlan) takeAddress(addr netip.Addr) bool {
 	if _, incoming := p.incoming[addr]; incoming {
 		return false
 	}
-	p.drop(addr, p.m.entries[addr].owners.keys(func(key dnsOwnershipKey, _ time.Time) bool { return key.owner.kind != dnsOwnerProvisional })...)
+	p.dropMatching(addr, func(key dnsOwnershipKey, _ time.Time) bool { return key.owner.kind != dnsOwnerProvisional })
 	return true
 }
 

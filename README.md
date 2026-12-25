@@ -284,17 +284,21 @@ changed by the control plane, and changing the daemon ceiling/window requires
 a restart. Lowering and later raising an attachment limit does not forget
 still-active history.
 
-A separate rolling work ledger bounds expensive ownership-graph planning. Fast
-refreshes and ordinary admissions never touch it. Before a pressure path plans
-reclamation, Netfence charges stable work units derived from current
-physical keys, ownership edges, tracked domains, and response size relative to
-their immutable daemon/map ceilings. That attempt charge is retained even when
-the plan proves impossible or a later exact-map transaction fails, closing the
-zero-mutation retry path for CPU/allocation pressure without changing the
-transactional physical-churn accounting above. At the default ceilings, the
-allowance admits eight maximum-equivalent graph passes per window; lowering
-`DnsConfig.max_churn_units` retains at least one. Lowering and later raising the
-limit never rescales or forgets active work history.
+A separate rolling work ledger bounds eviction planning. Fast refreshes and
+ordinary admissions never touch it. A response under pressure may plan while any
+allowance remains, and then pays for the work it did: the edges it read,
+reclaimed or restored and the index entries it filed or moved. The charge stands
+when the plan proves impossible or the exact-map transaction fails, so retries
+which change nothing still spend the allowance. The physical-churn accounting
+above stays transactional.
+
+Work units are fixed by the immutable daemon/map ceilings. At the default
+ceilings the allowance pays for eight passes over a maximum graph per window,
+or for about 8,000 evictions of a single-address host, so ordinary turnover
+meets the physical-churn ceiling first. The last plan in a window may overrun
+the allowance by its own cost. Lowering `DnsConfig.max_churn_units` retains at
+least one pass. Lowering and later raising the limit never rescales or forgets
+active work history.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`
