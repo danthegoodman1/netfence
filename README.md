@@ -176,6 +176,9 @@ dns:
   # DnsConfig.max_churn_units may only lower the daemon ceiling.
   max_churn_units: 8192
   churn_window: 1m
+  # Once the planning allowance is spent, let new hosts replace hosts which
+  # nobody has resolved for this long. Zero, the default, returns SERVFAIL.
+  evict_idle_after: 0s
 ```
 
 Attach returns the concrete `dns_address`; configure that exact address as the
@@ -297,6 +300,17 @@ transactional physical-churn accounting above. At the default ceilings, the
 allowance admits eight maximum-equivalent graph passes per window; lowering
 `DnsConfig.max_churn_units` retains at least one. Lowering and later raising the
 limit never rescales or forgets active work history.
+
+`dns.evict_idle_after` keeps new hosts resolving after that allowance is spent.
+An admission which meets the tracked-domain or per-policy-domain limit may then
+evict the addresses which nobody has resolved for the longest time, if that time
+is at least the setting. An attachment at its tracked-domain limit admits about
+`max_tracked_domains` new hosts per `evict_idle_after`: 1,024 a minute when the
+setting is `1m`. These evictions spend churn units as usual and read only the
+index, which they may rebuild eight times per churn window. An evicted address
+closes to the connections which still use it, even before its TTL ends, so choose
+a time longer than your workloads hold a connection without resolving its host
+again. The default, zero, turns this off.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`

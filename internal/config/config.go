@@ -79,6 +79,11 @@ type DNSConfig struct {
 	// the daemon generation so a control-plane update cannot silently weaken
 	// rate limiting by shortening the window. Zero uses one minute.
 	ChurnWindow time.Duration `mapstructure:"churn_window"`
+	// EvictIdleAfter lets new hosts replace old ones after the slow-planning work
+	// allowance is spent, until the churn budget runs out too. Only hosts which
+	// nobody has resolved for this long give way, and an address may leave the
+	// filter before its TTL ends. Zero, the default, returns SERVFAIL instead.
+	EvictIdleAfter time.Duration `mapstructure:"evict_idle_after"`
 }
 
 type FilterConfig struct {
@@ -180,6 +185,7 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("dns.min_filter_ttl", 60*time.Second)
 	v.SetDefault("dns.max_churn_units", 8192)
 	v.SetDefault("dns.churn_window", time.Minute)
+	v.SetDefault("dns.evict_idle_after", 0)
 	v.SetDefault("filter.max_rule_entries", 4096)
 	v.SetDefault("filter.max_dns_rule_entries", 4096)
 	v.SetDefault("filter.bpf_pin_dir", "/sys/fs/bpf/netfence")
@@ -231,6 +237,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DNS.ChurnWindow < 0 {
 		return fmt.Errorf("dns.churn_window must not be negative")
+	}
+	if c.DNS.EvictIdleAfter < 0 {
+		return fmt.Errorf("dns.evict_idle_after must not be negative")
 	}
 	if c.DNS.QueryTimeout < 0 {
 		return fmt.Errorf("dns.query_timeout must not be negative")

@@ -602,7 +602,9 @@ type dnsOwnershipManager struct {
 	reclaim             *dnsReclaimIndex // nil until an admission needs it
 	reclaimRest         int              // plans which must leave the index alone
 	reclaimPlans        uint64
-	reclaimOff          bool // an audit found the index wrong
+	reclaimOff          bool          // an audit found the index wrong
+	evictIdleAfter      time.Duration // zero disables idle eviction
+	idleFilled          time.Time     // when idle eviction last filled a queue
 	workScale           uint32
 	workMaxItems        uint64
 	lastClock           time.Time
@@ -955,6 +957,9 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	workCost := m.slowPlanWorkCost(len(deadlines))
 	workReservation, err := m.workBudget.reserveWork(observedAt, m.currentWorkLimit(), workCost)
 	if err != nil {
+		if idle := m.planIdle(edge, deadlines, observedAt); idle != nil {
+			return m.commitIndexed(idle, observedAt)
+		}
 		return dnsAdmissionOutcome{}, err
 	}
 	m.workBudget.commit(workReservation)

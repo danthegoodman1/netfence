@@ -59,6 +59,8 @@ type Server struct {
 	// dnsMinFilterTTL floors the lifetime of DNS-resolved IPs in the filter
 	// (see config dns.min_filter_ttl).
 	dnsMinFilterTTL time.Duration
+	// dnsEvictIdleAfter is dns.evict_idle_after; zero turns idle eviction off.
+	dnsEvictIdleAfter time.Duration
 	// dnsListenIP is the concrete, startup-resolved listener address returned
 	// to workloads and protected in each attachment's allow map. Wildcard
 	// listeners are rejected because they are not usable resolver endpoints.
@@ -520,6 +522,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		ttlJanitorInterval:   janitorInterval,
 		janitorStop:          make(chan struct{}),
 		dnsMinFilterTTL:      dnsMinFilterTTL,
+		dnsEvictIdleAfter:    cfg.DNS.EvictIdleAfter,
 		dnsListenIP:          dnsListenIP,
 		defaultDNSUpstream:   defaultUpstreams[0],
 		maxRuleEntries:       maxRuleEntries,

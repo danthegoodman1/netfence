@@ -111,3 +111,23 @@ func BenchmarkDNSKernelQueryEvicting(b *testing.B) {
 		})
 	}
 }
+
+// TestDNSResolverEvictsIdleHosts resolves 20 new hosts a second over UDP, with
+// two addresses each, and counts the answers of the third minute.
+func TestDNSResolverEvictsIdleHosts(t *testing.T) {
+	for idleAfter, want := range map[time.Duration]int{0: 27, time.Minute: 1024} {
+		t.Run(idleAfter.String(), func(t *testing.T) {
+			m, resolve := newDNSHostResolver(t, 2, 50*time.Millisecond, dnsChurnLimits{maxUnits: 8192, window: time.Minute})
+			m.evictIdleAfter = idleAfter
+			answered := 0
+			for host := range 3 * 1200 {
+				if rcode, _ := resolve(host); host >= 2*1200 && rcode == dns.RcodeSuccess {
+					answered++
+				}
+			}
+			if answered < want-3 || answered > want+3 {
+				t.Fatalf("answered %d new hosts in the third minute, want %d", answered, want)
+			}
+		})
+	}
+}

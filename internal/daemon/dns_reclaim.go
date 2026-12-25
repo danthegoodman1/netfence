@@ -142,6 +142,7 @@ type dnsReclaimIndex struct {
 	// configures. It fills with domains.
 	queries map[string]map[dnsQueryEdge]struct{}
 	domains *dnsReclaimQueue[string]
+	aged    *dnsReclaimQueue[string] // the same queries by age alone
 	owners  map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
 }
 
@@ -230,12 +231,17 @@ func (idx *dnsReclaimIndex) inserted(addr netip.Addr, first, key dnsOwnershipKey
 		idx.file(addr, key)
 		for _, query := range []string{first.query, key.query} {
 			if idx.queries[query] != nil {
-				idx.domains.touch(query)
+				idx.touchQuery(query)
 			}
 		}
 	}
 	idx.owners[first.owner].touch(addr)
 	idx.owners[key.owner].touch(addr)
+}
+
+func (idx *dnsReclaimIndex) touchQuery(query string) {
+	idx.domains.touch(query)
+	idx.aged.touch(query)
 }
 
 // released follows a removed edge. owned reports whether another query still
@@ -246,10 +252,11 @@ func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned
 	}
 	if edges := idx.queries[key.query]; edges != nil {
 		if delete(edges, dnsQueryEdge{addr, key.owner}); len(edges) != 0 {
-			idx.domains.touch(key.query)
+			idx.touchQuery(key.query)
 		} else {
 			delete(idx.queries, key.query)
 			idx.domains.remove(key.query)
+			idx.aged.remove(key.query)
 		}
 	}
 	if owned {
@@ -265,8 +272,13 @@ func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned
 // while the clock stands still, when a lower address can tie its newest
 // observation.
 func (idx *dnsReclaimIndex) refreshed(query string, observed time.Time) {
-	if idx != nil && idx.queries[query] != nil && !idx.domains.byKey[query].rank.stamp.Before(observed) {
-		idx.domains.touch(query)
+	if idx == nil {
+		return
+	}
+	for _, q := range []*dnsReclaimQueue[string]{idx.domains, idx.aged} {
+		if q != nil && q.byKey[query] != nil && !q.byKey[query].rank.stamp.Before(observed) {
+			q.touch(query)
+		}
 	}
 }
 
@@ -518,7 +530,7 @@ func (p *dnsReclaimPlan) drop(addr netip.Addr, key dnsOwnershipKey) bool {
 		}
 	}
 	if p.idx.queries[key.query] != nil {
-		p.idx.domains.touch(key.query)
+		p.idx.touchQuery(key.query)
 	}
 	p.idx.owners[key.owner].touch(addr)
 	p.addrLeft[addr]--

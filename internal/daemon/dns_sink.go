@@ -62,6 +62,7 @@ func (s *Server) newDNSFilterSink(id string, f filter.Filter) (*dnsFilterSink, e
 	if err != nil {
 		return nil, err
 	}
+	manager.evictIdleAfter = s.dnsEvictIdleAfter
 	return &dnsFilterSink{
 		server:  s,
 		id:      id,

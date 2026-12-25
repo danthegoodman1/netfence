@@ -114,6 +114,25 @@ func TestDNSChurnDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestDNSEvictIdleAfterIsOptIn(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.EvictIdleAfter != 0 {
+		t.Fatalf("dns.evict_idle_after = %s, want 0", cfg.DNS.EvictIdleAfter)
+	}
+	t.Setenv("NETFENCE_DNS_EVICT_IDLE_AFTER", "5m")
+	if cfg, err = Load(""); err != nil || cfg.DNS.EvictIdleAfter != 5*time.Minute {
+		t.Fatalf("dns.evict_idle_after = %v, %v, want 5m", cfg, err)
+	}
+	invalid := validBase()
+	invalid.DNS.EvictIdleAfter = -time.Second
+	if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "dns.evict_idle_after") {
+		t.Fatalf("a negative time should name its setting, got %v", err)
+	}
+}
+
 // validBase returns a Config that passes every non-control-plane Validate
 // check, so control-plane cases only exercise the invariant under test.
 func validBase() *Config {
