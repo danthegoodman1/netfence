@@ -705,10 +705,11 @@ func connectDecidingControlPlane(t testing.TB, server *Server, a *proxyAttachmen
 		done := startConnect(client, ctx)
 		t.Cleanup(func() { cancel(); <-done })
 		require.Eventually(t, func() bool {
-			if cp.register != nil {
-				return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED && server.heldDNSDecisionBytes() == 0
+			// The last stream's SyncAck counts until the new stream connects.
+			if client.State() != apiv1.ConnectionState_CONNECTION_STATE_CONNECTED {
+				return false
 			}
-			return client.isSynced()
+			return client.isSynced() || cp.register != nil && server.heldDNSDecisionBytes() == 0
 		}, 5*time.Second, time.Millisecond)
 		return done
 	}
