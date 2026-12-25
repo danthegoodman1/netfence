@@ -225,7 +225,8 @@ that is shorter. A freed slot goes to the newest waiter, whose client is the
 likeliest to still want the answer. The slot of a query slower than that limit
 goes to the next arrival instead, so waiters can expire while slots stand free.
 Waiters also leave a quarter of `max_global_queries` free, 1,024 at the default,
-so queries that arrive at other attachments still find a slot during a burst.
+for new queries from any attachment. When more than 24 attachments burst at once,
+these can run out and queries are dropped.
 Only plain queries wait: one question and at most an OPT record with eight
 options.
 

@@ -307,6 +307,55 @@ func TestDNSWaiterResumesWhenHeadroomReturns(t *testing.T) {
 	})
 }
 
+func TestDNSAttachmentsTakeTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := newGlobalDNSResources(config.DNSConfig{MaxGlobalQueries: 16})
+		a, b, crowd := newSlotServer(t, 2, 4, *global), newSlotServer(t, 2, 4, *global), newSlotServer(t, 12, 4, *global)
+		for _, s := range []*slotServer{a, b} {
+			for i := range 4 {
+				s.query(fmt.Sprint(i))
+			}
+		}
+		for i := range 12 {
+			crowd.query(fmt.Sprint(i))
+		}
+		for _, s := range []*slotServer{a, b} {
+			s.complete("0")
+			s.complete("1")
+		}
+		var turns [][2]int
+		for i := range 4 {
+			crowd.complete(fmt.Sprint(i))
+			turns = append(turns, [2]int{len(a.started) - 2, len(b.started) - 2})
+		}
+		require.Equal(t, [][2]int{{1, 0}, {1, 1}, {2, 1}, {2, 2}}, turns)
+	})
+}
+
+// A waiter that gets its turn while its attachment stops passes the slot on.
+func TestDNSStoppingWaiterPassesTurnOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := newGlobalDNSResources(config.DNSConfig{MaxGlobalQueries: 4})
+		stopping, other := newSlotServer(t, 1, 1, *global), newSlotServer(t, 1, 1, *global)
+		stopping.query("active")
+		stopping.query("waiter")
+		require.True(t, acquireDNSSlots(other.resources.queries, global.queries))
+		other.query("waiter")
+		global.queries <- struct{}{}
+		global.queries <- struct{}{}
+		stopping.complete("active")
+
+		global.turnQueue.mu.Lock()
+		stopping.cancelQueries()
+		other.freeSlotLocked()
+		require.Empty(t, stopping.resources.waiting, "the stopping waiter has the turn")
+		global.turnQueue.mu.Unlock()
+		synctest.Wait()
+		require.Equal(t, []string{"active"}, stopping.started)
+		require.Equal(t, []string{"waiter"}, other.started)
+	})
+}
+
 func TestDNSWaitingQueryUsesPolicyAtAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newSlotServer(t, 1, 1, dnsResources{})
