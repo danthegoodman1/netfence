@@ -277,6 +277,15 @@ normal DNS metadata sharing that key may still be reclaimed. Authoritative
 control-plane/system allows and every deny remain in separate LPM tiers and
 are never candidates for DNS reclamation.
 
+A full reclamation plan scans the whole ownership graph. An attachment which
+meets its tracked-domain or per-policy-domain limit also keeps an index of the
+next hosts to evict, and finds the same victims from it without the scan. The
+full plan still decides when the edge or family limit binds, restored keys
+remain, or more than 256 edges have expired. It also checks one indexed plan in
+1,024; a different answer switches that attachment to full plans for good and
+logs an error. The index takes up to 2.5 MB at the default ceilings, and an
+expiry pass frees it a minute after the last indexed plan.
+
 The rolling per-attachment churn budget charges one unit for a new physical
 exact key and one for each live physical DNS key evicted; a full old-to-new
 replacement therefore costs two. Refreshes, logical-only reclamation, expiry,
