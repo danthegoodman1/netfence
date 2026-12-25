@@ -695,6 +695,11 @@ func newDNSOwnershipManagerWithChurn(f filter.Filter, limits dnsAdmissionLimits,
 		churnLimits:   churn,
 		churnBudget:   newDNSChurnBudget(churn),
 	}
+	m.now = func() time.Time {
+		t := now()
+		m.expiry.observe(t)
+		return t
+	}
 	if f == nil {
 		m.capacity = filter.DNSAllowOccupancy{
 			IPv4Capacity: limits.maxIPsPerFamily,
@@ -1883,8 +1888,8 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 // with an expired one. Permanent and provisional owners survive.
 //
 // The scan limit is at most minTTL. Every edge admitted after a scan lives for
-// at least minTTL, so it expires after the next scan and admissions leave the
-// bound alone.
+// at least minTTL, so it expires no earlier than the next scan and admissions
+// leave the bound alone.
 func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
 	m.lateEdges = 0
 	if !m.expiry.due(now) {

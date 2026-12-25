@@ -231,6 +231,8 @@ func TestDNSExpiryBoundMatchesFullScan(t *testing.T) {
 				for _, ff := range filters {
 					ff.dnsRemoveErr, ff.dnsAddErr, ff.dnsReplaceErr = remove, change, change
 				}
+			case op < 63:
+				now = now.Add(-time.Duration(rng.Intn(15000)) * time.Millisecond)
 			default:
 				now = stepClock(rng, now)
 				if bound := managers[0].expiry; bound.due(now) {

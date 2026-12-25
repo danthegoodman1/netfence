@@ -17,14 +17,20 @@ type expiryBound struct {
 }
 
 func (b *expiryBound) due(now time.Time) bool {
-	if now.Before(b.seen) {
-		*b = expiryBound{} // the clock stepped back, so new deadlines can precede next
-	}
+	b.observe(now)
 	if !now.Before(b.next) {
 		return true
 	}
 	b.seen = now
 	return false
+}
+
+// observe forgets the bound if the clock stepped back, because new deadlines can
+// then fall before next.
+func (b *expiryBound) observe(now time.Time) {
+	if now.Before(b.seen) {
+		*b = expiryBound{}
+	}
 }
 
 // scan starts a full scan, which must visit every deadline. The registry stays
