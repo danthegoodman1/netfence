@@ -70,7 +70,7 @@ func TestDNSDecisionReuseMatchesModel(t *testing.T) {
 	if testing.Short() {
 		seeds = 5
 	}
-	var reuses, asks, overtaken, readmitted int
+	var reuses, asks, overtaken, readmitted, forwarded int
 	for seed := range seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			w := newDecisionWorld(t, uint64(seed))
@@ -79,12 +79,14 @@ func TestDNSDecisionReuseMatchesModel(t *testing.T) {
 			}
 			reuses, asks = reuses+w.reuses, asks+w.asks
 			overtaken, readmitted = overtaken+w.overtaken, readmitted+w.readmitted
+			forwarded += w.forwarded
 		})
 	}
-	t.Logf("%d reuses, %d questions, %d answers overtaken by a change, %d evicted addresses admitted again", reuses, asks, overtaken, readmitted)
+	t.Logf("%d reuses, %d questions, %d answers overtaken by a change, %d evicted addresses admitted again, %d lookups resolved upstream", reuses, asks, overtaken, readmitted, forwarded)
 	require.Greater(t, reuses, 100*seeds)
 	require.Greater(t, overtaken, 10*seeds)
 	require.Greater(t, readmitted, seeds)
+	require.Greater(t, forwarded, seeds)
 }
 
 type decisionWorld struct {
@@ -99,7 +101,9 @@ type decisionWorld struct {
 	serial   int        // makes every address unique, so an answer names its origin
 	resolved []string
 
-	reuses, asks, overtaken, readmitted int
+	reuses, asks, overtaken, readmitted, forwarded int
+
+	dropped int // queries in a row that the host lost on the way upstream
 }
 
 const modelUpstreamTTL = 45
@@ -163,7 +167,9 @@ func (w *decisionWorld) decision() DnsProxyDecision {
 		TTLSeconds:      pick[uint32](w.r, 0, 1, 2, 30, 90, 600),
 		LifetimeSeconds: pick[uint32](w.r, 0, 1, 10, 60, 299, 300, 301, 100_000),
 	}
-	if w.r.IntN(3) != 0 {
+	// Each lookup without override addresses opens a socket and leaves a flow in
+	// the host's connection table, which other processes share.
+	if w.r.IntN(60) != 0 {
 		for range 1 + w.r.IntN(3) {
 			decision.IPs = append(decision.IPs, w.address())
 		}
@@ -241,7 +247,18 @@ func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 	}
 	if len(decision.IPs) == 0 {
 		// Without override addresses, reuse still resolves upstream every time.
+		if len(resolved) == 0 && w.dropped < 200 {
+			// A host whose connection table is full drops the query. The daemon
+			// must refuse this lookup and resolve a later one.
+			require.Equal(w.t, dns.RcodeServerFailure, resp.Rcode)
+			w.dropped++
+			time.Sleep(10 * time.Millisecond)
+			w.lookup(m, name, qtype)
+			return
+		}
 		require.Len(w.t, resolved, 1)
+		w.dropped = 0
+		w.forwarded++
 		if !decision.AddToFilter {
 			require.Equal(w.t, dns.RcodeServerFailure, resp.Rcode)
 			return
