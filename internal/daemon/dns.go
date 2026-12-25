@@ -878,7 +878,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		if snapshot.proxyFunc == nil {
-			s.failures.event(dnsFailureProxyUnavailable).Str("domain", domain).Msg("DNS proxy unavailable")
+			s.failures.event(dnsFailureProxyUnavailable, nil).Str("domain", domain).Msg("DNS proxy unavailable")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -888,7 +888,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		// preserving the original question name in the eventual DNS response.
 		decision, err := snapshot.proxyFunc(queryCtx, dns.Fqdn(snapshot.queryDomain), queryType)
 		if err != nil {
-			s.failures.event(dnsFailureProxyQuery).Err(err).Str("domain", domain).Msg("control plane query failed")
+			s.failures.event(dnsFailureProxyQuery, err).Str("domain", domain).Msg("control plane query failed")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -903,7 +903,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		if len(decision.IPs) > 0 {
 			resp, err := s.proxyResponse(req, domain, decision.IPs, decision.TTLSeconds)
 			if err != nil {
-				s.failures.event(dnsFailureProxyAnswer).Err(err).Str("domain", domain).Msg("invalid proxy override response")
+				s.failures.event(dnsFailureProxyAnswer, err).Str("domain", domain).Msg("invalid proxy override response")
 				s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 				return
 			}
@@ -920,7 +920,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams)
 	if err != nil {
-		s.failures.event(upstreamFailureKind(err)).Err(err).Str("domain", domain).Msg("upstream DNS query failed")
+		s.failures.event(upstreamFailureKind(err), err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
@@ -1014,13 +1014,17 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		s.mu.RUnlock()
 		done()
 		admissionErr := errors.Join(err, failClosedErr)
-		if isDNSAdmissionPressure(err) && !errors.Is(err, filter.ErrDNSAllowRollback) {
+		if errors.Is(err, filter.ErrDNSAllowRollback) {
+			// This quarantine closes admission until a restart, so it happens
+			// once and always shows.
+			s.logger.Warn().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
+		} else if isDNSAdmissionPressure(err) {
 			// The production sink owns the rate-limited capacity warning and
 			// cumulative counter. Keep per-query diagnostics below Warn so
 			// sustained resolver pressure cannot bypass that limiter.
 			s.logger.Debug().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response rejected by bounded admission pressure")
 		} else {
-			s.failures.event(dnsFailureAdmission).Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
+			s.failures.event(dnsFailureAdmission, admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
 		}
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
@@ -1102,7 +1106,7 @@ func (s *DNSServer) writeOutcome(w dns.ResponseWriter, req, resp *dns.Msg, outco
 	}
 	if err := w.WriteMsg(resp); err != nil {
 		s.queriesErrors.Add(1)
-		s.failures.event(dnsFailureResponseWrite).Err(err).Msg("failed to write DNS response")
+		s.failures.event(dnsFailureResponseWrite, err).Msg("failed to write DNS response")
 		return
 	}
 	switch outcome {

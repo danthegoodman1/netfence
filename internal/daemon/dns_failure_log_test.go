@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,8 +18,33 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/danthegoodman1/netfence/pkg/filter"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
+
+// logBuffer holds log lines that request and timer goroutines write.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *logBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
 
 type dnsLogLine struct {
 	Level      string
@@ -26,11 +53,12 @@ type dnsLogLine struct {
 	Error      string
 	Failure    string
 	Suppressed int
+	LastError  string `json:"last_error"`
 }
 
-func dnsLogLines(t *testing.T, logs *bytes.Buffer) (failures, reports []dnsLogLine) {
+func dnsLogLines(t *testing.T, logs *logBuffer) (failures, reports []dnsLogLine) {
 	t.Helper()
-	decoder := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+	decoder := json.NewDecoder(strings.NewReader(logs.String()))
 	for {
 		var line dnsLogLine
 		err := decoder.Decode(&line)
@@ -81,9 +109,9 @@ func TestDNSFailureLogLimitsEveryKind(t *testing.T) {
 			if tt.writer == nil {
 				tt.writer = &captureDNSWriter{}
 			}
-			var logs bytes.Buffer
+			var logs logBuffer
 			sink := &recordingSink{err: errors.New("injected admission failure")}
-			server := NewDNSServer("att-1", "127.0.0.1:0", tt.upstream, zerolog.New(zerolog.SyncWriter(&logs)), sink, tt.proxy)
+			server := NewDNSServer("att-1", "127.0.0.1:0", tt.upstream, zerolog.New(&logs), sink, tt.proxy)
 			require.NoError(t, server.SetMode(tt.mode))
 			require.NoError(t, server.Start())
 			for range queries {
@@ -109,8 +137,8 @@ func TestDNSFailureLogLimitsEveryKind(t *testing.T) {
 
 func TestDNSFailureLogReportsAfterTheFloodEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var logs bytes.Buffer
-		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(zerolog.SyncWriter(&logs)), nil, failingProxy)
+		var logs logBuffer
+		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(&logs), nil, failingProxy)
 		require.NoError(t, server.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
 
 		for range 1000 {
@@ -141,8 +169,8 @@ func TestDNSFailureLogReportsAfterTheFloodEnds(t *testing.T) {
 func TestDNSFailureLogAccountsForEveryConcurrentFailure(t *testing.T) {
 	const clients, queries = 8, 2000
 	synctest.Test(t, func(t *testing.T) {
-		var logs bytes.Buffer
-		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(zerolog.SyncWriter(&logs)), nil, failingProxy)
+		var logs logBuffer
+		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(&logs), nil, failingProxy)
 		require.NoError(t, server.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
 
 		var wg sync.WaitGroup
@@ -171,8 +199,8 @@ func TestDNSFailureLogAccountsForEveryConcurrentFailure(t *testing.T) {
 }
 
 func TestDNSFailureLogFloodHidesNoOtherFailure(t *testing.T) {
-	var logs bytes.Buffer
-	logger := zerolog.New(zerolog.SyncWriter(&logs))
+	var logs logBuffer
+	logger := zerolog.New(&logs)
 	noisy := NewDNSServer("noisy", "127.0.0.1:1001", startRcodeUpstream(t, dns.RcodeServerFailure), logger, nil, nil)
 	quiet := NewDNSServer("quiet", "127.0.0.1:1002", startRcodeUpstream(t, dns.RcodeRefused), logger, nil, nil)
 	for range 50 {
@@ -195,12 +223,68 @@ func TestDNSFailureLogFloodHidesNoOtherFailure(t *testing.T) {
 }
 
 func TestDNSFailureLogKeepsEveryLineAtDebug(t *testing.T) {
-	var logs bytes.Buffer
+	var logs logBuffer
 	server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(&logs).Level(zerolog.DebugLevel), nil, failingProxy)
 	require.NoError(t, server.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
 	for range 20 {
 		queryServer(server, "example.com", dns.TypeA)
 	}
-	assert.Equal(t, 20, bytes.Count(logs.Bytes(), []byte("control plane query failed")))
-	assert.Equal(t, 15, bytes.Count(logs.Bytes(), []byte(`"level":"debug"`)))
+	assert.Equal(t, 20, strings.Count(logs.String(), "control plane query failed"))
+	assert.Equal(t, 15, strings.Count(logs.String(), `"level":"debug"`))
+}
+
+func TestDNSFailureLogReportsTheLastSuppressedError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs logBuffer
+		reason := errors.New("old reason")
+		server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.New(&logs), nil,
+			func(context.Context, string, string) (DnsProxyDecision, error) { return DnsProxyDecision{}, reason })
+		require.NoError(t, server.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
+		for range 10 {
+			queryServer(server, "example.com", dns.TypeA)
+		}
+		reason = errors.New("new reason")
+		queryServer(server, "example.com", dns.TypeA)
+		time.Sleep(dnsFailureLogWindow)
+		synctest.Wait()
+
+		failures, reports := dnsLogLines(t, &logs)
+		require.Len(t, failures, 5)
+		for _, line := range failures {
+			assert.Equal(t, "old reason", line.Error)
+		}
+		require.Len(t, reports, 1)
+		assert.Equal(t, "new reason", reports[0].LastError)
+	})
+}
+
+// An ambiguous rollback on an attachment that is already degraded has one
+// line. Ordinary admission failures before it must leave that line visible.
+func TestDNSFailureLogAlwaysShowsAnAmbiguousRollback(t *testing.T) {
+	server, _, id, ff, dnsServer := newTestServerWithAttachment(t)
+	var logs logBuffer
+	logger := zerolog.New(&logs).Level(zerolog.InfoLevel)
+	server.logger, dnsServer.logger, dnsServer.failures.logger = logger, logger, logger
+	require.NoError(t, server.ReplaceDNSRules(id, apiv1.DnsMode_DNS_MODE_ALLOWLIST,
+		[]*apiv1.DomainEntry{{Domain: "example.com"}}, nil, []string{startTestUpstream(t)}))
+	cidr := mustCIDR(t, "192.0.2.0/24")
+	require.NoError(t, server.AllowCIDR(id, cidr, 0))
+	ff.removeAllowErr = syscall.EIO
+	require.Error(t, server.RemoveAllowedCIDR(id, cidr))
+	require.NotEmpty(t, server.attachments[id].info.PolicyDegradedReason)
+
+	ff.dnsAddErr = syscall.EIO
+	for range dnsFailureLogBurst {
+		queryServer(dnsServer, "example.com", dns.TypeA)
+	}
+	logs.Reset()
+	ff.dnsAddErr = errors.Join(syscall.EIO, filter.ErrDNSAllowRollback)
+	for range 20 {
+		assert.Equal(t, dns.RcodeServerFailure, queryServer(dnsServer, "example.com", dns.TypeA).Rcode)
+	}
+	require.True(t, server.attachments[id].mutationsClosed)
+	failures, _ := dnsLogLines(t, &logs)
+	require.Len(t, failures, 1, "closed admission allows one rollback")
+	assert.Equal(t, "warn", failures[0].Level)
+	assert.Contains(t, failures[0].Error, filter.ErrDNSAllowRollback.Error())
 }

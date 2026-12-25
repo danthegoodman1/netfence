@@ -3,7 +3,7 @@ package daemon
 import (
 	"errors"
 	"net"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -11,7 +11,7 @@ import (
 
 // A workload can make every query fail. In each window an attachment logs the
 // first dnsFailureLogBurst failures of a kind at that kind's level and the
-// rest at Debug, then logs how many went to Debug.
+// rest at Debug, then logs how many went to Debug and the last one's error.
 const (
 	dnsFailureLogWindow = 30 * time.Second
 	dnsFailureLogBurst  = 5
@@ -56,32 +56,50 @@ func upstreamFailureKind(err error) dnsFailureKind {
 // dnsFailureLog limits one attachment's per-query failure lines. Its timers
 // outlive the DNSServer by up to one window, so it holds no reference to it.
 type dnsFailureLog struct {
-	logger zerolog.Logger
-	counts [dnsFailureKinds]atomic.Uint64
+	logger  zerolog.Logger
+	mu      sync.Mutex
+	windows [dnsFailureKinds]dnsFailureWindow
+}
+
+type dnsFailureWindow struct {
+	count uint64
+	last  error // the latest failure past the burst
 }
 
 // event starts the log line for one failure. The first failure of a window
 // schedules that window's report.
-func (l *dnsFailureLog) event(kind dnsFailureKind) *zerolog.Event {
-	count := l.counts[kind].Add(1)
+func (l *dnsFailureLog) event(kind dnsFailureKind, err error) *zerolog.Event {
+	l.mu.Lock()
+	window := &l.windows[kind]
+	window.count++
+	count := window.count
+	if count > dnsFailureLogBurst {
+		window.last = err
+	}
+	l.mu.Unlock()
 	if count == 1 {
 		time.AfterFunc(dnsFailureLogWindow, func() { l.report(kind) })
 	}
+	level := dnsFailures[kind].level
 	if count > dnsFailureLogBurst {
-		return l.logger.Debug()
+		level = zerolog.DebugLevel
 	}
-	return l.logger.WithLevel(dnsFailures[kind].level)
+	return l.logger.WithLevel(level).Err(err)
 }
 
 // report closes the kind's window and logs how many failures it suppressed.
 func (l *dnsFailureLog) report(kind dnsFailureKind) {
-	count := l.counts[kind].Swap(0)
-	if count <= dnsFailureLogBurst {
+	l.mu.Lock()
+	window := l.windows[kind]
+	l.windows[kind] = dnsFailureWindow{}
+	l.mu.Unlock()
+	if window.count <= dnsFailureLogBurst {
 		return
 	}
 	l.logger.WithLevel(dnsFailures[kind].level).
 		Str("failure", dnsFailures[kind].name).
-		Uint64("suppressed", count-dnsFailureLogBurst).
+		Uint64("suppressed", window.count-dnsFailureLogBurst).
+		AnErr("last_error", window.last).
 		Msg("repeated DNS failures logged only at debug level; dns_queries_errors counts every failure")
 }
 
