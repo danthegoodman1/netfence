@@ -77,6 +77,9 @@ type DNSServer struct {
 	churnLimits    dnsChurnLimits
 	churnCeiling   dnsChurnLimits
 
+	leaseWriteLimit time.Duration
+	lateWrites      atomic.Int64 // answers past leaseWriteLimit
+
 	serverMu        sync.Mutex
 	udp             *dns.Server
 	tcp             *dns.Server
@@ -96,8 +99,6 @@ type DNSServer struct {
 	resources       dnsResources
 	globalResources dnsResources
 	queryTimeout    time.Duration
-	leaseWriteLimit time.Duration
-	lateWrites      atomic.Int64 // answers past leaseWriteLimit
 
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
@@ -126,6 +127,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		logger:          logger.With().Str("component", "dns").Str("addr", listenAddr).Logger(),
 		sink:            sink,
 		proxyFunc:       proxyFunc,
+		leaseWriteLimit: dnsLeaseWriteLimit,
 		mode:            apiv1.DnsMode_DNS_MODE_DISABLED,
 		allowedDomains:  make(map[string]bool),
 		deniedDomains:   make(map[string]bool),
@@ -135,7 +137,6 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
-		leaseWriteLimit: dnsLeaseWriteLimit,
 	}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
