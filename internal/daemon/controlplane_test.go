@@ -488,6 +488,29 @@ func TestPendingSubscriptionPublicationIsAtomicOnQueueFull(t *testing.T) {
 		"sendLoop redrive snapshots must never observe a publication whose initial enqueue failed")
 }
 
+// Each heartbeat holds the stats of every attachment, so heartbeats stop long
+// before results and Unsubscribed events fill the queue.
+func TestHeartbeatStopsAtOneHundredQueuedEvents(t *testing.T) {
+	server, _, id, _, _ := newTestServerWithAttachment(t)
+	client := NewControlPlaneClient("", server, zerolog.Nop(), nil, time.Second, nil)
+	for i := 0; i < 99; i++ {
+		client.SendUnsubscribed(&apiv1.Unsubscribed{Id: "other"})
+	}
+	client.sendHeartbeat()
+	require.Len(t, client.sendCh, 100)
+	client.sendHeartbeat()
+	require.Len(t, client.sendCh, 100)
+
+	for i := 0; i < 99; i++ {
+		<-client.sendCh
+	}
+	stats := (<-client.sendCh).event.GetHeartbeat().GetStats()
+	require.Len(t, stats, 1)
+	assert.Equal(t, id, stats[0].Id)
+	client.sendHeartbeat()
+	require.Len(t, client.sendCh, 1)
+}
+
 func TestMakeProxyFuncRequiresConnectedState(t *testing.T) {
 	c := NewControlPlaneClient("", nil, zerolog.Nop(), nil, 0, nil)
 	fakeClient := &fakeControlPlaneClient{}

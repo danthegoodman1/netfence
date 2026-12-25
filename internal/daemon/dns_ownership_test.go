@@ -871,6 +871,7 @@ func TestDNSCapacityWarningsAreRateLimitedButOtherFailuresRemainVisible(t *testi
 	logger := zerolog.New(&logs).Level(zerolog.DebugLevel)
 	server.logger = logger
 	dnsServer.logger = logger.With().Str("component", "dns").Logger()
+	dnsServer.failures.logger = dnsServer.logger
 	server.mu.RLock()
 	sink := server.attachments[id].dnsSink
 	server.mu.RUnlock()

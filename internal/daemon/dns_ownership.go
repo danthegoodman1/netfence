@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -1852,6 +1853,70 @@ func (m *dnsOwnershipManager) reconcileWithChurn(limits dnsAdmissionLimits, chur
 	m.policyDomains = cloneDomainSet(policyDomains)
 	m.rebuildOwnershipIndexes()
 	return nil
+}
+
+// editPolicyDomain records whether domain has a configured rule, for an edit
+// that reconcile would answer by keeping every edge: the limits stay the same,
+// the tracked domains fit, every edge is settled, and no owned query equals
+// domain or lies under it. Otherwise it changes nothing and reports false.
+func (m *dnsOwnershipManager) editPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool {
+	if limits != m.limits || churn != m.churnLimits || m.ownsQueryIn(domain) || m.hasUnsettledEdge(m.now()) {
+		return false
+	}
+	tracked := m.trackedDomains
+	if _, present := m.policyDomains[domain]; configured && !present {
+		tracked++
+	} else if !configured && present {
+		tracked--
+	}
+	if tracked > uint64(limits.maxTrackedDomains) {
+		return false
+	}
+	m.trackedDomains = tracked
+	if configured {
+		m.policyDomains[domain] = struct{}{}
+	} else {
+		delete(m.policyDomains, domain)
+	}
+	return true
+}
+
+// ownsQueryIn reports whether an owned query equals domain or lies under it.
+// An escaped dot inside a label can also match, which only selects the full
+// reconciliation.
+func (m *dnsOwnershipManager) ownsQueryIn(domain string) bool {
+	if domain == "." {
+		return len(m.queryRefs) != 0
+	}
+	if m.queryRefs[domain] != 0 {
+		return true
+	}
+	parent := "." + domain
+	for query := range m.queryRefs {
+		if strings.HasSuffix(query, parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnsettledEdge reports whether an edge has expired or, after a restart, still
+// waits for the attachment's first policy.
+func (m *dnsOwnershipManager) hasUnsettledEdge(now time.Time) bool {
+	unsettled := func(edge dnsOwnershipKey, deadline time.Time) bool {
+		return edge.owner.kind == dnsOwnerProvisional || !deadline.IsZero() && !deadline.After(now)
+	}
+	for _, entry := range m.entries {
+		if unsettled(entry.owners.inlineKey, entry.owners.inlineDeadline) {
+			return true
+		}
+		for edge, state := range entry.owners.overflow {
+			if unsettled(edge, state.deadline) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *dnsOwnershipManager) preflightReconcile(limits dnsAdmissionLimits, policyDomains map[string]struct{}, resolve dnsOwnershipResolver, authoritative bool) error {
