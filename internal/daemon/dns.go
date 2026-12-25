@@ -219,6 +219,7 @@ func (s *DNSServer) Serve() error {
 	s.fatalErr = nil
 	s.running = true
 	s.queryCtx, s.cancelQueries = context.WithCancel(context.Background())
+	closeAfterStop(s.queryCtx, s.udpConn)
 	s.udp = &dns.Server{
 		PacketConn:   &dnsWriteDeadlinePacketConn{PacketConn: s.udpConn, timeout: dnsClientIOTimeout},
 		Handler:      dns.HandlerFunc(s.handleDNS),

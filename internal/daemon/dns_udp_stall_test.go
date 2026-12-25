@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/danthegoodman1/netfence/v1"
@@ -125,4 +126,36 @@ func TestDNSFullUDPSocketLeavesAttachmentAvailable(t *testing.T) {
 	require.Eventually(t, func() bool { return len(s.resources.queries) == 0 }, time.Second, time.Millisecond)
 	allowed, blocked, errored := s.Stats()
 	require.Equal(t, []uint64{succeeded, 0, failed}, []uint64{allowed, blocked, errored})
+}
+
+func TestDNSStopCutsWaitingUDPAnswers(t *testing.T) {
+	s := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+	allowLargeAnswers(t, s)
+	full := startWithFullUDPSocket(t, s)
+	stallUDPQueries(t, s, full, 8)
+
+	start := time.Now()
+	require.NoError(t, s.Stop())
+	require.Less(t, time.Since(start), dnsClientIOTimeout/2)
+	allowed, blocked, failed := s.Stats()
+	require.Equal(t, []uint64{0, 0, 8}, []uint64{allowed, blocked, failed}, "an answer that never left is an error")
+	require.Empty(t, s.resources.queries)
+}
+
+func TestDNSStopSendsUDPAnswersThatFindRoom(t *testing.T) {
+	s := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+	allowLargeAnswers(t, s)
+	full := startWithFullUDPSocket(t, s)
+	clients := stallUDPQueries(t, s, full, 8)
+
+	time.AfterFunc(dnsStopGrace/10, func() { full.open.Store(true) })
+	require.NoError(t, s.Stop())
+	allowed, blocked, failed := s.Stats()
+	require.Equal(t, []uint64{8, 0, 0}, []uint64{allowed, blocked, failed})
+	for _, client := range clients {
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+		resp, err := client.ReadMsg()
+		require.NoError(t, err)
+		require.Len(t, resp.Answer, 2)
+	}
 }

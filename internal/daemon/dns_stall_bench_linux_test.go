@@ -246,8 +246,8 @@ func BenchmarkDNSFrozenClient(b *testing.B) {
 }
 
 // BenchmarkDNSFullUDPSocket measures daemon work while clients that never answer
-// ARP keep the UDP socket of one attachment full. Run it with -benchtime=1x:
-// stopping the attacked resolver can take a minute.
+// ARP keep the UDP socket of one attachment full. Run it with a small fixed
+// -benchtime.
 func BenchmarkDNSFullUDPSocket(b *testing.B) {
 	for _, op := range []string{"query-other", "command-same", "command-other", "list", "heartbeat", "ttl-sweep", "detach"} {
 		b.Run(op, func(b *testing.B) {
