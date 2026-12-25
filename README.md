@@ -207,14 +207,15 @@ differently can therefore supply an address although its reply to the first copy
 would have been `NXDOMAIN`, `REFUSED`, or `FORMERR`. If `dns.query_timeout` exceeds
 five seconds, five seconds of silence is a transport failure.
 
-Resends to an upstream pause when they do not help. A resend is useless if no answer
-to it arrives within 250 ms, because the upstream is overloaded, slow, or down. After
-four useless resends in a row, the next one waits a second, and every further one
-doubles that pause, up to 64 seconds. The first resend that is answered in time ends
-the pause. Queries that wait during a pause take turns, so one of them notices when
-the upstream recovers. All attachments share the pause for an upstream address: names
-that never answer can stop resends for every attachment that uses the same upstream.
-Their queries then wait as if resends were off.
+Resends to an upstream pause when they do not help. A resend is useful if it is
+answered within 250 ms, which shows that it replaced a lost datagram. An upstream
+that is overloaded, slow, or down answers later or not at all. Once useless resends
+outnumber useful ones by four, the next one waits a second, and every further one
+doubles that pause, up to 64 seconds. A useful resend ends the pause. Queries that
+wait during a pause take turns, so one of them notices when the upstream recovers.
+All attachments share the count for an upstream address: names that never answer can
+pause resends for every attachment that uses the same upstream. Their queries then
+wait as if resends were off.
 
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are

@@ -233,7 +233,27 @@ func TestDNSUselessResendsPauseTheirUpstream(t *testing.T) {
 		limit.recordUseful("b")
 		assert.False(t, limit.allow("a"))
 		limit.recordUseful("a")
+		assert.True(t, limit.allow("a"), "a useful resend ends the pause")
+		assert.False(t, limit.allow("a"), "it makes up for one useless resend, not for all")
+		for range dnsFreeResends + dnsResendPauseDoubling {
+			limit.recordUseful("a")
+		}
 	}
+	for range 10 * dnsFreeResends {
+		assert.True(t, limit.allow("even"))
+		assert.True(t, limit.allow("even"), "one useful resend for each useless one is enough")
+		limit.recordUseful("even")
+	}
+	granted := 0
+	for range 10 * dnsFreeResends {
+		for range 3 {
+			if limit.allow("uneven") {
+				granted++
+			}
+		}
+		limit.recordUseful("uneven")
+	}
+	assert.Less(t, granted, 3*10*dnsFreeResends, "one useful resend for two useless ones is not")
 	for i := range 2 * dnsResendMaxUpstreams {
 		assert.True(t, limit.allow(strconv.Itoa(i)))
 	}
