@@ -1177,6 +1177,10 @@ func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*
 // until the read deadline that ExchangeWithConnContext set. Over TCP it fails the
 // exchange.
 //
+// Some servers leave the question out of a reply that only turns the query away.
+// Over UDP such a reply ends the wait: an error fails the exchange, and a
+// truncated reply yields an empty truncated message that asks for a TCP retry.
+//
 // This also augments miekg/dns's deadline support with immediate cancellation.
 // ExchangeWithConnContext applies context deadlines, but a context cancelled
 // after a blocking read begins does not itself wake that read; closing this
@@ -1204,16 +1208,22 @@ func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, u
 		return nil, exchangeErr
 	}
 	if !answersQuery(&query, resp) {
-		return nil, errors.New("reply does not answer the query")
+		if client.Net == "udp" && resp.Truncated {
+			resp = new(dns.Msg).SetReply(req)
+			resp.Truncated = true
+			return resp, nil
+		}
+		return nil, fmt.Errorf("reply does not answer the query: %s with %d questions", dns.RcodeToString[resp.Rcode], len(resp.Question))
 	}
 	resp.Id = req.Id
 	return resp, nil
 }
 
 // isStrayPacket reports whether a UDP read, with the results of dns.Conn.ReadMsg,
-// received something other than the answer to query. ReadMsg returns a message
-// with its error when a packet does not parse or its TSIG does not verify, and
-// no message when the packet is shorter than a header or the socket failed.
+// received something that neither answers query nor turns it away. ReadMsg
+// returns a message with its error when a packet does not parse or its TSIG does
+// not verify, and no message when the packet is shorter than a header or the
+// socket failed.
 func isStrayPacket(query, resp *dns.Msg, err error) bool {
 	if resp == nil {
 		return errors.Is(err, dns.ErrShortRead)
@@ -1221,7 +1231,7 @@ func isStrayPacket(query, resp *dns.Msg, err error) bool {
 	if err != nil && resp.IsTsig() == nil {
 		return true
 	}
-	return !answersQuery(query, resp)
+	return !answersQuery(query, resp) && !turnsQueryAway(query, resp)
 }
 
 // answersQuery reports whether resp is a response with the query's ID and its one
@@ -1232,6 +1242,21 @@ func answersQuery(query, resp *dns.Msg) bool {
 	}
 	got, want := resp.Question[0], query.Question[0]
 	return got.Qtype == want.Qtype && got.Qclass == want.Qclass && strings.EqualFold(got.Name, want.Name)
+}
+
+// turnsQueryAway reports whether resp is a response with the query's ID and no
+// question that is truncated or carries an error. The random ID ties it to the
+// query, and none of its data is used, so a forged one can at worst fail the
+// exchange.
+func turnsQueryAway(query, resp *dns.Msg) bool {
+	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 0 {
+		return false
+	}
+	switch resp.Rcode {
+	case dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused:
+		return true
+	}
+	return resp.Truncated
 }
 
 // sanitizeAddressHints always copies the response before applying policy so a

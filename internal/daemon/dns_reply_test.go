@@ -102,6 +102,24 @@ var strayPackets = []struct {
 	{name: "other type", change: func(resp *dns.Msg) { resp.Question[0].Qtype = dns.TypeAAAA }},
 	{name: "other class", change: func(resp *dns.Msg) { resp.Question[0].Qclass = dns.ClassCHAOS }},
 	{name: "no question", change: func(resp *dns.Msg) { resp.Question = nil }},
+	{name: "NXDOMAIN without a question", change: func(resp *dns.Msg) { resp.Question, resp.Rcode = nil, dns.RcodeNameError }},
+	{name: "error without a question, wrong ID", change: func(resp *dns.Msg) {
+		resp.Question, resp.Rcode = nil, dns.RcodeRefused
+		resp.Id++
+	}},
+	{name: "error without a question, query instead of response", change: func(resp *dns.Msg) {
+		resp.Question, resp.Rcode, resp.Response = nil, dns.RcodeRefused, false
+	}},
+	{name: "error for another name", change: func(resp *dns.Msg) {
+		resp.Question[0].Name, resp.Rcode = "attacker.test.", dns.RcodeRefused
+	}},
+	{name: "truncated without a question, wrong ID", change: func(resp *dns.Msg) {
+		resp.Question, resp.Truncated = nil, true
+		resp.Id++
+	}},
+	{name: "truncated for another name", change: func(resp *dns.Msg) {
+		resp.Question[0].Name, resp.Truncated = "attacker.test.", true
+	}},
 	{name: "two questions", change: func(resp *dns.Msg) { resp.Question = append(resp.Question, resp.Question[0]) }},
 	{name: "query instead of response", change: func(resp *dns.Msg) { resp.Response = false }},
 	{name: "wrong ID", change: func(resp *dns.Msg) { resp.Id++ }},
@@ -150,6 +168,17 @@ func requireRightAnswer(t testing.TB, resp *dns.Msg, id uint16, filter *fakeFilt
 	assert.Equal(t, []string{rightAddress}, admitted)
 }
 
+// requireNoAnswer checks that nothing from upstream reaches the workload or the filter.
+func requireNoAnswer(t testing.TB, resp *dns.Msg, id uint16, filter *fakeFilter) {
+	t.Helper()
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode)
+	assert.Equal(t, id, resp.Id)
+	assert.Len(t, resp.Question, 1)
+	assert.Empty(t, append(append(resp.Answer, resp.Ns...), resp.Extra...))
+	admitted, _ := filter.dnsSnapshot()
+	assert.Empty(t, admitted)
+}
+
 func TestDNSDiscardsStrayUDPPackets(t *testing.T) {
 	for i, stray := range strayPackets {
 		t.Run(stray.name, func(t *testing.T) {
@@ -181,6 +210,80 @@ func TestDNSStrayTCPReplyMovesToNextUpstream(t *testing.T) {
 			requireRightAnswer(t, askWithID(server, 4242, "app.example"), 4242, filter)
 		})
 	}
+}
+
+// An error without a question ends the exchange, so the reply that follows it from
+// the same upstream goes unread and the next upstream is asked.
+func TestDNSErrorWithoutQuestionMovesToNextUpstream(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			first := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+				send(replyWith(query, strayAddress, func(resp *dns.Msg) { resp.Question, resp.Rcode = nil, rcode }))
+				send(replyWith(query, strayAddress, nil))
+			})
+			second := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+				send(replyWith(query, rightAddress, nil))
+			})
+			server, filter := strictServer(t, first, second)
+			requireRightAnswer(t, askWithID(server, 4242, "app.example"), 4242, filter)
+
+			server, filter = strictServer(t, first)
+			requireNoAnswer(t, askWithID(server, 4242, "app.example"), 4242, filter)
+		})
+	}
+}
+
+// A truncated reply without a question only starts the TCP retry. The answer
+// comes from TCP, where a reply must repeat the question.
+func TestDNSTruncationWithoutQuestionRetriesOverTCP(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeRefused} {
+		for _, test := range []struct {
+			name   string
+			change func(*dns.Msg)
+			right  bool
+		}{
+			{"answer", nil, true},
+			{"answer without a question", func(resp *dns.Msg) { resp.Question = nil }, false},
+			{"answer to another name", func(resp *dns.Msg) { resp.Question[0].Name = "attacker.test." }, false},
+			{"truncated without a question", func(resp *dns.Msg) { resp.Question, resp.Truncated = nil, true }, false},
+		} {
+			t.Run(dns.RcodeToString[rcode]+", then over TCP "+test.name, func(t *testing.T) {
+				upstream := startPacketUpstream(t, func(query *dns.Msg, tcp bool, send func([]byte)) {
+					if tcp {
+						send(replyWith(query, rightAddress, test.change))
+						return
+					}
+					send(replyWith(query, strayAddress, func(resp *dns.Msg) {
+						resp.Question, resp.Truncated, resp.Rcode = nil, true, rcode
+					}))
+				})
+				server, filter := strictServer(t, upstream)
+				resp := askWithID(server, 4242, "app.example")
+				if test.right {
+					requireRightAnswer(t, resp, 4242, filter)
+				} else {
+					requireNoAnswer(t, resp, 4242, filter)
+				}
+			})
+		}
+	}
+}
+
+func TestDNSTruncationWithoutQuestionSuppliesNoData(t *testing.T) {
+	upstream := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+		send(replyWith(query, strayAddress, func(resp *dns.Msg) { resp.Question, resp.Truncated = nil, true }))
+	})
+	query := dnsQuery("app.example", dns.TypeA)
+	retryOverTCP := new(dns.Msg).SetReply(query)
+	retryOverTCP.Truncated = true
+
+	resp, err := exchangeDNSContext(context.Background(), &dns.Client{Net: "udp", Timeout: dnsExchangeTimeout}, query, upstream)
+	require.NoError(t, err)
+	assert.Equal(t, retryOverTCP.String(), resp.String())
+
+	resp, err = exchangeDNSContext(context.Background(), &dns.Client{Net: "tcp", Timeout: dnsExchangeTimeout}, query, upstream)
+	require.Error(t, err)
+	assert.Nil(t, resp)
 }
 
 func TestDNSAcceptsQuestionInAnotherCase(t *testing.T) {
