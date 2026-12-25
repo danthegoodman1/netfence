@@ -32,6 +32,9 @@ const (
 	// outboundQueueSize holds the results of a command burst that applies
 	// faster than sendLoop can report it. A full queue drops events.
 	outboundQueueSize = 8192
+	// heartbeatQueueLimit stops heartbeats, which carry the stats of every
+	// attachment, from piling up behind a peer that has stopped reading.
+	heartbeatQueueLimit = 100
 	// A configured subscribe_ack_timeout of zero deliberately lets a new
 	// Attach return without waiting, but restored attachments must still be
 	// ack-driven: otherwise their needsResync flag could never be cleared
@@ -751,19 +754,23 @@ func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			event := outboundEvent{
-				event: &apiv1.DaemonEvent{
-					Event: &apiv1.DaemonEvent_Heartbeat{
-						Heartbeat: &apiv1.Heartbeat{
-							Stats: c.server.GetAttachmentStats(),
-						},
-					},
-				},
-			}
-			if !c.enqueue(event) {
-				c.logger.Warn().Msg("send channel full, dropping heartbeat")
-			}
+			c.sendHeartbeat()
 		}
+	}
+}
+
+func (c *ControlPlaneClient) sendHeartbeat() {
+	event := outboundEvent{
+		event: &apiv1.DaemonEvent{
+			Event: &apiv1.DaemonEvent_Heartbeat{
+				Heartbeat: &apiv1.Heartbeat{
+					Stats: c.server.GetAttachmentStats(),
+				},
+			},
+		},
+	}
+	if len(c.sendCh) >= heartbeatQueueLimit || !c.enqueue(event) {
+		c.logger.Warn().Msg("send channel full, dropping heartbeat")
 	}
 }
 
