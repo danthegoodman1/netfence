@@ -678,6 +678,23 @@ func (s *DNSServer) mutateDomain(edit *domainEdit, mut func(*apiv1.DnsConfig) er
 	return nil
 }
 
+func (s *DNSServer) SetMode(mode apiv1.DnsMode) error {
+	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+		cfg.Mode = mode
+		return nil
+	})
+}
+
+// setModeForRestore holds a restored filtering resolver in empty ALLOWLIST
+// without treating that local safety posture as authoritative reconciliation;
+// in particular it preserves provisional exact keys until the CP ack arrives.
+func (s *DNSServer) setModeForRestore(mode apiv1.DnsMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mode = mode
+	s.generation++
+}
+
 // editInPlaceLocked writes an edit straight into the rule maps when ownership
 // needs no reconciliation, so its cost does not depend on the number of
 // configured domains. Otherwise it changes nothing and returns nil. s.mu's
@@ -703,23 +720,6 @@ func (s *DNSServer) editInPlaceLocked(edit *domainEdit) *preparedDNSRules {
 	}
 	return &preparedDNSRules{mode: s.mode, allowedDomains: s.allowedDomains, deniedDomains: s.deniedDomains,
 		upstreams: s.upstreams, limits: s.limits, churn: s.churnLimits}
-}
-
-func (s *DNSServer) SetMode(mode apiv1.DnsMode) error {
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
-		cfg.Mode = mode
-		return nil
-	})
-}
-
-// setModeForRestore holds a restored filtering resolver in empty ALLOWLIST
-// without treating that local safety posture as authoritative reconciliation;
-// in particular it preserves provisional exact keys until the CP ack arrives.
-func (s *DNSServer) setModeForRestore(mode apiv1.DnsMode) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.mode = mode
-	s.generation++
 }
 
 func (s *DNSServer) AllowDomain(domain string, includeSubdomains bool) error {
