@@ -46,6 +46,9 @@ func startDatagramUpstream(t testing.TB, handle func(conn net.PacketConn, from n
 				t.Errorf("upstream received an invalid query: %v", err)
 				return
 			}
+			if query.Response {
+				continue // meant for a finished exchange that had this port before
+			}
 			handle(conn, from, query, received.Add(1))
 		}
 	}()
@@ -287,6 +290,47 @@ func TestDNSUselessResendsPauseTheirUpstream(t *testing.T) {
 		assert.True(t, limit.allow(strconv.Itoa(i)))
 	}
 	assert.LessOrEqual(t, len(limit.byUpstream), dnsResendMaxUpstreams)
+}
+
+// Names that never answer make resends look useless for days. Once they stop, a few
+// useful resends bring the rest back.
+func TestDNSUselessResendsAreSoonForgotten(t *testing.T) {
+	limit := new(dnsResendLimit)
+	resend := func() {
+		useless := limit.byUpstream["a"]
+		useless.next = time.Time{}
+		if useless.count > 0 {
+			limit.byUpstream["a"] = useless
+		}
+		require.True(t, limit.allow("a"))
+	}
+	for range 1000 {
+		resend()
+	}
+	for range dnsFreeResends + dnsResendPauseDoubling {
+		resend()
+		limit.recordUseful("a")
+	}
+	for range dnsFreeResends {
+		assert.True(t, limit.allow("a"))
+	}
+	assert.False(t, limit.allow("a"))
+}
+
+// A query that ends during a pause leaves the next resend to the others.
+func TestDNSFinishedQueryStopsWaitingToResend(t *testing.T) {
+	upstream, received := startDatagramUpstream(t, func(net.PacketConn, net.Addr, *dns.Msg, uint64) {})
+	limit := noResends(upstream)
+	useless := limit.byUpstream[upstream]
+	useless.next = time.Now().Add(dnsResendDelay * 3 / 2)
+	limit.byUpstream[upstream] = useless
+	ctx, cancel := context.WithTimeout(context.Background(), dnsResendDelay*5/4)
+	defer cancel()
+	_, err := exchangeUpstreams(ctx, dnsQuery("silent.example", dns.TypeA), []string{upstream}, limit)
+	require.Error(t, err)
+	time.Sleep(dnsResendDelay * 5 / 4)
+	assert.True(t, limit.allow(upstream), "the pause is over and nobody has used it")
+	assert.Equal(t, uint64(1), received.Load())
 }
 
 // An overloaded upstream may answer cached names quickly and the rest slowly. It
