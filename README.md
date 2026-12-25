@@ -226,11 +226,16 @@ shutdown, and counts the query as an error. A policy change, eviction, or expiry
 can remove an address while a slow client is still receiving it; the filter then
 applies the current policy to that address.
 
-The resolver sends each UDP answer whole while it holds the attachment's policy.
-An attachment's UDP answers share one socket. Client addresses that never answer
-ARP can fill it; each queued answer then waits up to five seconds in turn. Rule
-changes, `List`, heartbeats, and shutdown wait for all of them, and so do
-commands for other attachments queued behind them.
+An attachment's UDP answers share one socket, which client addresses that never
+answer ARP can fill. An answer that finds it full waits up to five seconds after
+the resolver releases the attachment, so a full socket delays or drops only that
+attachment's DNS. As with TCP, the address may be gone from the filter when the
+answer arrives. Waiting answers hold query slots, and further UDP queries are
+dropped once `max_concurrent_queries` are active. Error replies to malformed
+queries hold no slot, so a full socket drops them at once. Shutdown drops the
+waiting answers. An answer that the socket never takes counts as an error. One
+that the kernel takes and then discards, as when ARP fails, still counts as
+allowed or blocked.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,

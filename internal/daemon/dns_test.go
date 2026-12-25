@@ -1025,15 +1025,14 @@ func TestDNSUDPWriteDeadlineCannotBeResetByConcurrentResponse(t *testing.T) {
 		firstWriteEntered: make(chan struct{}),
 		firstWriteRelease: releaseFirst,
 	}
-	wrapped := &dnsWriteDeadlinePacketConn{PacketConn: underlying, timeout: time.Second}
+	wrapped := newDNSWriteDeadlinePacketConn(context.Background(), underlying, time.Second)
 	firstDone := make(chan error, 1)
 	go func() {
 		_, err := wrapped.WriteTo([]byte("first"), &net.UDPAddr{})
 		firstDone <- err
 	}()
 	<-underlying.firstWriteEntered
-	if wrapped.mu.TryLock() {
-		wrapped.mu.Unlock()
+	if len(wrapped.turn) == 0 {
 		t.Fatal("the first UDP write did not retain the deadline/write critical section")
 	}
 	deadlines, writes := underlying.calls()

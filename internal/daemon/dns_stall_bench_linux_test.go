@@ -4,8 +4,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/rs/zerolog"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/danthegoodman1/netfence/internal/config"
 	"github.com/danthegoodman1/netfence/internal/store"
@@ -26,7 +30,7 @@ type stallFixture struct {
 	upstream string
 }
 
-func newStallFixture(b *testing.B) *stallFixture {
+func newStallFixture(b *testing.B, listenIP string) *stallFixture {
 	b.Helper()
 	if os.Geteuid() != 0 {
 		b.Skip("benchmark requires root")
@@ -37,7 +41,7 @@ func newStallFixture(b *testing.B) *stallFixture {
 	}
 	b.Cleanup(func() { _ = st.Close() })
 	daemon, err := NewServer(&config.Config{DNS: config.DNSConfig{
-		ListenAddr: "127.0.0.1", PortMin: 23000, PortMax: 23200, Upstream: "127.0.0.1:1",
+		ListenAddr: listenIP, PortMin: 23000, PortMax: 23200, Upstream: "127.0.0.1:1",
 	}}, st, zerolog.Nop(), "bench")
 	if err != nil {
 		b.Fatal(err)
@@ -109,85 +113,193 @@ func freezeClients(b *testing.B, s *DNSServer, count int) (stop func()) {
 	return func() { close(done); wg.Wait() }
 }
 
+// newSilentNetwork connects a veth pair to a new network namespace and opens
+// eight sockets there. Their source addresses belong to no interface, so answers
+// to them wait for ARP. It also returns the address on this side.
+func newSilentNetwork(b *testing.B) (listenIP string, sources []int) {
+	b.Helper()
+	home, err := os.Open("/proc/self/ns/net")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer home.Close()
+	name := fmt.Sprintf("nfst%d", os.Getpid())
+	configure := func(link netlink.Link, cidr string) error {
+		addr, err := netlink.ParseAddr(cidr)
+		return errors.Join(err, netlink.AddrAdd(link, addr), netlink.LinkSetUp(link))
+	}
+	inNewNetworkNamespace(b, func() error {
+		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "peer0"}, PeerName: name, PeerNamespace: netlink.NsFd(home.Fd())}
+		if err := netlink.LinkAdd(link); err != nil {
+			return err
+		}
+		if err := configure(link, "198.18.0.2/24"); err != nil {
+			return err
+		}
+		for i := range 8 {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			sources = append(sources, fd)
+			b.Cleanup(func() { _ = unix.Close(fd) })
+			if err := errors.Join(unix.SetsockoptInt(fd, unix.SOL_IP, unix.IP_TRANSPARENT, 1),
+				unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{198, 18, 0, byte(100 + i)}, Port: 4000})); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = netlink.LinkDel(link) })
+	if err := configure(link, "198.18.0.1/24"); err != nil {
+		b.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the pair needs carrier
+	return "198.18.0.1", sources
+}
+
+// fillUDPSocket sends one query a millisecond, from each source in turn, for
+// answers that carry an address.
+func fillUDPSocket(b *testing.B, s *DNSServer, sources []int) (stop func()) {
+	b.Helper()
+	listen, err := netip.ParseAddrPort(s.listenAddr)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := dnsQuery("large.example", dns.TypeTXT)
+	req.SetEdns0(dns.MaxMsgSize-1, false)
+	query, err := req.Pack()
+	if err != nil {
+		b.Fatal(err)
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		to := &unix.SockaddrInet4{Addr: listen.Addr().As4(), Port: int(listen.Port())}
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+				_ = unix.Sendto(sources[i%len(sources)], query, 0, to)
+			}
+		}
+	}()
+	time.Sleep(500 * time.Millisecond)
+	return func() { close(done); wg.Wait() }
+}
+
 // BenchmarkDNSFrozenClient measures daemon work while TCP clients of one
 // attachment have stopped reading. Run it with a small fixed -benchtime.
 func BenchmarkDNSFrozenClient(b *testing.B) {
 	for _, frozen := range []int{0, 1, 32} {
 		for _, op := range []string{"query-same", "command-same", "command-other", "list", "heartbeat", "ttl-sweep", "detach"} {
 			b.Run(fmt.Sprintf("frozen_%d/%s", frozen, op), func(b *testing.B) {
-				f := newStallFixture(b)
-				id, resolver := f.attach(b)
-				otherID, _ := f.attach(b)
-				if op != "detach" {
-					defer freezeClients(b, resolver, frozen)()
-				}
-				allow := func(id string, i int) {
-					f.commands.handleCommand(&apiv1.ControlCommand{Id: id, Command: &apiv1.ControlCommand_AllowCidr{
-						AllowCidr: &apiv1.CIDREntry{Cidr: fmt.Sprintf("203.0.113.%d/32", i%250+1)}}})
-				}
-				samples := make([]time.Duration, 0, b.N)
-				b.ResetTimer()
-				for i := range b.N {
-					b.StopTimer()
-					var release func()
-					if op == "detach" && i > 0 {
-						id, resolver = f.attach(b)
-					}
-					if op == "detach" {
-						release = freezeClients(b, resolver, frozen)
-					}
-					time.Sleep(10 * time.Millisecond)
-					b.StartTimer()
-					start := time.Now()
-					switch op {
-					case "query-same":
-						client := &dns.Client{Timeout: time.Minute}
-						resp, _, err := client.Exchange(dnsQuery("large.example", dns.TypeTXT), resolver.listenAddr)
-						if err != nil || !resp.Truncated {
-							b.Fatalf("query: %v, %v", err, resp)
-						}
-					case "command-same":
-						allow(id, i)
-					case "command-other":
-						// One stream carries every tenant's commands in order.
-						allow(id, i)
-						allow(otherID, i)
-					case "list":
-						if _, err := f.daemon.List(context.Background(), &apiv1.ListRequest{PageSize: 100}); err != nil {
-							b.Fatal(err)
-						}
-					case "heartbeat":
-						if len(f.daemon.GetAttachmentStats()) != 2 {
-							b.Fatal("missing attachment stats")
-						}
-					case "ttl-sweep":
-						f.daemon.sweepExpiredTTLs(time.Now())
-					case "detach":
-						if _, err := f.daemon.Detach(context.Background(), &apiv1.DetachRequest{Id: id}); err != nil {
-							b.Fatal(err)
-						}
-					}
-					samples = append(samples, time.Since(start))
-					b.StopTimer()
-					if release != nil {
-						release()
-					}
-					b.StartTimer()
-				}
-				b.StopTimer()
-				slices.Sort(samples)
-				b.ReportMetric(float64(samples[(len(samples)-1)/2].Microseconds())/1e3, "p50-ms")
-				b.ReportMetric(float64(samples[len(samples)-1].Microseconds())/1e3, "max-ms")
+				benchmarkStalledOperation(b, op, newStallFixture(b, "127.0.0.1"), func(s *DNSServer) func() {
+					return freezeClients(b, s, frozen)
+				})
 			})
 		}
 	}
+}
+
+// BenchmarkDNSFullUDPSocket measures daemon work while clients that never answer
+// ARP keep the UDP socket of one attachment full. Run it with a small fixed
+// -benchtime.
+func BenchmarkDNSFullUDPSocket(b *testing.B) {
+	for _, op := range []string{"query-other", "command-same", "command-other", "list", "heartbeat", "ttl-sweep", "detach"} {
+		b.Run(op, func(b *testing.B) {
+			listenIP, sources := newSilentNetwork(b)
+			benchmarkStalledOperation(b, op, newStallFixture(b, listenIP), func(s *DNSServer) func() {
+				return fillUDPSocket(b, s, sources)
+			})
+		})
+	}
+}
+
+// benchmarkStalledOperation times op while stall keeps the first attachment's
+// answers from leaving.
+func benchmarkStalledOperation(b *testing.B, op string, f *stallFixture, stall func(*DNSServer) (stop func())) {
+	id, resolver := f.attach(b)
+	otherID, other := f.attach(b)
+	if op != "detach" {
+		defer stall(resolver)()
+	}
+	allow := func(id string, i int) {
+		f.commands.handleCommand(&apiv1.ControlCommand{Id: id, Command: &apiv1.ControlCommand_AllowCidr{
+			AllowCidr: &apiv1.CIDREntry{Cidr: fmt.Sprintf("203.0.113.%d/32", i%250+1)}}})
+	}
+	query := func(s *DNSServer) {
+		client := &dns.Client{Timeout: time.Minute}
+		resp, _, err := client.Exchange(dnsQuery("large.example", dns.TypeTXT), s.listenAddr)
+		if err != nil || !resp.Truncated {
+			b.Fatalf("query: %v, %v", err, resp)
+		}
+	}
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := range b.N {
+		b.StopTimer()
+		var release func()
+		if op == "detach" {
+			if i > 0 {
+				id, resolver = f.attach(b)
+			}
+			release = stall(resolver)
+		}
+		time.Sleep(10 * time.Millisecond)
+		b.StartTimer()
+		start := time.Now()
+		switch op {
+		case "query-same":
+			query(resolver)
+		case "query-other":
+			query(other)
+		case "command-same":
+			allow(id, i)
+		case "command-other":
+			// One stream carries every tenant's commands in order.
+			allow(id, i)
+			allow(otherID, i)
+		case "list":
+			if _, err := f.daemon.List(context.Background(), &apiv1.ListRequest{PageSize: 100}); err != nil {
+				b.Fatal(err)
+			}
+		case "heartbeat":
+			if len(f.daemon.GetAttachmentStats()) != 2 {
+				b.Fatal("missing attachment stats")
+			}
+		case "ttl-sweep":
+			f.daemon.sweepExpiredTTLs(time.Now())
+		case "detach":
+			if _, err := f.daemon.Detach(context.Background(), &apiv1.DetachRequest{Id: id}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		samples = append(samples, time.Since(start))
+		b.StopTimer()
+		if release != nil {
+			release()
+		}
+		b.StartTimer()
+	}
+	b.StopTimer()
+	slices.Sort(samples)
+	b.ReportMetric(float64(samples[(len(samples)-1)/2].Microseconds())/1e3, "p50-ms")
+	b.ReportMetric(float64(samples[len(samples)-1].Microseconds())/1e3, "max-ms")
 }
 
 // BenchmarkDNSTCPAnswer measures clients that read every answer promptly.
 func BenchmarkDNSTCPAnswer(b *testing.B) {
 	for _, domain := range []string{"example.com", "large.example"} {
 		b.Run(domain, func(b *testing.B) {
-			f := newStallFixture(b)
+			f := newStallFixture(b, "127.0.0.1")
 			id, resolver := f.attach(b)
 			upstream := f.upstream
 			if domain == "example.com" {

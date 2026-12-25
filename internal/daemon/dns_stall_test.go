@@ -432,7 +432,8 @@ func TestDNSAnsweringWriteNeverWaitsForClient(t *testing.T) {
 	client := newSlowDNSClient(t, listener.Addr().String())
 	server, err := smallSendBufferListener{listener}.Accept()
 	require.NoError(t, err)
-	conn := &dnsWriteDeadlineConn{Conn: server, ctx: context.Background(), timeout: 10 * time.Second, answering: true}
+	conn := &dnsWriteDeadlineConn{Conn: server, ctx: context.Background(), timeout: 10 * time.Second}
+	conn.answering = true
 	defer conn.Close()
 
 	first, second := bytes.Repeat([]byte("a"), 1<<20), []byte("second")
