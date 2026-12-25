@@ -147,6 +147,12 @@ type ControlPlaneConfig struct {
 	// Zero (or unset) falls back to the default of 30s — it does NOT
 	// disable the backoff.
 	ReconnectBackoffMax time.Duration `mapstructure:"reconnect_backoff_max"`
+	// EarlyReconnect lets a daemon with a PROXY-mode attachment dial once
+	// ahead of the backoff, within 150ms, after a healthy connection closes.
+	// Default false. Set true when each control-plane instance can accept all
+	// the PROXY daemons it serves in well under a second; a slower instance
+	// takes longer to recover its fleet.
+	EarlyReconnect bool `mapstructure:"early_reconnect"`
 }
 
 // ControlPlaneTLSConfig configures TLS for the control-plane channel. Each
@@ -188,6 +194,7 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("control_plane.keepalive_time", 30*time.Second)
 	v.SetDefault("control_plane.keepalive_timeout", 10*time.Second)
 	v.SetDefault("control_plane.reconnect_backoff_max", 30*time.Second)
+	v.SetDefault("control_plane.early_reconnect", false)
 	v.SetDefault("ttl_janitor_interval", time.Second)
 
 	v.SetEnvPrefix("NETFENCE")

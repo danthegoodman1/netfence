@@ -508,6 +508,19 @@ to the floor only after a connection has stayed healthy for 30s, so a
 control plane that accepts connections and immediately drops them keeps
 backing off instead of being hammered at the floor.
 
+DNS `proxy` mode fails while the daemon is disconnected, so a routine close
+(deploy, maximum connection age, load-balancer drain) interrupts it for about a
+second. `early_reconnect: true` cuts that to about 75ms plus connection setup. A
+daemon with at least one `proxy` attachment then dials once at a random point in
+the 150ms after it loses a connection that stayed healthy for 30s. If that dial
+has not connected when the backoff's first retry is due, the daemon drops it and
+the retry runs on time.
+
+Enable it when each control-plane instance can accept all its `proxy` daemons in
+well under a second. A slower instance spends handshakes on dials their daemons
+have dropped, and its fleet takes up to several times longer to return: 1,000
+daemons that needed 8s of handshake work took 16s instead of 9s.
+
 ```yaml
 control_plane:
   # Send a keepalive ping after this much inactivity… (default 30s; gRPC
@@ -517,6 +530,9 @@ control_plane:
   keepalive_timeout: 10s
   # Cap on the jittered exponential reconnect backoff (default 30s).
   reconnect_backoff_max: 30s
+  # Dial once ahead of the backoff when a disconnect stops proxied DNS
+  # (default false).
+  early_reconnect: false
 ```
 
 Zero/unset values mean the defaults — they do **not** disable keepalive or
@@ -860,7 +876,7 @@ attachments you didn't know about, drop ones absent from the list. On
 reconnect the daemon purges events that were queued against the previous
 connection (the sync supersedes them), so you will not see stale
 `Heartbeat`s, `Unsubscribed`s for attachments already absent from the sync,
-or `CommandResult`s from the dead connection replayed after it. Two edge
+or `CommandResult`s from the dead connection replayed after it. Three edge
 cases remain by design, and your control plane MUST handle them
 idempotently:
 
@@ -873,6 +889,9 @@ idempotently:
 - An event generated concurrently with the (re)connect can race the sync
   snapshot in either direction. Treat an `Unsubscribed` for an unknown or
   already-removed attachment id as a no-op.
+- A daemon's next stream can arrive before you see its last one end, most often
+  behind a load balancer with `early_reconnect` on. Track each `daemon_id` by its
+  newest stream, so a late close of the old stream leaves the new one in place.
 
 ### Rule lifetimes (TTLs)
 

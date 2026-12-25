@@ -2329,6 +2329,20 @@ func (s *Server) GetSyncAttachments() []*apiv1.Attachment {
 	return attachments
 }
 
+// hasProxyAttachment reports whether a live attachment sends its DNS queries to
+// the control plane, so that a disconnect fails them.
+func (s *Server) hasProxyAttachment() bool {
+	proxy := apiv1.DnsMode_DNS_MODE_PROXY.String()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, state := range s.attachments {
+		if !state.cleanupNeeded && !state.mutationsClosed && state.info.DnsMode == proxy {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot identities once per connection. Copy metadata and build the
 // declaration only when the sender has room and the exact state is still live.
 type restoreCandidate struct {

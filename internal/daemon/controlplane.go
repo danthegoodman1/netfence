@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,11 @@ const (
 	// on a later connection.
 	maxPendingRestores                = 32
 	defaultRestoreSubscribeAckTimeout = 5 * time.Second
+
+	// earlyReconnectWindow spreads the early dial. Half of it is the mean
+	// PROXY-mode DNS outage of a routine close. Daemons that lose one control
+	// plane together all redial within it.
+	earlyReconnectWindow = 150 * time.Millisecond
 )
 
 // SubscribedAckResult contains the result of waiting for a SubscribedAck.
@@ -102,6 +108,7 @@ type ControlPlaneClient struct {
 	keepaliveTime       time.Duration
 	keepaliveTimeout    time.Duration
 	reconnectBackoffMax time.Duration
+	earlyReconnect      bool // see EnableEarlyReconnect
 
 	mu     sync.RWMutex
 	state  apiv1.ConnectionState
@@ -202,6 +209,13 @@ func (c *ControlPlaneClient) SetTransportTuning(keepaliveTime, keepaliveTimeout,
 	}
 }
 
+// EnableEarlyReconnect lets a daemon with a PROXY-mode attachment dial once
+// ahead of the backoff schedule after a healthy connection closes. Must be
+// called before Run.
+func (c *ControlPlaneClient) EnableEarlyReconnect() {
+	c.earlyReconnect = true
+}
+
 func (c *ControlPlaneClient) State() apiv1.ConnectionState {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -221,6 +235,9 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 	// after a connection stayed CONNECTED for cpConnectionHealthyAge — an
 	// instantly-dying connection keeps escalating instead of thrashing.
 	backoff := newReconnectBackoff(reconnectBackoffFloor, c.reconnectBackoffMax, nil)
+	// earlyUntil is set while an early dial runs: the time of the scheduled
+	// dial it precedes, by which it must connect.
+	var earlyUntil time.Time
 	for {
 		if c.admissionStopped.Load() {
 			return
@@ -229,12 +246,21 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			connectedAt := c.connect(ctx)
+			connectedAt := c.connect(ctx, earlyUntil)
 			if c.admissionStopped.Load() {
 				return
 			}
-			backoff.noteOutcome(connectedAt, time.Now())
-			delay := backoff.next()
+			now := time.Now()
+			delay := earlyUntil.Sub(now)
+			if earlyUntil.IsZero() || (!connectedAt.IsZero() && delay <= 0) {
+				backoff.noteOutcome(connectedAt, now)
+				delay = backoff.next()
+			} // else the early dial ended first, and the scheduled dial stands
+			earlyUntil = time.Time{}
+			if c.earlyReconnect && !connectedAt.IsZero() && now.Sub(connectedAt) >= cpConnectionHealthyAge && c.server.hasProxyAttachment() {
+				earlyUntil = now.Add(delay)
+				delay = rand.N(earlyReconnectWindow)
+			}
 			c.logger.Debug().Dur("delay", delay).Msg("waiting before control plane reconnect")
 			select {
 			case <-ctx.Done():
@@ -248,8 +274,10 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 // connect dials the control plane, runs the stream until it dies, and
 // returns when it became CONNECTED (the zero time if it never did) so Run
 // can distinguish a healthy-then-lost connection from one that failed
-// outright when deciding whether to reset the reconnect backoff.
-func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time) {
+// outright when deciding whether to reset the reconnect backoff. A non-zero
+// dialBy abandons an attempt that has no connection by then; a connection made
+// in time keeps running.
+func (c *ControlPlaneClient) connect(ctx context.Context, dialBy time.Time) (connectedAt time.Time) {
 	if c.admissionStopped.Load() {
 		return time.Time{}
 	}
@@ -306,7 +334,16 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	c.mu.Unlock()
 	defer cancel()
 
+	// Connect blocks until the transport is ready, so canceling its context
+	// abandons a peer that accepts TCP and stays silent.
+	var dialTimer *time.Timer
+	if !dialBy.IsZero() {
+		dialTimer = time.AfterFunc(time.Until(dialBy), cancel)
+	}
 	stream, err := client.Connect(streamCtx)
+	if dialTimer != nil && !dialTimer.Stop() && err == nil {
+		err = context.DeadlineExceeded // the timer already canceled this stream
+	}
 	if err != nil {
 		c.logger.Error().Err(err).Msg("failed to connect stream")
 		c.setState(apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED)
