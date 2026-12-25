@@ -280,3 +280,42 @@ func TestDNSProbesNeedLifetimes(t *testing.T) {
 		require.Equal(t, "sync", eventKind(event))
 	}
 }
+
+// A control plane that is slow but alive keeps its lifetimes in use. In six
+// simulated hours, each of these asks early at most once an hour.
+func TestDNSDecisionSurvivesSlowControlPlane(t *testing.T) {
+	const lifetime = 300 * time.Second
+	for _, tt := range []struct {
+		title string
+		loss  float64
+		pause time.Duration // how often the control plane stops for 3 seconds
+	}{
+		{"300 ms away", 0, 0},
+		{"300 ms away, 5% loss", 0.05, 0},
+		{"300 ms away, 5% loss, pauses", 0.05, 30 * time.Second},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			w := newDecisionWorld(t, 1)
+			w.link.rtt, w.link.loss = 300*time.Millisecond, tt.loss
+			m := w.models[0]
+			lookups, lapses, asked := 0, 0, -lifetime
+			m.decide = func(string, string) (DnsProxyDecision, error) {
+				if w.now.mono-asked < lifetime {
+					lapses++
+				}
+				asked = w.now.mono
+				w.advance(w.roundTrip())
+				return overrideDecision(300, 600, "198.51.100.1"), nil
+			}
+			for next := tt.pause; w.now.mono < 6*time.Hour; lookups++ {
+				if tt.pause != 0 && w.now.mono >= next {
+					w.link.paused, next = w.now.mono+3*time.Second, next+tt.pause
+				}
+				require.Equal(t, dns.RcodeSuccess, m.query("api.example.com", dns.TypeA).Rcode)
+				w.advance(500 * time.Millisecond)
+			}
+			t.Logf("%d lookups, %d questions, %d of them before the lifetime ended", lookups, m.asked.Load(), lapses)
+			require.LessOrEqual(t, lapses, 6)
+		})
+	}
+}
