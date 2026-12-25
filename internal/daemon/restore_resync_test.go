@@ -558,17 +558,53 @@ func TestRestoreResyncTimeoutZeroStillRequiresAck(t *testing.T) {
 }
 
 func TestRestoreResyncNoAckAndQueuePressureRetainFlag(t *testing.T) {
-	t.Run("timeout", func(t *testing.T) {
+	t.Run("timeout_frees_slot_and_accepts_late_ack", func(t *testing.T) {
 		env := newRestoreEnv(t, 12314, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
 		require.NoError(t, env.server.Start())
 		t.Cleanup(env.server.Stop)
 		client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 10*time.Millisecond, nil)
 		pending := registerTestRestore(t, client, 1)
+		window := pending.restoreWindow
 		require.True(t, client.beginPendingSend(pending, 1))
 		require.Nil(t, pending.timer)
 		client.armRestoreTimeout(pending)
-		require.Eventually(t, func() bool { return !client.hasPendingAck(env.id) }, time.Second, time.Millisecond)
-		assert.True(t, attachmentNeedsResync(t, env.server, env.id))
+		require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, time.Millisecond)
+		assert.Same(t, pending, pendingSubscriptionFor(t, client, env.id))
+		assert.True(t, attachmentNeedsResync(t, env.server, env.id), "a timeout alone can never clear the flag")
+
+		ack := func(epoch uint64, mode apiv1.PolicyMode) {
+			client.handleCommandForEpoch(&apiv1.ControlCommand{
+				Id:      env.id,
+				Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{Mode: mode}},
+			}, epoch)
+		}
+		ack(2, apiv1.PolicyMode_POLICY_MODE_DISABLED)
+		assert.True(t, attachmentNeedsResync(t, env.server, env.id), "only the declaring stream may answer")
+		ack(1, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+		assert.False(t, attachmentNeedsResync(t, env.server, env.id))
+		assert.False(t, client.hasPendingAck(env.id))
+
+		ack(1, apiv1.PolicyMode_POLICY_MODE_DISABLED)
+		mode, _, _, _ := env.created[0].snapshot()
+		assert.Equal(t, filter.ModeAllowlist, mode, "one declaration consumes one ack")
+	})
+
+	t.Run("invalid_late_ack", func(t *testing.T) {
+		env := newRestoreEnv(t, 12327, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+		require.NoError(t, env.server.Start())
+		t.Cleanup(env.server.Stop)
+		client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 10*time.Millisecond, nil)
+		pending := registerTestRestore(t, client, 1)
+		window := pending.restoreWindow
+		require.True(t, client.beginPendingSend(pending, 1))
+		client.armRestoreTimeout(pending)
+		require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, time.Millisecond)
+		client.handleCommandForEpoch(&apiv1.ControlCommand{
+			Id:      env.id,
+			Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{}},
+		}, 1)
+		assert.True(t, attachmentNeedsResync(t, env.server, env.id), "a late ack passes the same validation")
+		assert.False(t, client.hasPendingAck(env.id))
 	})
 
 	t.Run("enqueue_pressure_and_no_duplicate", func(t *testing.T) {
@@ -620,13 +656,17 @@ func TestRestoreLateAckAfterDetachIsIgnored(t *testing.T) {
 	env := newRestoreEnv(t, 12316, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
 	require.NoError(t, env.server.Start())
 	t.Cleanup(env.server.Stop)
-	client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, time.Second, nil)
+	client := NewControlPlaneClient("", env.server, zerolog.Nop(), nil, 10*time.Millisecond, nil)
 	env.server.SetControlPlaneClient(client)
 	pending := registerTestRestore(t, client, 1)
+	window := pending.restoreWindow
 	require.True(t, client.beginPendingSend(pending, 1))
+	client.armRestoreTimeout(pending)
+	require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, time.Millisecond)
 
 	_, err := env.server.Detach(context.Background(), &apiv1.DetachRequest{Id: env.id})
 	require.NoError(t, err)
+	assert.False(t, client.hasPendingAck(env.id), "detach must drop an overdue declaration")
 	client.handleCommandForEpoch(&apiv1.ControlCommand{
 		Id: env.id,
 		Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{

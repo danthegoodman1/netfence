@@ -678,6 +678,74 @@ func TestRestoreFleetConvergesOnOneStream(t *testing.T) {
 	require.Len(t, seen, n)
 }
 
+// A control plane that answers nothing for several timeouts receives at most
+// one window of declarations per timeout, each ID once. Every late ack on that
+// stream then restores its attachment.
+func TestRestoreFleetAcceptsAcksAfterStall(t *testing.T) {
+	const (
+		n       = 2*maxPendingRestores + 6
+		timeout = 200 * time.Millisecond
+	)
+	s := restoreFleet(t, n)
+	c := NewControlPlaneClient("", s, zerolog.Nop(), nil, timeout, nil)
+	c.sendEpoch.Store(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &scriptedBidiClient{ctx: ctx}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() { defer close(done); c.sendLoop(ctx, stream, 1, make(chan error, 1)) }()
+	defer func() { cancel(); waitDone(t, done, "sender did not stop") }()
+	require.Eventually(t, func() bool {
+		sent := len(stream.snapshot())
+		allowed := maxPendingRestores * (1 + int(time.Since(start)/timeout))
+		require.LessOrEqual(t, sent, allowed)
+		return sent == n
+	}, 10*time.Second, time.Millisecond)
+	time.Sleep(2 * timeout)
+	require.Len(t, s.restoreCandidates(), n, "timeouts alone must leave every attachment unrestored")
+
+	seen := make(map[string]bool)
+	for _, event := range stream.snapshot() {
+		id := event.GetSubscribed().GetId()
+		require.False(t, seen[id], "one declaration per attachment per stream")
+		seen[id] = true
+		c.handleCommandForEpoch(&apiv1.ControlCommand{
+			Id: id,
+			Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{
+				Mode: apiv1.PolicyMode_POLICY_MODE_DISABLED,
+			}},
+		}, 1)
+	}
+	require.Empty(t, s.restoreCandidates())
+	require.Empty(t, c.snapshotPendingSubscriptions())
+}
+
+// A disconnect retires overdue declarations with the rest of the stream's
+// attempts, and the next stream declares every attachment again.
+func TestRestoreDisconnectRetiresOverdueDeclarations(t *testing.T) {
+	s := restoreFleet(t, 1)
+	c := NewControlPlaneClient("", s, zerolog.Nop(), nil, 10*time.Millisecond, nil)
+	first := registerTestRestore(t, c, 1)
+	window := first.restoreWindow
+	require.True(t, c.beginPendingSend(first, 1))
+	c.armRestoreTimeout(first)
+	require.Eventually(t, func() bool { return len(window) == 0 }, time.Second, time.Millisecond)
+	c.cancelRestoreSubscriptions(1, errors.New("epoch 1 disconnected"))
+	require.Empty(t, c.snapshotPendingSubscriptions())
+
+	second := registerTestRestore(t, c, 2)
+	require.True(t, c.beginPendingSend(second, 2))
+	c.handleCommandForEpoch(&apiv1.ControlCommand{
+		Id: second.sub.Id,
+		Command: &apiv1.ControlCommand_SubscribedAck{SubscribedAck: &apiv1.SubscribedAck{
+			Mode: apiv1.PolicyMode_POLICY_MODE_DISABLED,
+		}},
+	}, 1)
+	require.Same(t, second, pendingSubscriptionFor(t, c, second.sub.Id))
+	require.Len(t, s.restoreCandidates(), 1)
+	c.cancelRestoreSubscriptions(2, errors.New("test cleanup"))
+}
+
 func TestRestoreWindowLeavesRoomForOtherEvents(t *testing.T) {
 	s := restoreFleet(t, maxPendingRestores+1)
 	c := NewControlPlaneClient("", s, zerolog.Nop(), nil, time.Minute, nil)
