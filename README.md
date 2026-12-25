@@ -198,6 +198,20 @@ resolution, a truncated UDP answer is retried over TCP against the same
 upstream first. A transport failure, `SERVFAIL`, or `REFUSED` then advances to
 the next configured upstream in order.
 
+If an upstream leaves a UDP query unanswered for 250 ms, the daemon resends it to
+the same upstream, then again at doubling intervals for at most five seconds and
+never past the query deadline. A resend counts only if it brings `NOERROR` or
+`NXDOMAIN`. The first copy alone decides when to retry over TCP, report a failure,
+or ask the next upstream. If `dns.query_timeout` exceeds five seconds, five
+seconds of silence is a transport failure.
+
+Each attachment has a small resend budget: one resend for every 32
+`max_concurrent_queries`. Useful resends refill it, as do runs of eight answers
+that each arrive within 250 ms. Once an upstream falls silent or becomes
+overloaded, the budget runs out and it receives almost no duplicates. If waiting
+queries then fill every slot and no answers arrive, one resend per 250 ms still
+checks whether the upstream has recovered.
+
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
 canonicalized and de-duplicated in first-seen order, and are limited to eight
