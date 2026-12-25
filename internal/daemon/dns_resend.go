@@ -25,9 +25,9 @@ const (
 
 // exchangeUDP asks one upstream over UDP. The first copy of the query decides the
 // result: its answer, failure or timeout is returned as is. If it stays unanswered
-// for dnsResendDelay, one more copy leaves from a second socket as soon as resends
-// allows it, and a definite answer to that copy ends the wait early. Any other
-// outcome of the second copy is ignored.
+// for dnsResendDelay, one more copy leaves from a second socket, under its own random
+// ID, as soon as resends allows it. A definite answer to that copy ends the wait
+// early. Any other outcome of the second copy is ignored.
 func exchangeUDP(ctx context.Context, req *dns.Msg, upstream string, resends *dnsResendLimit) (*dns.Msg, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -41,14 +41,17 @@ func exchangeUDP(ctx context.Context, req *dns.Msg, upstream string, resends *dn
 			case <-time.After(dnsResendDelay):
 			}
 		}
+		second := req.Copy()
+		second.Id = dns.Id()
 		sent := time.Now()
-		resp, err := exchangeDNSContext(ctx, client, req.Copy(), upstream)
+		resp, err := exchangeDNSContext(ctx, client, second, upstream)
 		if err != nil || !isDefiniteAnswer(resp) || !answersQuestion(resp, req) {
 			return
 		}
 		if time.Since(sent) < dnsResendDelay {
 			resends.recordUseful(upstream)
 		}
+		resp.Id = req.Id
 		resent.Store(resp)
 		cancel()
 	}).Stop()
