@@ -99,9 +99,14 @@ func requireAddress(t testing.TB, want string, resp *dns.Msg) {
 
 func TestDNSResendRecoversLostQuery(t *testing.T) {
 	type sent struct{ from, query string }
+	describe := func(query *dns.Msg) string {
+		query = query.Copy()
+		query.Id = 0
+		return query.String()
+	}
 	copies := make(chan sent, 8)
 	upstream, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, count uint64) {
-		copies <- sent{from.String(), query.String()}
+		copies <- sent{from.String(), describe(query)}
 		if count == 2 {
 			sendDatagram(t, conn, from, addressReply(query, "192.0.2.1"))
 		}
@@ -112,10 +117,34 @@ func TestDNSResendRecoversLostQuery(t *testing.T) {
 	require.NoError(t, err)
 	requireAddress(t, "192.0.2.1", resp)
 	first, second := <-copies, <-copies
-	assert.Equal(t, req.String(), first.query)
+	assert.Equal(t, describe(req), first.query)
 	assert.Equal(t, first.query, second.query)
 	assert.NotEqual(t, first.from, second.from, "a separate socket keeps the results of a resend apart")
 	assert.Empty(t, copies)
+}
+
+// A resend has its own ID, and the workload gets its answer under the ID it sent.
+func TestDNSResendHasItsOwnID(t *testing.T) {
+	ids := make(chan uint16, 4)
+	upstream, _ := startDatagramUpstream(t, func(conn net.PacketConn, from net.Addr, query *dns.Msg, count uint64) {
+		ids <- query.Id
+		if count%2 == 0 {
+			sendDatagram(t, conn, from, addressReply(query, "192.0.2.1"))
+		}
+	})
+	own := 0
+	for range 2 {
+		req := dnsQuery("lost.example", dns.TypeA)
+		resp, err := askUpstreams(context.Background(), req, upstream)
+		require.NoError(t, err)
+		requireAddress(t, "192.0.2.1", resp)
+		assert.Equal(t, req.Id, resp.Id)
+		<-ids
+		if <-ids != req.Id {
+			own++
+		}
+	}
+	assert.Positive(t, own, "a random ID may match once by chance, but hardly twice")
 }
 
 // The reply to a resend can bring an answer but never a failure. The first copy
