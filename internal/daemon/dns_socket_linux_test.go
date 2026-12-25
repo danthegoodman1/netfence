@@ -60,6 +60,8 @@ func TestDNSReceiveBufferOnlyGrows(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	udp := conn.(*net.UDPConn)
+	// The host's default may already exceed the size requested below.
+	require.NoError(t, udp.SetReadBuffer(50<<10))
 	require.NoError(t, growDNSReceiveBuffer(udp, 200<<10))
 	require.Equal(t, 400<<10, dnsReceiveBufferSize(t, conn))
 	require.NoError(t, growDNSReceiveBuffer(udp, 100<<10))
