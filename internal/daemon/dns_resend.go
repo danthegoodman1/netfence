@@ -13,8 +13,9 @@ const (
 	// dnsResendDelay is the wait before an unanswered upstream UDP query is resent.
 	dnsResendDelay = 250 * time.Millisecond
 
-	// After dnsFreeResends useless resends in a row, an upstream gets no other for
-	// dnsResendPause. Every further one doubles the pause, up to 64 times.
+	// Once useless resends to an upstream outnumber useful ones by dnsFreeResends,
+	// the next one waits for dnsResendPause. Every further one doubles the pause, up
+	// to 64 times.
 	dnsFreeResends         = 4
 	dnsResendPause         = time.Second
 	dnsResendPauseDoubling = 6
@@ -83,8 +84,9 @@ func answersQuestion(resp, req *dns.Msg) bool {
 // useful if it is answered within dnsResendDelay, which shows that it replaced a
 // lost datagram. An overloaded, slow or silent upstream answers later or not at
 // all, and soon gets one datagram per query apart from a rare resend that checks
-// whether it has recovered. Quick answers to first copies count for nothing: an
-// overloaded upstream may still answer cached names quickly.
+// whether it has recovered. Quick answers to first copies count for nothing, and a
+// useful resend makes up for only one useless one: an overloaded upstream may still
+// answer cached names quickly.
 //
 // All attachments share one limit, because they may share an upstream. The zero
 // value is ready to use.
@@ -94,7 +96,7 @@ type dnsResendLimit struct {
 }
 
 type dnsUselessResends struct {
-	count int // since the last useful resend; one without an answer yet counts
+	count int // less the useful ones; a resend without an answer yet is useless
 	next  time.Time
 }
 
@@ -120,8 +122,15 @@ func (l *dnsResendLimit) allow(upstream string) bool {
 	return true
 }
 
+// recordUseful ends the pause of upstream and takes back two useless resends: the
+// one that proved useful, and one earlier.
 func (l *dnsResendLimit) recordUseful(upstream string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.byUpstream, upstream)
+	count := l.byUpstream[upstream].count - 2
+	if count <= 0 {
+		delete(l.byUpstream, upstream)
+		return
+	}
+	l.byUpstream[upstream] = dnsUselessResends{count: count}
 }
