@@ -114,10 +114,11 @@ as one transaction.
 | --- | ---: | ---: |
 | Cold new-key admission, empty ownership graph | ~370.3 ns | 232 B, 5 allocs/op |
 | Cold new-key admission, 4,095 unrelated entries | ~451.2 ns | 232 B, 5 allocs/op |
-| Physical-capacity pressure and LRU replacement | ~3.820 ms | ~4.23 MB (4,226,243 B), 4,336 allocs/op |
+| Eviction at 1,024 tracked domains, index in place | ~3.682 us | 2,433 B, 22 allocs/op |
+| Physical-capacity pressure and LRU replacement, index build included | ~1.842 ms | ~1.92 MB (1,920,993 B), 4,239 allocs/op |
 | Exhausted physical-budget precheck | ~611.9 ns | 344 B, 9 allocs/op |
-| Maximum-edge pressure, 64-address response | ~6.849 ms | ~7.66 MB (7,658,774 B), 2,233 allocs/op |
-| Maximum-graph work guard, permitted full plan | ~2.763 ms | ~4.26 MB (4,264,386 B), 3,074 allocs/op |
+| Maximum-edge pressure, 64-address response, index build included | ~748.6 us | ~99.5 KB (99,496 B), 182 allocs/op |
+| Maximum-graph work guard, permitted full plan | ~103.6 us | ~56.9 KB (56,866 B), 99 allocs/op |
 | Maximum-graph work guard, exhausted pre-projection rejection | ~10.935 us | 8.76 KB (8,760 B), 14 allocs/op |
 | Churn-budget operation near the numeric ceiling | ~18.98 ns | 0 B, 0 allocs/op |
 | Coherent ownership-stats snapshot | ~2.094 ns | 0 B, 0 allocs/op |
