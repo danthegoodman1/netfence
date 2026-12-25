@@ -1,32 +1,65 @@
 package daemon
 
-import "time"
+import (
+	"math/rand/v2"
+	"time"
+)
 
-// expiryBound tells the TTL janitor when a registry next needs a scan. While
-// known, next is at or before every finite deadline in the registry, so a tick
-// earlier than next has nothing to expire. The zero value is unknown, which is
-// always due.
+// expiryRescanInterval caps the time between full scans of a registry, and so
+// caps how long an expired rule can outlive a mistake in its expiryBound.
+const expiryRescanInterval = 30 * time.Second
+
+// expiryBound tells the TTL janitor when a registry next needs a scan. Only a
+// finished scan sets it. The zero value is always due.
 type expiryBound struct {
-	known bool
-	next  time.Time // zero when the registry has no finite deadline
+	next time.Time // a tick at or after next scans
+	seen time.Time // latest tick that found nothing left to expire
 }
 
 func (b *expiryBound) due(now time.Time) bool {
-	return !b.known || !b.next.IsZero() && !b.next.After(now)
-}
-
-// note lowers the bound to cover deadline. A zero deadline is permanent.
-func (b *expiryBound) note(deadline time.Time) {
-	if !deadline.IsZero() && (b.next.IsZero() || deadline.Before(b.next)) {
-		b.next = deadline
+	if now.Before(b.seen) {
+		*b = expiryBound{} // the clock stepped back, so new deadlines can precede next
 	}
+	if !now.Before(b.next) {
+		return true
+	}
+	b.seen = now
+	return false
 }
 
-// schedule turns a TTL into a deadline and covers it before the caller
-// publishes it. Extending or dropping a deadline leaves the bound early, which
-// costs one scan.
-func (b *expiryBound) schedule(now time.Time, ttl time.Duration) time.Time {
-	deadline := now.Add(ttl)
-	b.note(deadline)
-	return deadline
+// scan starts a full scan, which must visit every deadline. The registry stays
+// due until the caller stores the scan's bound. The random part of the limit
+// spreads the scans of many attachments over many ticks.
+func (b *expiryBound) scan(now time.Time, limit time.Duration) expiryScan {
+	b.next = time.Time{}
+	return expiryScan{now: now, seen: b.seen, next: now.Add(limit/2 + rand.N(limit/2+1))}
+}
+
+type expiryScan struct {
+	now, seen time.Time
+	next      time.Time // earliest live deadline, or the scan limit
+	late      int       // expired deadlines that an earlier tick skipped
+}
+
+// expired reports whether deadline is due. A zero deadline is permanent.
+func (s *expiryScan) expired(deadline time.Time) bool {
+	return deadline.Before(s.next) && s.expiredBeforeNext(deadline)
+}
+
+func (s *expiryScan) expiredBeforeNext(deadline time.Time) bool {
+	if deadline.IsZero() {
+		return false
+	}
+	if deadline.After(s.now) {
+		s.next = deadline
+		return false
+	}
+	if !deadline.After(s.seen) {
+		s.late++
+	}
+	return true
+}
+
+func (s *expiryScan) bound() expiryBound {
+	return expiryBound{next: s.next, seen: s.now}
 }

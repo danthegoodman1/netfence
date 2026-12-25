@@ -579,7 +579,6 @@ type dnsOwnershipManager struct {
 	filter   filter.Filter
 	limits   dnsAdmissionLimits
 	entries  map[netip.Addr]dnsOwnedIP
-	expiry   expiryBound // covers every finite deadline in entries
 	seeded   bool
 	minTTL   time.Duration
 	now      func() time.Time
@@ -612,6 +611,8 @@ type dnsOwnershipManager struct {
 	publishedHighWater6 atomic.Uint32
 	publishedEvictions  atomic.Uint64
 	publishedVersion    atomic.Uint64
+	expiry              expiryBound
+	lateEdges           int // expired edges which the latest tick found and an earlier one skipped
 }
 
 type dnsOwnershipStats struct {
@@ -870,7 +871,7 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 		if ttl < m.minTTL {
 			ttl = m.minTTL
 		}
-		deadline := m.expiry.schedule(now, ttl)
+		deadline := now.Add(ttl)
 		if old, ok := deadlines[addr]; !ok || old.Before(deadline) {
 			deadlines[addr] = deadline
 		}
@@ -1878,34 +1879,34 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 }
 
 // expire leaves the graph and every reverse index untouched until the
-// exact-map batch succeeds. A tick at or past the earliest deadline scans every
-// edge but retains only addresses with an expired one; an earlier tick returns
-// at once. Permanent and provisional owners survive.
+// exact-map batch succeeds. A scan visits every edge but retains only addresses
+// with an expired one. Permanent and provisional owners survive.
+//
+// The scan limit is at most minTTL. Every edge admitted after a scan lives for
+// at least minTTL, so it expires after the next scan and admissions leave the
+// bound alone.
 func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
+	m.lateEdges = 0
 	if !m.expiry.due(now) {
 		return nil
 	}
-	next := expiryBound{known: true}
+	scan := m.expiry.scan(now, min(expiryRescanInterval, m.minTTL))
 	defer func() {
-		// A failed batch keeps the old bound, so the next tick retries.
-		if err == nil {
-			m.expiry = next
+		m.lateEdges = scan.late
+		if err == nil { // a failed batch stays due
+			m.expiry = scan.bound()
 		}
 	}()
 	var changed []netip.Addr
 	var remove []net.IP
 	for addr, entry := range m.entries {
 		expired := 0
-		if d := entry.owners.inlineDeadline; !d.IsZero() && !d.After(now) {
+		if scan.expired(entry.owners.inlineDeadline) {
 			expired++
-		} else {
-			next.note(entry.owners.inlineDeadline)
 		}
 		for _, state := range entry.owners.overflow {
-			if !state.deadline.IsZero() && !state.deadline.After(now) {
+			if scan.expired(state.deadline) {
 				expired++
-			} else {
-				next.note(state.deadline)
 			}
 		}
 		if expired == 0 {
@@ -1988,7 +1989,6 @@ func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {
 	m.normalIPv4, m.normalIPv6, m.physicalIPv4, m.physicalIPv6, m.edgeCount = 0, 0, 0, 0, 0
 	m.queryRefs = make(map[string]uint64)
 	m.ownerIPRefs = make(map[dnsPolicyOwner]dnsOwnerIPRefSet)
-	m.expiry = expiryBound{}
 	var physical4, physical6 uint64
 	for addr, entry := range m.entries {
 		if addr.Is4() {
