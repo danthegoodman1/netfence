@@ -28,8 +28,11 @@ import (
 )
 
 // proxyAttachment is a live PROXY-mode attachment whose control plane is a
-// function, with a count of the questions asked.
+// function, with a count of the questions asked. It answers a probe before each
+// lookup unless silent is set.
 type proxyAttachment struct {
+	server *Server
+	silent bool
 	id     string
 	dns    *DNSServer
 	filter *fakeFilter
@@ -38,13 +41,18 @@ type proxyAttachment struct {
 }
 
 func (a *proxyAttachment) query(name string, qtype uint16) *dns.Msg {
+	if !a.silent {
+		if id, due := a.server.dnsDecisions.nextProbe(a.server.now()); due {
+			a.server.dnsDecisions.confirm(id)
+		}
+	}
 	return queryServer(a.dns, name, qtype)
 }
 
 // addProxyAttachment registers another attachment on server, bound to a free port.
 func addProxyAttachment(t testing.TB, server *Server, id string) *proxyAttachment {
 	t.Helper()
-	a := &proxyAttachment{id: id, filter: &fakeFilter{}}
+	a := &proxyAttachment{server: server, id: id, filter: &fakeFilter{}}
 	sink, err := server.newDNSFilterSink(id, a.filter)
 	require.NoError(t, err)
 	a.dns = NewDNSServer(id, "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), sink, func(_ context.Context, domain, queryType string) (DnsProxyDecision, error) {
@@ -598,11 +606,15 @@ func TestDNSDecisionOverlappingAllowAndDeny(t *testing.T) {
 // time.Time and checks the outcome.
 func skewWallClock(t *testing.T, now time.Time, skew time.Duration) time.Time {
 	t.Helper()
-	skewed := now
-	*(*uint64)(unsafe.Pointer(&skewed)) += uint64(int64(skew/time.Second)) << 30
+	skewed := addToWallClock(now, skew)
 	require.Zero(t, skewed.Sub(now))
 	require.Equal(t, skew, skewed.Round(0).Sub(now.Round(0)))
 	return skewed
+}
+
+func addToWallClock(now time.Time, skew time.Duration) time.Time {
+	*(*uint64)(unsafe.Pointer(&now)) += uint64(int64(skew/time.Second)) << 30
+	return now
 }
 
 // A lifetime ends when either clock says so.
@@ -643,6 +655,7 @@ type decidingControlPlane struct {
 	delay    time.Duration
 	response *apiv1.DnsQueryResponse
 	register chan struct{}       // when set, each stream waits here before it starts
+	network  *pausableNetwork    // when set, connections pass through it
 	deciding func(domain string) // when set, runs while the daemon waits for an answer
 }
 
@@ -680,14 +693,22 @@ func connectDecidingControlPlane(t testing.TB, server *Server, a *proxyAttachmen
 	apiv1.RegisterControlPlaneServer(srv, cp)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
-	client := NewControlPlaneClient(lis.Addr().String(), server, zerolog.Nop(), nil, time.Second, &ControlPlaneCreds{Transport: insecure.NewCredentials()})
-	a.dns.proxyFunc = client.MakeProxyFunc(a.id)
+	addr := lis.Addr().String()
+	if cp.network != nil {
+		addr = cp.network.listen(t, addr)
+	}
+	client := NewControlPlaneClient(addr, server, zerolog.Nop(), nil, time.Second, &ControlPlaneCreds{Transport: insecure.NewCredentials()})
+	client.probeInterval = time.Millisecond
+	a.dns.proxyFunc, a.silent = client.MakeProxyFunc(a.id), true
 	ctx, cancel := context.WithCancel(context.Background())
 	return client, func() chan struct{} {
 		done := startConnect(client, ctx)
 		t.Cleanup(func() { cancel(); <-done })
 		require.Eventually(t, func() bool {
-			return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED && (cp.register != nil || client.isSynced())
+			if cp.register != nil {
+				return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED && server.heldDNSDecisionBytes() == 0
+			}
+			return client.isSynced()
 		}, 5*time.Second, time.Millisecond)
 		return done
 	}
@@ -745,7 +766,7 @@ func TestDNSDecisionNeedsAcknowledgedStream(t *testing.T) {
 func TestDNSDecisionsAcrossControlPlaneOutage(t *testing.T) {
 	server, clock, a := newProxyFixture(t)
 	cp := &decidingControlPlane{response: &apiv1.DnsQueryResponse{
-		Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 300, DecisionTtlSeconds: 60,
+		Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 300, DecisionTtlSeconds: 60, OutageTtlSeconds: 120,
 	}}
 	client, connect := connectDecidingControlPlane(t, server, a, cp)
 	outage := func(stream int) (reconnect func()) {

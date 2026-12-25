@@ -1,0 +1,282 @@
+package daemon
+
+import (
+	"math"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	apiv1 "github.com/danthegoodman1/netfence/v1"
+)
+
+// pausableNetwork forwards TCP connections. While its lock is held, bytes wait in
+// both directions and neither end sees an error, as when a network path goes
+// silent.
+type pausableNetwork struct{ sync.RWMutex }
+
+func (n *pausableNetwork) listen(t testing.TB, target string) string {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+	forward := func(to, from net.Conn) {
+		defer to.Close()
+		buffer := make([]byte, 32<<10)
+		for {
+			read, err := from.Read(buffer)
+			if err != nil {
+				return
+			}
+			n.RLock()
+			_, err = to.Write(buffer[:read])
+			n.RUnlock()
+			if err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go forward(server, client)
+			go forward(client, server)
+		}
+	}()
+	return lis.Addr().String()
+}
+
+// The daemon has asked at 0 s and stays silent from then on.
+func TestDNSDecisionOutageLimit(t *testing.T) {
+	const name = "api.example.com"
+	for _, tt := range []struct {
+		title            string
+		lifetime, outage uint32
+		reusable         time.Duration
+	}{
+		{"unset", 300, 0, 10 * time.Second},
+		{"shorter than the default", 300, 3, 3 * time.Second},
+		{"longer than the default", 300, 40, 40 * time.Second},
+		{"at the cap", 300, 120, 120 * time.Second},
+		{"over the cap", 300, 121, 120 * time.Second},
+		{"largest", 300, math.MaxUint32, 120 * time.Second},
+		{"lifetime ends first", 30, 120, 30 * time.Second},
+		{"no lifetime", 0, 120, 0},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			_, clock, a := newProxyFixture(t)
+			a.silent = true
+			a.decide = func(string, string) (DnsProxyDecision, error) {
+				decision := overrideDecision(tt.lifetime, 600, "198.51.100.1")
+				decision.OutageSeconds = tt.outage
+				return decision, nil
+			}
+			a.query(name, dns.TypeA)
+			if tt.reusable != 0 {
+				clock.Advance(tt.reusable - time.Millisecond)
+				a.query(name, dns.TypeA)
+				require.EqualValues(t, 1, a.asked.Load())
+				clock.Advance(time.Millisecond)
+			}
+			a.query(name, dns.TypeA)
+			assert.EqualValues(t, 2, a.asked.Load())
+		})
+	}
+}
+
+// Reuse ends on time however the daemon loses the control plane. The probe and
+// its answer pass through a real stream, and only the clock is simulated.
+func TestDNSDecisionReuseEndsAfterControlPlaneLoss(t *testing.T) {
+	const name = "api.example.com"
+	for _, loss := range []string{"stream closes", "network falls silent", "stream hangs"} {
+		for _, tt := range []struct {
+			title  string
+			outage uint32
+			limit  time.Duration
+		}{
+			{"default", 0, 10 * time.Second},
+			{"long outage", 40, 40 * time.Second},
+		} {
+			t.Run(loss+"/"+tt.title, func(t *testing.T) {
+				server, clock, a := newProxyFixture(t)
+				a.dns.queryTimeout = 500 * time.Millisecond
+				cp := &decidingControlPlane{network: new(pausableNetwork), response: &apiv1.DnsQueryResponse{
+					Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 600,
+					DecisionTtlSeconds: 300, OutageTtlSeconds: tt.outage,
+				}}
+				client, connect := connectDecidingControlPlane(t, server, a, cp)
+				done := connect()
+				reused := func() bool {
+					asked := cp.asked.Load()
+					client.mu.RLock()
+					connected := client.client != nil
+					client.mu.RUnlock()
+					_, _, held := a.dns.decisions.find(dnsDecisionKey{name: name, qtype: dns.TypeA}, a.dns.policyGeneration())
+					if held || !connected {
+						rcode := a.query(name, dns.TypeA).Rcode
+						require.Equal(t, held, rcode == dns.RcodeSuccess)
+						require.Equal(t, asked, cp.asked.Load())
+					}
+					return held
+				}
+
+				require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+				for range 60 {
+					clock.Advance(time.Second)
+					waitConfirmed(t, server)
+					require.True(t, reused())
+				}
+				switch loss {
+				case "stream closes":
+					cp.conn(0).killConn()
+					waitDone(t, done, "the stream did not end")
+				case "network falls silent":
+					cp.network.Lock()
+					defer cp.network.Unlock()
+				case "stream hangs":
+					cp.ignoreProbes.Store(true)
+				}
+				for range tt.limit/time.Second - 1 {
+					clock.Advance(time.Second)
+					require.True(t, reused())
+				}
+				clock.Advance(time.Second - time.Millisecond)
+				require.True(t, reused())
+				clock.Advance(time.Millisecond)
+				require.False(t, reused())
+				for range 60 {
+					clock.Advance(time.Second)
+					require.False(t, reused())
+				}
+				if loss == "stream hangs" { // the control plane still answers questions
+					require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+					require.EqualValues(t, 2, cp.asked.Load())
+				} else {
+					require.Equal(t, dns.RcodeServerFailure, a.query(name, dns.TypeA).Rcode)
+				}
+			})
+		}
+	}
+}
+
+// waitConfirmed waits until the control plane has answered a probe that the
+// daemon sent at the current time.
+func waitConfirmed(t *testing.T, server *Server) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		server.dnsDecisions.mu.Lock()
+		defer server.dnsDecisions.mu.Unlock()
+		return server.dnsDecisions.confirmed.Equal(server.now())
+	}, 5*time.Second, 100*time.Microsecond)
+}
+
+// A path that recovers on the same stream delivers what it held back in order.
+// Reuse resumes only if no revocation was among it.
+func TestDNSDecisionAfterSilence(t *testing.T) {
+	const name = "api.example.com"
+	for _, revoked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "revoked"}[revoked], func(t *testing.T) {
+			server, clock, a := newProxyFixture(t)
+			cp := &decidingControlPlane{network: new(pausableNetwork), response: &apiv1.DnsQueryResponse{
+				Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 600, DecisionTtlSeconds: 300,
+			}}
+			_, connect := connectDecidingControlPlane(t, server, a, cp)
+			connect()
+			a.query(name, dns.TypeA)
+			waitConfirmed(t, server)
+
+			cp.network.Lock()
+			if revoked {
+				cp.conn(0).send(setModeCmd(a.id, apiv1.PolicyMode_POLICY_MODE_DISABLED))
+			}
+			clock.Advance(25 * time.Second)
+			_, _, reused := a.dns.decisions.find(dnsDecisionKey{name: name, qtype: dns.TypeA}, a.dns.policyGeneration())
+			require.False(t, reused)
+			cp.network.Unlock()
+			if revoked {
+				require.Eventually(t, func() bool { return server.heldDNSDecisionBytes() == 0 }, 5*time.Second, time.Millisecond)
+			} else {
+				waitConfirmed(t, server)
+			}
+			require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+			require.EqualValues(t, map[bool]int64{false: 1, true: 2}[revoked], cp.asked.Load())
+		})
+	}
+}
+
+// One probe at a time is in flight, and an answer proves contact only from when
+// its probe was sent.
+func TestDNSProbes(t *testing.T) {
+	server, clock, a := newProxyFixture(t)
+	pool, now := &server.dnsDecisions, clock.Now()
+	next := func() uint64 {
+		id, _ := pool.nextProbe(clock.Now())
+		return id
+	}
+	a.silent = true
+	lifetime := uint32(0)
+	a.decide = func(string, string) (DnsProxyDecision, error) {
+		return DnsProxyDecision{LifetimeSeconds: lifetime}, nil
+	}
+	a.query("once.example", dns.TypeA)
+	require.Zero(t, next(), "no decision is reusable")
+
+	lifetime = 60
+	a.query("held.example", dns.TypeA)
+	require.EqualValues(t, 1, next())
+	clock.Advance(9 * time.Second)
+	require.Zero(t, next(), "probe 1 awaits its answer")
+	pool.confirm(7)
+	require.Zero(t, pool.confirmed)
+	pool.confirm(1)
+	require.Equal(t, now, pool.confirmed)
+	pool.confirm(1)
+	require.Equal(t, now, pool.confirmed)
+
+	sent := clock.Now()
+	require.EqualValues(t, 2, next())
+	clock.Advance(10 * time.Second)
+	require.EqualValues(t, 3, next(), "probe 2 is overdue")
+	pool.confirm(2)
+	require.Equal(t, now, pool.confirmed, "a late answer to a replaced probe")
+	pool.confirm(3)
+	require.Equal(t, sent.Add(10*time.Second), pool.confirmed)
+
+	require.EqualValues(t, 4, next())
+	server.revokeAllDNSDecisions()
+	require.Zero(t, next(), "a new stream ends every lifetime")
+	pool.confirm(4)
+	require.Zero(t, pool.confirmed, "an answer from the old stream")
+	a.query("held.example", dns.TypeA)
+	require.EqualValues(t, 5, next(), "the old probe does not hold back the new stream")
+	pool.confirm(5)
+	clock.Advance(60 * time.Second)
+	require.Zero(t, next(), "the last lifetime has ended")
+}
+
+// The probe exists only for control planes that grant lifetimes.
+func TestDNSProbesNeedLifetimes(t *testing.T) {
+	server, _, a := newProxyFixture(t)
+	cp := &decidingControlPlane{response: &apiv1.DnsQueryResponse{Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, OutageTtlSeconds: 120}}
+	client, connect := connectDecidingControlPlane(t, server, a, cp)
+	connect()
+	for range 50 {
+		require.Equal(t, dns.RcodeSuccess, a.query("api.example.com", dns.TypeA).Rcode)
+		time.Sleep(client.probeInterval)
+	}
+	require.EqualValues(t, 50, cp.asked.Load())
+	for _, event := range cp.conn(0).snapshot() {
+		require.Equal(t, "sync", eventKind(event))
+	}
+}

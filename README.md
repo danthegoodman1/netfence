@@ -354,9 +354,20 @@ asking again. Zero or unset means the daemon asks for every lookup.
   newer one without a lifetime still starts its own. To end that one, revoke it
   when the decision changes, or give the new decision a lifetime of at least
   `dns.query_timeout` (5 s by default), which outlasts any open question.
-- **Outages:** A lifetime keeps running while the control-plane stream is down.
-  The control plane cannot revoke it then, so grant only what an outage may
-  safely prolong. Other names return `SERVFAIL`.
+- **Losing the control plane:** Reuse needs a control plane that can still revoke.
+  The daemon reuses a decision only within 10 seconds of asking for it, or of
+  sending a `StreamProbe` that the control plane has since answered. Reuse thus
+  ends within 10 seconds of losing the control plane, whether the stream closes or
+  the network falls silent. Lookups then return `SERVFAIL` until the control plane
+  is back.
+- **Probes:** While it holds a reusable decision, the daemon sends about one
+  `StreamProbe` a second and waits for each answer. Answer with a `StreamProbeAck`
+  that repeats the `id`, on the same stream and after every command due to the
+  daemon. Without answers, each question buys at most 10 seconds of reuse.
+- **Long outages:** `outage_ttl_seconds` replaces those 10 seconds for one
+  decision, up to 120 seconds. The control plane cannot revoke the decision during
+  an outage, so grant only what is safe that long. The decision still ends with
+  its lifetime.
 - **New streams:** A new stream ends every lifetime granted before it, because
   commands sent during the outage are lost. The daemon then asks for every lookup
   until it receives `SyncAck`, and holds no answer to a question it asked before
@@ -904,10 +915,13 @@ grpc.NewServer(grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 - `Subscribed` when new attachments are added, and after `SyncRequest` for restored attachments that still need fresh authoritative state
 - `Unsubscribed` when attachments are removed
 - `Heartbeat` with stats
+- `StreamProbe{id}` about once a second while the daemon holds a decision that you
+  granted with `decision_ttl_seconds`
 - `CommandResult{command_id, id, success, error}` — outcome of any command you sent with a non-empty `command_id` (opt-in correlation nonce on `ControlCommand`; commands without one produce no result). `success` is true only if the command fully applied — a partially-applied `BulkUpdate` reports failure with the aggregated error. Results are best-effort: treat a missing result as unknown, not failed.
 
 **Send to daemon:**
 - `SyncAck` after receiving SyncRequest
+- `StreamProbeAck{id}` after receiving StreamProbe, behind every command already due
 - `SubscribedAck{mode, cidrs, dns_config}` after receiving Subscribed (required - daemon waits for this)
 - `SetMode{mode}` - change IP filter policy mode
 - `AllowCIDR{cidr, ttl}` / `DenyCIDR` / `RemoveCIDR` (optionally select

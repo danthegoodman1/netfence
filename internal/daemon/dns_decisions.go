@@ -10,9 +10,18 @@ import (
 )
 
 const (
-	// maxDNSDecisionLifetime caps the lifetime that a control plane may grant. It
-	// bounds how long a decision can outlast a revocation lost to an outage.
+	// maxDNSDecisionLifetime caps the lifetime that a control plane may grant.
 	maxDNSDecisionLifetime = 5 * time.Minute
+
+	// Reuse ends when the control plane has been out of touch for this long,
+	// because a revocation may be waiting to reach the daemon. The default lasts
+	// through the third redial, which starts at most 8.4 seconds after the daemon
+	// loses the stream. The control plane may set another limit up to the maximum.
+	defaultDNSOutageReuse = 10 * time.Second
+	maxDNSOutageReuse     = 2 * time.Minute
+
+	// dnsProbeInterval paces the probes that keep the daemon in touch.
+	dnsProbeInterval = time.Second
 
 	maxDNSDecisionBytes       = 256 << 10 // held by one attachment
 	maxGlobalDNSDecisionBytes = 32 << 20  // held by the daemon
@@ -26,10 +35,57 @@ const (
 
 // dnsDecisionPool bounds the decisions held by every attachment together. When
 // it is full, the daemon's least recently used decision makes room.
+//
+// It also tracks whether the control plane can still revoke them. Commands and
+// probe answers share one ordered stream, so an answered probe proves that the
+// daemon has applied every command from before it sent the probe.
 type dnsDecisionPool struct {
 	mu     sync.Mutex // leaf lock; guards the pool and each attachment's decisions
 	bytes  int
 	recent list.List // of *dnsHeldDecision, most recently used first
+
+	expires   time.Time // when the last held lifetime ends
+	probeID   uint64    // of the newest probe
+	probeSent time.Time // when the newest probe was sent; zero once answered
+	confirmed time.Time // when the newest answered probe was sent
+}
+
+// nextProbe returns the ID of the probe to send now. It reports false while no
+// decision is reusable or an earlier probe awaits its answer.
+func (p *dnsDecisionPool) nextProbe(now time.Time) (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	waiting := !p.probeSent.IsZero() && dnsElapsed(now, p.probeSent) < defaultDNSOutageReuse
+	if waiting || p.recent.Len() == 0 || !now.Before(p.expires) {
+		return 0, false
+	}
+	p.probeID++
+	p.probeSent = now
+	return p.probeID, true
+}
+
+// confirm records the control plane's answer to a probe. The proof dates from
+// when the daemon sent the probe, however long the answer took.
+func (p *dnsDecisionPool) confirm(id uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if id == p.probeID && !p.probeSent.IsZero() {
+		p.confirmed, p.probeSent = p.probeSent, time.Time{}
+	}
+}
+
+// forgetStream drops the probe state of a stream that has ended.
+func (p *dnsDecisionPool) forgetStream() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.confirmed, p.probeSent = time.Time{}, time.Time{}
+}
+
+// dnsElapsed returns the time from past to now. The monotonic clock stops while
+// the host is suspended, so it also compares wall clocks and trusts the larger
+// difference.
+func dnsElapsed(now, past time.Time) time.Duration {
+	return max(now.Sub(past), now.Round(0).Sub(past.Round(0)))
 }
 
 // dnsDecisions holds the control-plane decisions that one attachment may reuse.
@@ -37,9 +93,8 @@ type dnsDecisionPool struct {
 // through the same generation check and filter admission as a fresh one.
 //
 // Lifetimes run from the moment the daemon asked, so they end no later than the
-// control plane intended. They keep running while the control-plane stream is
-// down, because the control plane chose each one knowing that it cannot revoke
-// during an outage.
+// control plane intended. Reuse pauses while the control plane is out of touch,
+// because the daemon would miss a revocation.
 type dnsDecisions struct {
 	pool *dnsDecisionPool
 	now  func() time.Time
@@ -62,6 +117,7 @@ type dnsHeldDecision struct {
 	decision   DnsProxyDecision
 	asked      time.Time
 	lifetime   time.Duration
+	outage     time.Duration // how long reuse may continue out of touch
 	generation uint64
 	size       int
 	inOwner    *list.Element
@@ -98,9 +154,7 @@ func (d *dnsDecisions) find(key dnsDecisionKey, generation uint64) (DnsProxyDeci
 	if held == nil {
 		return DnsProxyDecision{}, question, false
 	}
-	// The monotonic clock stops while the host is suspended, so also compare
-	// wall clocks and trust the larger age.
-	age := max(now.Sub(held.asked), now.Round(0).Sub(held.asked.Round(0)))
+	age := dnsElapsed(now, held.asked)
 	decision := held.decision
 	reusable := held.generation == generation && age < held.lifetime
 	if len(decision.IPs) != 0 {
@@ -112,6 +166,12 @@ func (d *dnsDecisions) find(key dnsDecisionKey, generation uint64) (DnsProxyDeci
 	}
 	if !reusable {
 		d.removeLocked(held)
+		return DnsProxyDecision{}, question, false
+	}
+	// The control plane stood by the decision when it answered the question and
+	// when it answered the newest probe. The decision stays held without recent
+	// proof, because a late probe answer can still provide it.
+	if age >= held.outage && dnsElapsed(now, d.pool.confirmed) >= held.outage {
 		return DnsProxyDecision{}, question, false
 	}
 	d.recent.MoveToFront(held.inOwner)
@@ -139,12 +199,17 @@ func (d *dnsDecisions) newHeld(question dnsQuestion, decision DnsProxyDecision) 
 			decision.TTLSeconds = defaultDNSTTLSeconds
 		}
 	}
+	outage := defaultDNSOutageReuse
+	if decision.OutageSeconds != 0 {
+		outage = min(time.Duration(decision.OutageSeconds)*time.Second, maxDNSOutageReuse)
+	}
 	held := &dnsHeldDecision{
 		owner:      d,
 		key:        question.key,
 		decision:   decision,
 		asked:      question.asked,
 		lifetime:   lifetime,
+		outage:     outage,
 		generation: question.generation,
 		size:       dnsDecisionOverhead + len(question.key.name)*9/8 + len(decision.IPs)*dnsDecisionAddressBytes,
 	}
@@ -180,6 +245,9 @@ func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
 	held.inOwner, held.inPool = d.recent.PushFront(held), d.pool.recent.PushFront(held)
 	d.bytes += held.size
 	d.pool.bytes += held.size
+	if ends := held.asked.Add(held.lifetime); ends.After(d.pool.expires) {
+		d.pool.expires = ends
+	}
 	for d.bytes > maxDNSDecisionBytes {
 		d.removeLocked(d.recent.Back().Value.(*dnsHeldDecision))
 	}
@@ -235,6 +303,7 @@ func (s *Server) revokeDNSDecisions(id string) (again func()) {
 // sent while the daemon was away are lost, so every lifetime granted before the
 // new stream ends with the old one.
 func (s *Server) revokeAllDNSDecisions() {
+	s.dnsDecisions.forgetStream()
 	s.mu.RLock()
 	states := slices.Collect(maps.Values(s.attachments))
 	s.mu.RUnlock()

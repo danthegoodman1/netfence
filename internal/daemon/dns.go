@@ -44,6 +44,9 @@ type DnsProxyDecision struct {
 	// LifetimeSeconds is how long the daemon may reuse this decision for the
 	// same attachment, name and query type. Zero means a single use.
 	LifetimeSeconds uint32
+	// OutageSeconds is how long reuse may continue without a sign that the control
+	// plane can still revoke the decision. Zero means the daemon's default.
+	OutageSeconds uint32
 
 	age time.Duration // part of the TTL of IPs that a reused decision has spent
 }

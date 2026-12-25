@@ -115,6 +115,7 @@ type ControlPlaneClient struct {
 	keepaliveTime       time.Duration
 	keepaliveTimeout    time.Duration
 	reconnectBackoffMax time.Duration
+	probeInterval       time.Duration // see dnsDecisionPool.nextProbe
 
 	mu     sync.RWMutex
 	state  apiv1.ConnectionState
@@ -195,6 +196,7 @@ func NewControlPlaneClient(url string, server *Server, logger zerolog.Logger, me
 		keepaliveTime:       defaultKeepaliveTime,
 		keepaliveTimeout:    defaultKeepaliveTimeout,
 		reconnectBackoffMax: defaultReconnectBackoffMax,
+		probeInterval:       dnsProbeInterval,
 		state:               apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED,
 		sendCh:              make(chan outboundEvent, outboundQueueSize),
 		pendingAcks:         make(map[string]*pendingSubscription),
@@ -342,7 +344,6 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	// this point may race the snapshot in either direction — the CP handles
 	// that via the idempotency contract documented in control.proto.
 	epoch := c.sendEpoch.Add(1)
-	c.server.revokeAllDNSDecisions()
 
 	syncReq := &apiv1.DaemonEvent{
 		Event: &apiv1.DaemonEvent_Sync{
@@ -361,6 +362,9 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	}
 
 	c.setState(apiv1.ConnectionState_CONNECTION_STATE_CONNECTED)
+	// Earlier lifetimes last until lookups can ask again, and end before the
+	// daemon reads a command from this stream.
+	c.server.revokeAllDNSDecisions()
 	connectedAt = time.Now()
 	c.logger.Info().Msg("connected to control plane")
 
@@ -782,6 +786,8 @@ func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.Daem
 func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	probes := time.NewTicker(c.probeInterval)
+	defer probes.Stop()
 
 	for {
 		select {
@@ -789,6 +795,13 @@ func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.sendHeartbeat()
+		case <-probes.C:
+			if id, due := c.server.dnsDecisions.nextProbe(c.server.now()); due {
+				// A full queue drops the probe, and a later one replaces it.
+				c.enqueue(outboundEvent{event: &apiv1.DaemonEvent{
+					Event: &apiv1.DaemonEvent_StreamProbe{StreamProbe: &apiv1.StreamProbe{Id: id}},
+				}})
+			}
 		}
 	}
 }
@@ -827,7 +840,7 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 	reportResult := true
 	if c.admissionStopped.Load() {
 		switch cmd.Command.(type) {
-		case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck:
+		case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck, *apiv1.ControlCommand_StreamProbeAck:
 			return
 		default:
 			c.sendCommandResult(cmd.CommandId, cmd.Id, fmt.Errorf("control-plane command admission is stopped"))
@@ -838,7 +851,7 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 		done, ok := c.server.beginControlCommand(cmd.Id)
 		if !ok {
 			switch cmd.Command.(type) {
-			case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck:
+			case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck, *apiv1.ControlCommand_StreamProbeAck:
 				return
 			default:
 				c.sendCommandResult(cmd.CommandId, cmd.Id, fmt.Errorf("daemon is stopping"))
@@ -855,6 +868,10 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 		c.mu.Lock()
 		c.synced = true
 		c.mu.Unlock()
+
+	case *apiv1.ControlCommand_StreamProbeAck:
+		reportResult = false
+		c.server.dnsDecisions.confirm(v.StreamProbeAck.GetId())
 
 	case *apiv1.ControlCommand_SubscribedAck:
 		c.logger.Debug().Str("id", cmd.Id).Msg("received subscribed ack")
@@ -1026,6 +1043,8 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 			AddToFilter: resp.GetAddToFilter(),
 			IPs:         resp.GetIps(),
 			TTLSeconds:  resp.GetTtlSeconds(),
+
+			OutageSeconds: resp.GetOutageTtlSeconds(),
 		}
 		// Until the control plane acknowledges the stream, it may have no way to
 		// revoke a lifetime. Checking before the question also covers an answer

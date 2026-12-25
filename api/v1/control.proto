@@ -47,6 +47,9 @@ message DaemonEvent {
     // Outcome of a ControlCommand that carried a command_id (see
     // ControlCommand.command_id / CommandResult).
     CommandResult command_result = 5;
+    // Asks whether this stream still works. Sent only while the daemon holds a
+    // decision granted with DnsQueryResponse.decision_ttl_seconds.
+    StreamProbe stream_probe = 6;
   }
 }
 
@@ -267,6 +270,8 @@ message ControlCommand {
     // Acknowledge a subscription declaration with complete authoritative config
     // (sent after receiving Subscribed, including restored declarations)
     SubscribedAck subscribed_ack = 12;
+    // Answer a StreamProbe
+    StreamProbeAck stream_probe_ack = 15;
   }
 
   // Optional control-plane-chosen correlation id for this command. When
@@ -274,7 +279,7 @@ message ControlCommand {
   // CommandResult DaemonEvent echoing this value; when empty (the
   // default), no result is emitted — fully backward-compatible opt-in.
   // SubscribedAck is excluded (it is itself the ack of a daemon event and
-  // is answered by the Subscribed handshake), as is SyncAck.
+  // is answered by the Subscribed handshake), as are SyncAck and StreamProbeAck.
   string command_id = 13;
 
   // Optional selector for remove_cidr. UNSPECIFIED preserves the original
@@ -304,6 +309,17 @@ message CommandResult {
 
 // SyncAck acknowledges that the control plane has processed the SyncRequest.
 message SyncAck {}
+
+// StreamProbe lets the control plane confirm the decisions that the daemon is
+// reusing (see DnsQueryResponse.decision_ttl_seconds). While it holds any, the
+// daemon sends about one probe a second and waits for each answer before it sends
+// the next.
+message StreamProbe { uint64 id = 1; }
+
+// StreamProbeAck answers a StreamProbe with its id. Send it on the same stream,
+// after every command that is due to the daemon. It tells the daemon that no
+// revocation from before the probe is still on its way.
+message StreamProbeAck { uint64 id = 1; }
 
 // SubscribedAck acknowledges a Subscribed event and provides complete,
 // authoritative desired state. It configures a new attachment and reconciles a
@@ -464,14 +480,23 @@ message DnsQueryResponse {
   // filter deadline in place. Without override ips, every query still resolves
   // upstream.
   //
-  // The lifetime is a lease. It keeps running while the Connect stream is down,
-  // when the control plane cannot revoke it, so grant only what an outage may
-  // safely prolong. Every valid policy command for the attachment ends its
-  // leases, even one that changes nothing or fails to apply; so does a new
-  // stream. To revoke without changing policy, resend SetMode with the current
-  // mode. Addresses already admitted stay open until their filter deadline.
+  // Every valid policy command for the attachment ends its lifetimes, even one
+  // that changes nothing or fails to apply; so does a new stream. To revoke
+  // without changing policy, resend SetMode with the current mode. Addresses
+  // already admitted stay open until their filter deadline.
   //
-  // The daemon ignores a lease on a query that it sent before the stream's
+  // Reuse also needs a control plane that can still revoke. The daemon reuses the
+  // decision only within 10 seconds of asking for it or of sending a StreamProbe
+  // that the control plane has since answered. So reuse ends within 10 seconds of
+  // losing the control plane, whether the stream closes or the network falls
+  // silent. Answer each StreamProbe to keep reuse going.
+  //
+  // The daemon ignores a lifetime on a query that it sent before the stream's
   // SyncAck. Send SyncAck once commands can reach the daemon on that stream.
   uint32 decision_ttl_seconds = 5;
+  // Optional: replaces the 10 seconds above for this decision, so that reuse can
+  // outlast a longer outage. During that time the control plane cannot revoke the
+  // decision. The daemon caps the value at 120 seconds, and the decision still
+  // ends with decision_ttl_seconds.
+  uint32 outage_ttl_seconds = 6;
 }
