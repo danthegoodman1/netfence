@@ -850,12 +850,14 @@ func TestControlPlaneEarlyReconnect(t *testing.T) {
 		modeAtDrop apiv1.DnsMode // set just before the close
 		fault      int32         // for 500ms after the close, past the early window
 		early      bool
+		outlives   bool // the early stream drops after the scheduled dial's time
 	}{
 		{name: "off by default", off: true, mode: proxy, modeAtDrop: proxy},
 		{name: "proxy attachment", mode: proxy, modeAtDrop: proxy, early: true},
 		{name: "no proxy attachment", mode: allowlist, modeAtDrop: allowlist},
 		{name: "enters proxy just before the close", mode: allowlist, modeAtDrop: proxy, early: true},
 		{name: "leaves proxy just before the close", mode: proxy, modeAtDrop: allowlist},
+		{name: "early stream outlives the scheduled dial", mode: proxy, modeAtDrop: proxy, early: true, outlives: true},
 		{name: "early dial hangs", mode: proxy, modeAtDrop: proxy, fault: silentFault},
 		{name: "early dial fails", mode: proxy, modeAtDrop: proxy, fault: closeFault},
 	}
@@ -898,6 +900,7 @@ func TestControlPlaneEarlyReconnect(t *testing.T) {
 		firstMin  = 800 * time.Millisecond
 		firstMax  = 1500 * time.Millisecond // 1.2s plus slack; below secondMin
 		secondMin = 1600 * time.Millisecond
+		secondMax = 3 * time.Second // 2.4s plus slack; below the third's 3.2s
 	)
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -918,13 +921,22 @@ func TestControlPlaneEarlyReconnect(t *testing.T) {
 			closed, returned := drop()
 			if tt.early {
 				require.Less(t, returned.Sub(closed), firstMin)
-				_, returned = drop()
 			}
-			require.GreaterOrEqual(t, returned.Sub(closed), firstMin)
-			require.Less(t, returned.Sub(closed), firstMax)
+			if tt.outlives {
+				// The early stream stands in for the scheduled dial.
+				time.Sleep(time.Until(closed.Add(firstMax)))
+				require.Equal(t, streams, d.cp.connCount(), "a dial ran beside a live stream")
+			} else {
+				if tt.early {
+					_, returned = drop()
+				}
+				require.GreaterOrEqual(t, returned.Sub(closed), firstMin)
+				require.Less(t, returned.Sub(closed), firstMax)
+			}
 
 			dropped, returned := drop()
 			require.GreaterOrEqual(t, returned.Sub(dropped), secondMin)
+			require.Less(t, returned.Sub(dropped), secondMax)
 		})
 	}
 }
