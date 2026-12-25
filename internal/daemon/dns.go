@@ -41,6 +41,11 @@ type DnsProxyDecision struct {
 	AddToFilter bool
 	IPs         []string
 	TTLSeconds  uint32
+	// LifetimeSeconds is how long the daemon may reuse this decision for the
+	// same attachment, name and query type. Zero means a single use.
+	LifetimeSeconds uint32
+
+	age time.Duration // part of the TTL of IPs that a reused decision has spent
 }
 
 type dnsStopState struct {
@@ -57,6 +62,7 @@ type DNSServer struct {
 	defaultUpstream string
 	logger          zerolog.Logger
 	sink            DNSFilterSink
+	decisions       *dnsDecisions
 	proxyFunc       DnsProxyFunc
 
 	mu             sync.RWMutex
@@ -116,6 +122,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		defaultUpstream: upstream,
 		logger:          logger.With().Str("component", "dns").Str("addr", listenAddr).Logger(),
 		sink:            sink,
+		decisions:       newDNSDecisions(sink),
 		proxyFunc:       proxyFunc,
 		mode:            apiv1.DnsMode_DNS_MODE_DISABLED,
 		allowedDomains:  make(map[string]bool),
@@ -450,6 +457,7 @@ func (s *DNSServer) Stop() error {
 		state.err = err
 	}
 	s.udp, s.tcp, s.udpConn, s.tcpLn = nil, nil, nil, nil
+	s.decisions.revoke()
 	s.running = false
 	s.queryCtx, s.cancelQueries = nil, nil
 	if state != nil {
@@ -757,6 +765,7 @@ type dnsQuerySnapshot struct {
 	owner       dnsPolicyOwner
 	upstreams   []string
 	shouldAdmit bool
+	answerAge   time.Duration // see dnsCanonicalAdmissionRequest.age
 	proxyFunc   DnsProxyFunc
 	blocked     bool
 }
@@ -769,6 +778,7 @@ func (s dnsQuerySnapshot) canonicalAdmission(records []dnsAdmissionRecord) dnsCa
 			domain: dnsCanonicalDomain(s.owner.domain),
 		},
 		records: records,
+		age:     s.answerAge,
 	}
 }
 
@@ -879,15 +889,21 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
-		queryType := dns.TypeToString[q.Qtype]
-		// The control plane and local ownership graph must decide policy for
-		// the same identity. Hand off the wire-canonical, lowercase FQDN while
-		// preserving the original question name in the eventual DNS response.
-		decision, err := snapshot.proxyFunc(queryCtx, dns.Fqdn(snapshot.queryDomain), queryType)
+		decision, question, reused := s.decisions.find(dnsDecisionKey{name: snapshot.queryDomain, qtype: q.Qtype}, s.policyGeneration())
+		if !reused {
+			queryType := dns.TypeToString[q.Qtype]
+			// The control plane and local ownership graph must decide policy for
+			// the same identity. Hand off the wire-canonical, lowercase FQDN while
+			// preserving the original question name in the eventual DNS response.
+			decision, err = snapshot.proxyFunc(queryCtx, dns.Fqdn(snapshot.queryDomain), queryType)
+		}
 		if err != nil {
 			s.logger.Error().Err(err).Str("domain", domain).Msg("control plane query failed")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
+		}
+		if !reused {
+			s.decisions.keep(question, decision)
 		}
 		if !decision.Allow {
 			snapshot.blocked = true
@@ -898,6 +914,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		shouldResolve = true
 		snapshot.shouldAdmit = decision.AddToFilter
 		if len(decision.IPs) > 0 {
+			snapshot.answerAge = decision.age
 			resp, err := s.proxyResponse(req, domain, decision.IPs, decision.TTLSeconds)
 			if err != nil {
 				s.logger.Error().Err(err).Str("domain", domain).Msg("invalid proxy override response")
@@ -928,6 +945,12 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		outcome = dnsOutcomeError
 	}
 	s.admitAndWrite(w, req, resp, snapshot, outcome)
+}
+
+func (s *DNSServer) policyGeneration() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.generation
 }
 
 func (s *DNSServer) writeIfCurrent(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {

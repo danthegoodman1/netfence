@@ -303,6 +303,37 @@ daemon `dns.max_churn_units` ceiling. Raising the daemon ceiling requires a
 restart; increasing `filter.max_dns_rule_entries` also requires recreating the
 attachment because pinned maps cannot be resized in place.
 
+#### Reusing PROXY decisions
+
+In PROXY mode every lookup waits for one `QueryDns` round trip. The control
+plane can grant a decision a lifetime in
+`DnsQueryResponse.decision_ttl_seconds`. Until it ends, the daemon applies the
+decision, allow or deny, to the same attachment, name, and query type without
+asking again. Zero or unset means the daemon asks for every lookup.
+
+- **Bounds:** The daemon caps a lifetime at 300 seconds and counts it from the
+  moment it asked.
+- **Override `ips`:** Reuse also ends when `ttl_seconds` (300 if unset) run out.
+  The reply's TTL counts down, and the addresses leave the filter at the
+  deadline that the first answer set.
+- **No override `ips`:** Every lookup still resolves upstream. An address can
+  enter the filter until the lifetime ends, then stays for its own record TTL.
+- **Admission:** Ownership limits and churn budgets apply to a reused decision as
+  they do to a fresh one.
+- **Revocation:** Every valid policy command for the attachment ends its
+  lifetimes, even one that changes nothing. To revoke without changing policy,
+  resend `SetMode` with the current mode and a `command_id`; lookups that arrive
+  after the `CommandResult` ask again. Admitted addresses stay open for their own
+  TTL. Resend `SetDnsMode` with `DNS_MODE_PROXY` to remove those too.
+- **Outages:** A lifetime keeps running while the control-plane stream is down.
+  The control plane cannot revoke it then, so grant only what an outage may
+  safely prolong. Other names return `SERVFAIL`. A new stream ends every
+  lifetime granted before it, because commands sent during the outage are lost.
+- **Visibility:** The control plane sees only the lookups that the daemon asks
+  about. Heartbeat DNS counters include reused decisions.
+- **Memory:** Decisions use at most 256 KiB per attachment and 32 MiB per daemon.
+  The least recently used make room, and the daemon asks about them again.
+
 ### Protected CIDR capacity and fail-closed recovery
 
 Authoritative control-plane CIDRs and daemon-system rules use four independent,
@@ -755,7 +786,8 @@ netfenced rules <id>
 
 Packet modes are `disabled`, `allowlist`, `denylist`, and `block-all`; DNS modes
 are `disabled`, `allowlist`, `denylist`, and `proxy`. DNS `proxy` requires a
-reachable configured control plane. Domain matching uses the most-specific
+reachable configured control plane; during an outage it answers only from
+[decisions that are still valid](#reusing-proxy-decisions). Domain matching uses the most-specific
 matching suffix; when equally specific allow and deny rules both match, deny
 wins. CIDRs and domains are canonicalized. Negative, malformed, or otherwise
 invalid TTLs, enums, CIDRs, domains, selectors, and nested messages are rejected

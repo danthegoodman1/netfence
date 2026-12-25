@@ -324,6 +324,7 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	// this point may race the snapshot in either direction — the CP handles
 	// that via the idempotency contract documented in control.proto.
 	epoch := c.sendEpoch.Add(1)
+	c.server.revokeAllDNSDecisions()
 
 	syncReq := &apiv1.DaemonEvent{
 		Event: &apiv1.DaemonEvent_Sync{
@@ -972,6 +973,8 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 			AddToFilter: resp.GetAddToFilter(),
 			IPs:         resp.GetIps(),
 			TTLSeconds:  resp.GetTtlSeconds(),
+
+			LifetimeSeconds: resp.GetDecisionTtlSeconds(),
 		}, nil
 	}
 }
@@ -1152,6 +1155,7 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 		return admissionErr
 	}
 	defer done()
+	defer s.revokeDNSDecisions(id)()
 	if state.dns != nil {
 		if preflightErr := state.dns.preflightPreparedRules(preparedDNS); preflightErr != nil {
 			return fmt.Errorf("preflighting DNS configuration: %w", preflightErr)

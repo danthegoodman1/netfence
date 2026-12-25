@@ -59,6 +59,8 @@ type Server struct {
 	// dnsMinFilterTTL floors the lifetime of DNS-resolved IPs in the filter
 	// (see config dns.min_filter_ttl).
 	dnsMinFilterTTL time.Duration
+	// dnsDecisions bounds the PROXY decisions that attachments hold for reuse.
+	dnsDecisions dnsDecisionPool
 	// dnsListenIP is the concrete, startup-resolved listener address returned
 	// to workloads and protected in each attachment's allow map. Wildcard
 	// listeners are rejected because they are not usable resolver endpoints.
@@ -2066,6 +2068,7 @@ func (s *Server) quarantineAttachment(id string, expected *attachmentState) erro
 
 	expected.mutationMu.Lock()
 	defer expected.mutationMu.Unlock()
+	defer s.revokeDNSDecisions(id)()
 	var quarantineErrs []error
 	if expected.filter == nil {
 		quarantineErrs = append(quarantineErrs, fmt.Errorf("attachment filter is unavailable"))
@@ -2965,6 +2968,7 @@ func (s *Server) enterPolicyDegradedAdmitted(id string, state *attachmentState, 
 		return err
 	}
 	modeErr := setAndProveFilterMode(state.filter, filter.ModeBlockAll)
+	s.revokeDNSDecisions(id)
 
 	s.mu.RLock()
 	if s.attachments[id] != state {
