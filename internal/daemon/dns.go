@@ -88,6 +88,7 @@ type DNSServer struct {
 	cancelQueries   context.CancelFunc
 	resources       dnsResources
 	globalResources dnsResources
+	waiters         dnsWaiters
 	queryTimeout    time.Duration
 
 	queriesAllowed atomic.Uint64
@@ -135,7 +136,11 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 	}
 	server.resources = dnsResources{
 		queries:     make(chan struct{}, defaultPositive(resourceConfig.MaxConcurrentQueries, 128)),
+		waiting:     make(chan struct{}, defaultPositive(resourceConfig.MaxWaitingQueries, defaultMaxWaitingQueries)),
 		connections: make(chan struct{}, defaultPositive(resourceConfig.MaxTCPConnections, 32)),
+	}
+	if resourceConfig.DisableQueryWaiting {
+		server.resources.waiting = nil
 	}
 	server.queryTimeout = resourceConfig.QueryTimeout
 	if server.queryTimeout <= 0 {
@@ -841,15 +846,29 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 	return snapshot, decision.shouldResolve, nil
 }
 
+// lifecycleContext ends when the current Serve lifecycle stops.
+func (s *DNSServer) lifecycleContext() context.Context {
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
+	if s.queryCtx == nil {
+		return context.Background()
+	}
+	return s.queryCtx
+}
+
 func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
-	if !acquireDNSSlots(s.resources.queries, s.globalResources.queries) {
+	// One deadline covers the wait, the proxy decision, and every upstream.
+	deadline := time.Now().Add(s.queryTimeout)
+	if err := s.admitQuery(req); err != nil {
 		s.queriesErrors.Add(1)
+		s.logger.Debug().Err(err).Msg("DNS query rejected on overload")
 		// Do no response I/O on overload: even a SERVFAIL could retain another
 		// blocked writer outside the admitted-work limit.
 		w.Close()
 		return
 	}
-	defer releaseDNSSlots(s.resources.queries, s.globalResources.queries)
+	admitted := time.Now()
+	defer func() { s.releaseQuery(time.Since(admitted)) }()
 	if len(req.Question) != 1 {
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
@@ -857,13 +876,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	q := req.Question[0]
 	domain := q.Name
-	s.serverMu.Lock()
-	queryCtx := s.queryCtx
-	s.serverMu.Unlock()
-	if queryCtx == nil {
-		queryCtx = context.Background()
-	}
-	queryCtx, cancel := context.WithTimeout(queryCtx, s.queryTimeout)
+	queryCtx, cancel := context.WithDeadline(s.lifecycleContext(), deadline)
 	defer cancel()
 
 	snapshot, shouldResolve, err := s.snapshotQuery(domain)

@@ -207,18 +207,42 @@ Resolver resources are bounded independently of DNS map ownership:
 
 ```yaml
 dns:
-  max_concurrent_queries: 128        # per attachment
-  max_global_queries: 4096           # across this daemon
+  max_concurrent_queries: 128        # active, per attachment
+  max_global_queries: 4096           # active, across this daemon
+  max_waiting_queries: 1024          # waiting for an active slot, per attachment
+  max_global_waiting_queries: 8192   # waiting, across this daemon
+  disable_query_waiting: false       # true rejects queries beyond the active limits at once
   max_tcp_connections: 32            # per attachment, including idle connections
   max_global_tcp_connections: 1024
-  query_timeout: 5s                  # shared across proxy and upstream attempts
+  query_timeout: 5s                  # shared across the wait, proxy, and upstream attempts
 ```
 
-Zero/unset selects these defaults. Admission never waits for capacity: overload
-drops a UDP query or closes a TCP connection. The existing `dns_queries_errors`
-counter also includes these rejections (including TCP accept rejection before a
-query exists). Shutdown cancels active queries and releases connection slots.
-Client socket writes retain their separate five-second bound.
+Zero/unset selects these defaults.
+
+The waiting room absorbs query bursts. A query that finds every active slot of
+its attachment busy waits up to 500 ms for one, or half of `query_timeout` if
+that is shorter. A freed slot goes to the newest waiter, whose client is the
+likeliest to still want the answer. Only plain queries wait: one question and at
+most an OPT record with eight options.
+
+The room closes when waiting stops helping, and Netfence then rejects excess
+queries at once:
+
+- after a wait expires, until the attachment has gone 500 ms without an excess
+  query;
+- for 500 ms after a query slower than 500 ms finishes while every active slot is
+  busy;
+- while the daemon-wide active limit is exhausted or a waiting limit is full.
+
+A query that cannot wait or waits too long gets no response: Netfence drops it
+over UDP and closes its connection over TCP. TCP connections above their own
+limits close on accept. The `dns_queries_errors` counter includes all of these
+rejections, and debug logs name the reason. Shutdown and detach cancel active
+and waiting queries and release connection slots. Client socket writes retain
+their separate five-second bound.
+
+A full default waiting room holds about 6 MB per attachment and 45 MB across the
+daemon.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
