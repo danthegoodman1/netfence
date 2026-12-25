@@ -148,6 +148,20 @@ func TestLookupResolvesPresentInterfaceWithoutNetlink(t *testing.T) {
 	require.Equal(t, want.Index, got)
 }
 
+// Every netlink request takes the library's next sequence number, so the number
+// counts the RTM_GETLINK requests that ByName sends.
+func TestByNameRequestsLinkOnlyWhenMatchFails(t *testing.T) {
+	requests := func(name string) uint32 {
+		before := nl.NewNetlinkRequest(unix.RTM_GETLINK, 0).Seq
+		_, _ = ByName(name)
+		return nl.NewNetlinkRequest(unix.RTM_GETLINK, 0).Seq - before - 1
+	}
+	_, err := ByName("lo")
+	require.NoError(t, err)
+	require.Zero(t, requests("lo"), "a present interface")
+	require.Equal(t, uint32(1), requests("nfmissing0"), "a missing interface")
+}
+
 func unexpectedRequest(string) ([][]byte, error) {
 	return nil, errors.New("unexpected RTM_GETLINK")
 }
