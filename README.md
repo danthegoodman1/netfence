@@ -267,6 +267,12 @@ normal DNS metadata sharing that key may still be reclaimed. Authoritative
 control-plane/system allows and every deny remain in separate LPM tiers and
 are never candidates for DNS reclamation.
 
+The first admission to meet a limit sorts the ownership graph into an eviction
+index for that limit, and later ones read little beyond the edges they reclaim.
+The index holds up to 6 MB per attachment at the default ceilings. A policy
+change drops it, and so does the expiry of more than an eighth of all edges at
+once. Attachments which stay below their limits never build one.
+
 The rolling per-attachment churn budget charges one unit for a new physical
 exact key and one for each live physical DNS key evicted; a full old-to-new
 replacement therefore costs two. Refreshes, logical-only reclamation, expiry,
@@ -278,8 +284,8 @@ a restart. Lowering and later raising an attachment limit does not forget
 still-active history.
 
 A separate rolling work ledger bounds expensive ownership-graph planning. Fast
-refreshes and ordinary admissions never touch it. Before a pressure path clones
-or analyzes the graph, Netfence charges stable work units derived from current
+refreshes and ordinary admissions never touch it. Before a pressure path plans
+reclamation, Netfence charges stable work units derived from current
 physical keys, ownership edges, tracked domains, and response size relative to
 their immutable daemon/map ceilings. That attempt charge is retained even when
 the plan proves impossible or a later exact-map transaction fails, closing the
