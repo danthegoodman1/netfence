@@ -49,6 +49,13 @@ type Server struct {
 	startWatcher func() error
 	stopWatcher  func()
 
+	// refusedRestores lists restored attachments in the order their resolvers
+	// first refused a query, at most one entry per resolver. waitingTurns counts
+	// the waiting turns used since the daemon started. See restoreQueue.
+	refusedRestoresMu sync.Mutex
+	refusedRestores   []string
+	waitingTurns      int
+
 	// TTL janitor state. now is injectable for deterministic tests.
 	now                func() time.Time
 	ttlJanitorInterval time.Duration
@@ -828,6 +835,7 @@ func (s *Server) Start() error {
 			}
 		}
 		dnsServer := s.newAttachmentResolver(id, canonicalDNSAddress, dnsSink, s.cpClient.Load(), parseDnsMode(state.info.DnsMode))
+		dnsServer.onFirstRefusal = func() { s.noteRefusedRestore(id) }
 		resource.dns = dnsServer
 		if setupErr == nil {
 			setupErr = s.bindDNSServer(dnsServer)
@@ -2361,6 +2369,100 @@ func (s *Server) restoreCandidates() []restoreCandidate {
 		}
 	}
 	return candidates
+}
+
+func (s *Server) noteRefusedRestore(id string) {
+	s.refusedRestoresMu.Lock()
+	defer s.refusedRestoresMu.Unlock()
+	s.refusedRestores = append(s.refusedRestores, id)
+}
+
+// takeRefusedRestore returns the attachment for the next waiting turn, if a turn
+// is left.
+func (s *Server) takeRefusedRestore() (id string, ok bool) {
+	s.refusedRestoresMu.Lock()
+	defer s.refusedRestoresMu.Unlock()
+	if len(s.refusedRestores) == 0 || s.waitingTurns >= maxWaitingTurns {
+		return "", false
+	}
+	id = s.refusedRestores[0]
+	s.refusedRestores = s.refusedRestores[1:]
+	return id, true
+}
+
+func (s *Server) countWaitingTurn() {
+	s.refusedRestoresMu.Lock()
+	defer s.refusedRestoresMu.Unlock()
+	s.waitingTurns++
+}
+
+// maxWaitingTurns limits the waiting turns after each daemon start, and so how
+// many places a connection's restore order moves any attachment back.
+const maxWaitingTurns = 32
+
+// restoreQueue hands each of one connection's restore candidates to the sender
+// once, in map order except for its waiting turns. A waiting turn goes to the
+// attachment that has waited longest since its resolver first refused a query.
+// Every other declaration may be a waiting turn, starting with the first. All
+// connections share one budget of maxWaitingTurns, which bounds the delay on a
+// stream that keeps dropping.
+//
+// The limits protect the other attachments, which may need a policy that
+// revokes access. The attachment at place p in map order is declared at place
+// p + min(p, maxWaitingTurns) or earlier.
+//
+// An attachment gets at most one waiting turn, so one whose policy breaks the
+// stream cannot stop the others from converging.
+type restoreQueue struct {
+	server       *Server
+	candidates   []restoreCandidate // map order; may include sent ones
+	unsent       map[string]restoreCandidate
+	waitingTurn  bool // the last candidate from next used a waiting turn
+	afterWaiting bool // the last declaration used a waiting turn
+}
+
+func (s *Server) newRestoreQueue() *restoreQueue {
+	q := &restoreQueue{server: s, candidates: s.restoreCandidates()}
+	q.unsent = make(map[string]restoreCandidate, len(q.candidates))
+	for _, candidate := range q.candidates {
+		q.unsent[candidate.id] = candidate
+	}
+	return q
+}
+
+func (q *restoreQueue) empty() bool { return len(q.unsent) == 0 }
+
+// next requires a queue that is not empty. The caller reports a candidate it
+// declares with declared; one it drops, such as a removed attachment, uses no
+// turn.
+func (q *restoreQueue) next() restoreCandidate {
+	q.waitingTurn = false
+	for !q.afterWaiting {
+		id, ok := q.server.takeRefusedRestore()
+		if !ok {
+			break
+		}
+		if candidate, ok := q.unsent[id]; ok {
+			delete(q.unsent, id)
+			q.waitingTurn = true
+			return candidate
+		}
+	}
+	for {
+		candidate := q.candidates[0]
+		q.candidates = q.candidates[1:]
+		if _, ok := q.unsent[candidate.id]; ok {
+			delete(q.unsent, candidate.id)
+			return candidate
+		}
+	}
+}
+
+func (q *restoreQueue) declared() {
+	q.afterWaiting = q.waitingTurn
+	if q.waitingTurn {
+		q.server.countWaitingTurn()
+	}
 }
 
 func (s *Server) restoreDeclaration(candidate restoreCandidate) *apiv1.Subscribed {
