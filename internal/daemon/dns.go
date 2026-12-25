@@ -89,7 +89,7 @@ type DNSServer struct {
 	resources       dnsResources
 	globalResources dnsResources
 	queryTimeout    time.Duration
-	resends         *dnsResendBudget
+	resends         *dnsResendLimit
 
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
@@ -127,20 +127,19 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
+		resends:         new(dnsResendLimit),
 	}
 	var resourceConfig config.DNSConfig
-	sharedResends := new(dnsResendLimit)
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
 		server.globalResources = *concrete.server.dnsResources
-		sharedResends = &concrete.server.dnsResends
+		server.resends = &concrete.server.dnsResends
 		concrete.bindDNS(server)
 	}
 	server.resources = dnsResources{
 		queries:     make(chan struct{}, defaultPositive(resourceConfig.MaxConcurrentQueries, 128)),
 		connections: make(chan struct{}, defaultPositive(resourceConfig.MaxTCPConnections, 32)),
 	}
-	server.resends = newDNSResendBudget(server.resources.queries, sharedResends)
 	server.queryTimeout = resourceConfig.QueryTimeout
 	if server.queryTimeout <= 0 {
 		server.queryTimeout = dnsExchangeTimeout
@@ -1131,7 +1130,7 @@ func servFailResponse(req *dns.Msg) *dns.Msg {
 // exchangeUpstreams performs deterministic ordered failover. Each upstream is
 // tried over UDP first; a truncated response is retried against that same
 // upstream over TCP. A failed TCP retry never leaks the truncated UDP answer.
-func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string, resends *dnsResendBudget) (*dns.Msg, error) {
+func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string, resends *dnsResendLimit) (*dns.Msg, error) {
 	if len(upstreams) == 0 {
 		return nil, fmt.Errorf("no DNS upstreams configured")
 	}

@@ -198,34 +198,23 @@ resolution, a truncated UDP answer is retried over TCP against the same
 upstream first. A transport failure, `SERVFAIL`, or `REFUSED` then advances to
 the next configured upstream in order.
 
-If an upstream leaves a UDP query unanswered for 250 ms, the daemon resends it to
-the same upstream, then again at doubling intervals for at most five seconds and
-never past the query deadline. The first `NOERROR` or `NXDOMAIN` for either copy
-ends the wait. Any other reply to a resend is ignored: the first copy alone decides
-when to retry over TCP, report a failure, or ask the next upstream. An upstream that
-answers its two copies differently can therefore supply an address although its
-reply to the first copy would have been `NXDOMAIN`, `REFUSED`, or `FORMERR`. If
-`dns.query_timeout` exceeds five seconds, five seconds of silence is a transport
-failure.
+If an upstream leaves a UDP query unanswered for 250 ms, the daemon sends the same
+upstream one more copy. The first `NOERROR` or `NXDOMAIN` for either copy ends the
+wait. Any other reply to the second copy is ignored: the first copy alone decides
+when to retry over TCP, report a failure, or ask the next upstream. A resend has the
+effect of a workload that asks again. An upstream that answers its two copies
+differently can therefore supply an address although its reply to the first copy
+would have been `NXDOMAIN`, `REFUSED`, or `FORMERR`. If `dns.query_timeout` exceeds
+five seconds, five seconds of silence is a transport failure.
 
-Two budgets limit resends. An attachment starts with one resend for every 32
-`max_concurrent_queries`, and all attachments share a limit of eight, because they
-may share an upstream. A resend that is answered within 250 ms returns two to both.
-A run of eight answers that each arrive within 250 ms returns one that the
-attachment has spent, and the shared limit also regains one every five seconds.
-
-While either budget is empty, queries wait as if resends were off. One attachment
-can spend its own budget on names that never answer. A few such attachments can
-spend the shared limit and leave the others without resends for some minutes.
-
-A silent or overloaded upstream uses up the budgets and then receives few
-duplicates. An upstream that drops queries above a rate limit answers enough
-resends to keep them coming: in tests with one attachment it received 1.4 times as
-many datagrams at 1.5 times its limit and 2.7 times as many at three times. An
-upstream that takes longer than 250 ms to answer gains nothing once its budget is
-spent. If waiting queries fill every slot of an attachment and no answers arrive,
-the daemon still sends one resend per 250 ms, across all attachments, to check
-whether the upstream has recovered.
+Resends to an upstream pause when they do not help. A resend is useless if no answer
+to it arrives within 250 ms, because the upstream is overloaded, slow, or down. After
+four useless resends in a row, the next one waits a second, and every further one
+doubles that pause, up to 64 seconds. The first resend that is answered in time ends
+the pause. Queries that wait during a pause take turns, so one of them notices when
+the upstream recovers. All attachments share the pause for an upstream address: names
+that never answer can stop resends for every attachment that uses the same upstream.
+Their queries then wait as if resends were off.
 
 `DnsConfig.upstream_servers` overrides the daemon-global `dns.upstream` for one
 attachment. Entries use `host:port` syntax (bracket IPv6 literals), are
