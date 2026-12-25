@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -29,11 +30,23 @@ const defaultDNSTTLSeconds uint32 = 300
 
 const dnsExchangeTimeout = 5 * time.Second
 
-// A query holds the policy generation read lease through WriteMsg so a rule
-// replacement cannot remove its exact admission before the answer is handed
-// to the workload. Bound TCP reads/writes so a stalled local client cannot
-// indefinitely delay policy reconciliation or attachment teardown.
+// dnsClientIOTimeout bounds each client socket write and a connection's first
+// read, so a stalled client gives its query and connection slots back.
 const dnsClientIOTimeout = 5 * time.Second
+
+// dnsLeaseWriteLimit is how long one answer may keep other work on its
+// attachment waiting while the client socket takes it. An ordinary write needs
+// microseconds.
+const dnsLeaseWriteLimit = time.Millisecond
+
+// dnsStopGrace is how long Stop lets clients take answers already being written.
+const dnsStopGrace = 500 * time.Millisecond
+
+// maxWaitingDNSWrites is how many UDP writes may wait before the resolver drops
+// replies to malformed queries.
+const maxWaitingDNSWrites = 512
+
+var errDNSSocketFull = errors.New("DNS socket is full")
 
 const maxDNSUpstreams = 8
 
@@ -107,6 +120,9 @@ type DNSServer struct {
 	queriesAllowed atomic.Uint64
 	queriesBlocked atomic.Uint64
 	queriesErrors  atomic.Uint64
+
+	leaseWriteLimit time.Duration
+	lateWrites      atomic.Int64 // answers past leaseWriteLimit
 }
 
 func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logger, sink DNSFilterSink, proxyFunc DnsProxyFunc, limitCeilings ...dnsAdmissionLimits) *DNSServer {
@@ -129,6 +145,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		listenAddr:      listenAddr,
 		defaultUpstream: upstream,
 		logger:          logger.With().Str("component", "dns").Str("addr", listenAddr).Logger(),
+		leaseWriteLimit: dnsLeaseWriteLimit,
 		sink:            sink,
 		decisions:       newDNSDecisions(sink),
 		proxyFunc:       proxyFunc,
@@ -225,6 +242,7 @@ func (s *DNSServer) Serve() error {
 	s.fatalErr = nil
 	s.running = true
 	s.queryCtx, s.cancelQueries = context.WithCancel(context.Background())
+	closeAfterStop(s.queryCtx, s.udpConn)
 	s.udp = &dns.Server{
 		PacketConn:   &dnsWriteDeadlinePacketConn{PacketConn: s.udpConn, timeout: dnsClientIOTimeout},
 		Handler:      dns.HandlerFunc(s.handleDNS),
@@ -235,7 +253,7 @@ func (s *DNSServer) Serve() error {
 		},
 	}
 	s.tcp = &dns.Server{
-		Listener:     &dnsWriteDeadlineListener{Listener: s.tcpLn, timeout: dnsClientIOTimeout, local: s.resources.connections, global: s.globalResources.connections, rejected: &s.queriesErrors},
+		Listener:     &dnsWriteDeadlineListener{Listener: s.tcpLn, stopping: s.queryCtx, timeout: dnsClientIOTimeout, local: s.resources.connections, global: s.globalResources.connections, rejected: &s.queriesErrors},
 		Handler:      dns.HandlerFunc(s.handleDNS),
 		ReadTimeout:  dnsClientIOTimeout,
 		WriteTimeout: dnsClientIOTimeout,
@@ -270,12 +288,17 @@ type dnsWriteDeadlinePacketConn struct {
 	net.PacketConn
 	timeout time.Duration
 	mu      sync.Mutex
+	writers atomic.Int64 // holding or waiting for mu
 }
 
 func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
+	defer c.writers.Add(-1)
+	if c.writers.Add(1) > maxWaitingDNSWrites && repliesToMalformedQuery(payload) {
+		return 0, errDNSSocketFull
+	}
 	// UDP handlers share one PacketConn. Serialize the connection-wide
 	// deadline with its write so another response cannot extend or clear the
-	// bound while this response holds a DNS policy read lease.
+	// bound of this one.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
@@ -284,8 +307,27 @@ func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int
 	return c.PacketConn.WriteTo(payload, addr)
 }
 
+// repliesToMalformedQuery recognizes the replies that miekg/dns writes itself,
+// outside every query slot. An upstream's FORMERR or NOTIMP answer matches too.
+func repliesToMalformedQuery(payload []byte) bool {
+	if len(payload) < 4 {
+		return false
+	}
+	rcode := int(payload[3] & 0xf)
+	return rcode == dns.RcodeFormatError || rcode == dns.RcodeNotImplemented
+}
+
+// closeAfterStop closes conn once Stop's grace period ends. That fails every
+// write that a stalled client still blocks. The returned function cancels it.
+func closeAfterStop(stopping context.Context, conn io.Closer) func() bool {
+	return context.AfterFunc(stopping, func() {
+		time.AfterFunc(dnsStopGrace, func() { _ = conn.Close() })
+	})
+}
+
 type dnsWriteDeadlineListener struct {
 	net.Listener
+	stopping      context.Context
 	timeout       time.Duration
 	local, global chan struct{}
 	rejected      *atomic.Uint64
@@ -304,12 +346,14 @@ func (l *dnsWriteDeadlineListener) Accept() (net.Conn, error) {
 			}
 			continue
 		}
-		return &dnsWriteDeadlineConn{Conn: conn, timeout: l.timeout, local: l.local, global: l.global}, nil
+		forget := closeAfterStop(l.stopping, conn)
+		return &dnsWriteDeadlineConn{Conn: conn, forget: forget, timeout: l.timeout, local: l.local, global: l.global}, nil
 	}
 }
 
 type dnsWriteDeadlineConn struct {
 	net.Conn
+	forget        func() bool // cancels closeAfterStop
 	timeout       time.Duration
 	local, global chan struct{}
 	closeOnce     sync.Once
@@ -318,6 +362,9 @@ type dnsWriteDeadlineConn struct {
 
 func (c *dnsWriteDeadlineConn) Close() error {
 	c.closeOnce.Do(func() {
+		if c.forget != nil {
+			c.forget()
+		}
 		c.closeErr = c.Conn.Close()
 		if c.local != nil {
 			releaseDNSSlots(c.local, c.global)
@@ -1069,12 +1116,39 @@ func (s *DNSServer) policyGeneration() uint64 {
 
 func (s *DNSServer) writeIfCurrent(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if !s.queryStillCurrentLocked(snapshot) {
-		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
+		s.writeUnderLease(w, req, servFailResponse(req), dnsOutcomeError, s.mu.RUnlock)
 		return
 	}
+	s.writeUnderLease(w, req, resp, outcome, s.mu.RUnlock)
+}
+
+// writeUnderLease answers a query while the caller holds the policy lease, and
+// ends the lease with release. The workload normally has the answer first. When
+// the client socket takes longer than leaseWriteLimit, the lease ends while the
+// same write goes on, so a stalled client cannot hold up other work.
+//
+// Nothing after the write touches policy or filter state. A rule change, an LRU
+// eviction, or a TTL sweep that runs before a late answer arrives can only have
+// removed its address, and the filter keeps applying the current policy.
+func (s *DNSServer) writeUnderLease(w dns.ResponseWriter, req, resp *dns.Msg, outcome dnsOutcome, release func()) {
+	if s.lateWrites.Load() != 0 {
+		// Admissions run one at a time. If each waited out the limit behind a
+		// full socket, a rule change would wait for all of them in turn.
+		release()
+		s.writeOutcome(w, req, resp, outcome)
+		return
+	}
+	limit := time.AfterFunc(s.leaseWriteLimit, func() {
+		s.lateWrites.Add(1)
+		release()
+	})
 	s.writeOutcome(w, req, resp, outcome)
+	if limit.Stop() {
+		release()
+	} else {
+		s.lateWrites.Add(-1)
+	}
 }
 
 func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
@@ -1097,9 +1171,9 @@ func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
 // admitAndWrite is the linearization point for a filtered DNS response. The
 // attachment barrier is acquired before the DNS policy read lease; generation
 // and winning owner are revalidated; the entire response address set is one
-// exact-tier transaction; and the lease remains held through the bounded
-// WriteMsg. ReplaceRules therefore cannot remove admission before the workload
-// receives the answer.
+// exact-tier transaction; and writeUnderLease ends the lease. ReplaceRules
+// therefore cannot remove an admission before the client socket takes the
+// answer, unless a client of this attachment has stalled.
 func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {
 	records, err := dnsAdmissionRecords(resp)
 	if err != nil {
@@ -1117,12 +1191,10 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		// mode must prove address-bearing answers admitted; in particular a
 		// PROXY decision with add_to_filter=false is not such proof.
 		if len(records) != 0 && snapshot.mode != apiv1.DnsMode_DNS_MODE_DISABLED && !snapshot.shouldAdmit {
-			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
-			s.mu.RUnlock()
+			s.writeUnderLease(w, req, servFailResponse(req), dnsOutcomeError, s.mu.RUnlock)
 			return
 		}
-		s.writeOutcome(w, req, resp, outcome)
-		s.mu.RUnlock()
+		s.writeUnderLease(w, req, resp, outcome, s.mu.RUnlock)
 		return
 	}
 	if s.sink == nil {
@@ -1163,9 +1235,10 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
-	s.writeOutcome(w, req, resp, outcome)
-	s.mu.RUnlock()
-	done()
+	s.writeUnderLease(w, req, resp, outcome, func() {
+		s.mu.RUnlock()
+		done()
+	})
 }
 
 func dnsAdmissionRecords(resp *dns.Msg) ([]dnsAdmissionRecord, error) {
