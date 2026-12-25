@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -276,6 +277,14 @@ func (c *dnsWriteDeadlinePacketConn) WriteTo(payload []byte, addr net.Addr) (int
 	return c.PacketConn.WriteTo(payload, addr)
 }
 
+// closeAfterStop closes conn once Stop's grace period ends. That fails every
+// write that a stalled client still blocks. The returned function cancels it.
+func closeAfterStop(stopping context.Context, conn io.Closer) func() bool {
+	return context.AfterFunc(stopping, func() {
+		time.AfterFunc(dnsStopGrace, func() { _ = conn.Close() })
+	})
+}
+
 type dnsWriteDeadlineListener struct {
 	net.Listener
 	stopping      context.Context
@@ -297,17 +306,14 @@ func (l *dnsWriteDeadlineListener) Accept() (net.Conn, error) {
 			}
 			continue
 		}
-		// Closing the socket ends a write that a stalled client blocks.
-		forget := context.AfterFunc(l.stopping, func() {
-			time.AfterFunc(dnsStopGrace, func() { _ = conn.Close() })
-		})
+		forget := closeAfterStop(l.stopping, conn)
 		return &dnsWriteDeadlineConn{Conn: conn, forget: forget, timeout: l.timeout, local: l.local, global: l.global}, nil
 	}
 }
 
 type dnsWriteDeadlineConn struct {
 	net.Conn
-	forget        func() bool // cancels the close that Stop would trigger
+	forget        func() bool // cancels closeAfterStop
 	timeout       time.Duration
 	local, global chan struct{}
 	closeOnce     sync.Once
