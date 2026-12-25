@@ -79,7 +79,7 @@ type Server struct {
 	// dnsChurnCeiling bounds the rolling per-attachment exact admission/LRU
 	// budget. Its window is immutable for this daemon generation.
 	dnsChurnCeiling dnsChurnLimits
-	dnsResources      *dnsResources
+	dnsResources    *dnsResources
 
 	// pinRoot is the bpffs directory attachment BPF state is pinned under
 	// (config filter.bpf_pin_dir; "" disables pinning). detachOnStop selects
