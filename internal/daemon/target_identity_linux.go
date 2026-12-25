@@ -5,10 +5,10 @@ package daemon
 import (
 	"encoding/binary"
 	"fmt"
-	"net"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/danthegoodman1/netfence/internal/ifindex"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
@@ -26,11 +26,11 @@ func currentTargetIdentity(attachType apiv1.AttachmentType, target string) (uint
 }
 
 func currentInterfaceIdentity(name string) (uint64, error) {
-	iface, err := net.InterfaceByName(name)
+	index, err := ifindex.ByName(name)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(iface.Index), nil
+	return uint64(index), nil
 }
 
 // currentCgroupIdentity deliberately mirrors pkg/filter's pin validation:

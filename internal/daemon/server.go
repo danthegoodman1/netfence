@@ -1313,7 +1313,8 @@ func isExplicitTargetNotFound(err error) bool {
 	if errors.Is(err, os.ErrNotExist) {
 		return true
 	}
-	// net.InterfaceByName returns an unexported plain error on some platforms.
+	// ifindex.ByName and net.InterfaceByName report absence with an unexported
+	// error.
 	return strings.Contains(strings.ToLower(err.Error()), "no such network interface")
 }
 
