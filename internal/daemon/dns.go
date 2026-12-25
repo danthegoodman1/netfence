@@ -126,11 +126,11 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		deniedDomains:   make(map[string]bool),
 		upstreams:       upstreams,
 		generation:      1,
+		inFlight:        make(map[*dnsInFlightQuery]struct{}),
 		limits:          ceilings,
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
-		inFlight:        make(map[*dnsInFlightQuery]struct{}),
 	}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
