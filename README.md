@@ -597,14 +597,22 @@ Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative
   reconciliation. On each control-plane connection the daemon sends the
   `SyncRequest` first, then a complete `Subscribed` declaration for each
-  restored attachment still needing reconciliation. The sender keeps up to
-  32 restore declarations outstanding and resumes as replies or timeouts
-  free slots. Ordinary event queue pressure cannot discard these declarations.
-  The response timer starts after the stream accepts the send. Reply with a fresh
+  restored attachment still needing reconciliation. The sender has 32 slots for
+  restore declarations. A reply frees its slot, and so does
+  `subscribe_ack_timeout` (5s when set to 0), so a silent control plane receives
+  at most 32 declarations per timeout. Ordinary event queue pressure cannot
+  discard these declarations. The response timer starts after the stream accepts
+  the send. The daemon declares each attachment once per connection, and an ack
+  that arrives after the timeout still applies on that connection unless a policy
+  command from either API was running at the declaration or arrived after it.
+  Compose each ack from current policy when you send it, and send any later
+  change as a command. TTLs count from the ack's arrival. Reply with a fresh
   `SubscribedAck`: its mode, CIDRs, TTLs, and DNS config are the complete
-  desired state. The daemon applies a delta (unchanged CIDRs are never
-  removed), and clears the restore marker only after the entire ack applies.
+  desired state. The daemon applies a delta (unchanged CIDRs are never removed),
+  and clears the restore marker only after the entire ack applies.
   A timeout, disconnect, or validation failure leaves enforcement unchanged.
+  A disconnect or failed ack ends the attempt, and the next connection declares
+  the attachment again.
   A filter/map/DNS/store apply failure can leave a partial delta, but the
   reconcile does not use a wholesale map clear or remove/re-add unchanged
   survivors; the restore marker remains set and the daemon retries after a
@@ -704,14 +712,15 @@ cgroup attachments.
 - A valid initial policy that reaches a protected-map/store failure is the deliberate committed-error exception: the daemon retains the attachment in durable `BLOCK_ALL` instead of destructively rolling it back. With a bounded timeout, `Attach` returns an error containing the retained attachment ID; the caller can discover that ID by matching the target in `List`, and the control plane must recover it with a complete `BulkUpdate`.
 - With `subscribe_ack_timeout: 0`, a new `Attach` returns after queuing
   `Subscribed`; a later ack is still validated and applied. This zero value
-  does not disable restored-attachment reconciliation: restore attempts wait
-  up to 5s in the background and retry on a later connection if needed. If
-  that later ack hits protected pressure, the already-returned attachment is
-  retained in `BLOCK_ALL`; `SubscribedAck` emits neither `CommandResult` nor
-  error `Unsubscribed`, and the daemon does not automatically re-drive the
-  declaration before restart. Detect `policy_degraded` plus its reason,
-  occupancy/capacity, and `map_full_drops` in `Heartbeat`, then send a complete
-  `BulkUpdate` with `command_id` to obtain an explicit recovery result.
+  does not disable restored-attachment reconciliation, which runs in the
+  background and accepts a late ack unless a policy command was running at the
+  declaration or arrived after it. If a new attachment's later ack hits
+  protected pressure, that attachment is retained in `BLOCK_ALL`;
+  `SubscribedAck` emits neither `CommandResult` nor error `Unsubscribed`, and
+  the daemon does not automatically re-drive the declaration before restart.
+  Detect `policy_degraded` plus its reason, occupancy/capacity, and
+  `map_full_drops` in `Heartbeat`, then send a complete `BulkUpdate` with
+  `command_id` to obtain an explicit recovery result.
 - Daemon watches for target removal and sends `Unsubscribed` automatically
 
 **RPC:**
@@ -802,7 +811,8 @@ registry, fail-closed recovery path, and policy owner. There is deliberately no
 local-versus-control-plane ownership arbitration: conflicting operations on an
 individual policy list take effect in their committed order, regardless of
 source. In particular, a later complete control-plane `BulkUpdate` or
-`SubscribedAck` can replace local state.
+`SubscribedAck` can replace local state. An overdue restore ack yields to any
+policy command that was running at its declaration or arrived after it.
 
 `GetRules`/`netfenced rules` returns a coherent, deterministic userspace
 registry snapshot. Each CIDR reports allow/deny list, local-or-control-plane
