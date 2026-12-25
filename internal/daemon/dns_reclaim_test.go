@@ -503,6 +503,7 @@ func TestDNSReclaimIndexLifetime(t *testing.T) {
 		{"large expiry pass drops it", dnsReclaimMaxExpired + 1, 0, false},
 		{"minute without a plan keeps it", 1, dnsReclaimIdle, true},
 		{"longer without a plan drops it", 1, dnsReclaimIdle + 1, false},
+		{"longer without a plan or an expired edge drops it", 0, dnsReclaimIdle + 1, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := start(t)
