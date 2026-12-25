@@ -619,9 +619,14 @@ func (m *dnsOwnershipManager) commitIndexed(p *dnsReclaimPlan, observedAt time.T
 
 // dropEdge removes one edge from the graph and its aggregates.
 func (m *dnsOwnershipManager) dropEdge(addr netip.Addr, key dnsOwnershipKey) {
-	entry, _ := removeDNSOwnershipEdges(m.entries[addr], func(edge dnsOwnershipKey) bool { return edge == key })
+	entry := m.entries[addr]
+	newest := !entry.owners.observed(key).Before(entry.lastObserved)
+	entry.owners.remove(key)
 	m.releaseEdge(addr, key)
-	if entry.owners.len() != 0 {
+	if entry.owners.occupied {
+		if newest {
+			entry.lastObserved = dnsEntryLastObserved(entry)
+		}
 		m.entries[addr] = entry
 		return
 	}
@@ -633,4 +638,19 @@ func (m *dnsOwnershipManager) dropEdge(addr netip.Addr, key dnsOwnershipKey) {
 		m.physicalIPv6--
 		m.normalIPv6--
 	}
+}
+
+// remove drops one edge in place, whatever the number of edges which share the
+// address.
+func (owners *dnsOwnerEdgeSet) remove(key dnsOwnershipKey) {
+	if owners.inlineKey != key {
+		delete(owners.overflow, key)
+		return
+	}
+	for next, state := range owners.overflow {
+		owners.inlineKey, owners.inlineDeadline, owners.inlineObserved = next, state.deadline, state.observed
+		delete(owners.overflow, next)
+		return
+	}
+	*owners = dnsOwnerEdgeSet{}
 }
