@@ -5,6 +5,12 @@ import "github.com/danthegoodman1/netfence/internal/config"
 const (
 	defaultMaxWaitingQueries       = 1024
 	defaultMaxGlobalWaitingQueries = 8192
+
+	// Linux doubles the requested buffer and charges about 960 bytes for a small
+	// query, so 400 bytes per query hold five sixths of a burst. The reader
+	// drains the rest as it arrives.
+	dnsReceiveBytesPerQuery  = 400
+	maxDNSReceiveBufferBytes = 1 << 20
 )
 
 // Slots bound active queries, the queries waiting for them, and accepted TCP
@@ -15,6 +21,12 @@ type dnsResources struct {
 	queries     chan struct{}
 	waiting     chan struct{}
 	connections chan struct{}
+}
+
+// receiveBufferBytes sizes the UDP receive buffer for a burst that fills the
+// active slots and the waiting room.
+func (r dnsResources) receiveBufferBytes() int {
+	return min(dnsReceiveBytesPerQuery*(cap(r.queries)+cap(r.waiting)), maxDNSReceiveBufferBytes)
 }
 
 func defaultPositive(value, fallback int) int {

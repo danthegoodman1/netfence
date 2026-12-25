@@ -181,6 +181,11 @@ func (s *DNSServer) Bind() error {
 		_ = udpConn.Close()
 		return fmt.Errorf("binding TCP DNS listener: %w", err)
 	}
+	if conn, ok := udpConn.(*net.UDPConn); ok && cap(s.resources.waiting) != 0 {
+		if err := raiseDNSReceiveBuffer(conn, s.resources.receiveBufferBytes()); err != nil {
+			s.logger.Warn().Err(err).Msg("DNS receive buffer keeps its default size; large query bursts may lose packets")
+		}
+	}
 
 	s.udpConn = udpConn
 	s.tcpLn = tcpLn

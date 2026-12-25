@@ -242,7 +242,14 @@ and waiting queries and release connection slots. Client socket writes retain
 their separate five-second bound.
 
 A full default waiting room holds about 6 MB per attachment and 45 MB across the
-daemon.
+daemon. The kernel holds a burst until Netfence reads it, so each attachment's
+UDP listener also requests a receive buffer of 400 bytes per active slot and
+waiting place, up to 1 MiB. Linux doubles the request: at the defaults, unread
+packets can take 0.9 MB of kernel memory per attachment, or 0.9 GB across 1,000
+flooded attachments, against 0.2 MB and 0.2 GB with the usual kernel default. A
+buffer above `net.core.rmem_max` needs `CAP_NET_ADMIN`; without it, the kernel
+clamps the request and a large burst can lose packets.
+`disable_query_waiting: true` also keeps the kernel's default buffer.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
