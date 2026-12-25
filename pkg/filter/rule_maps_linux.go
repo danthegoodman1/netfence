@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -18,6 +20,9 @@ type ruleMapCore struct {
 	mu    sync.Mutex
 	maps  ruleMapHandles
 	exact exactDNSState
+	// recordingSince is the dnsUseClock time from which the program has recorded
+	// every use of a DNS-allowed host. Zero means that it is not recording.
+	recordingSince uint64
 }
 
 type ruleMapHandles struct {
@@ -32,7 +37,24 @@ type ruleMapHandles struct {
 	resolver *ebpf.Map
 }
 
-func (c *ruleMapCore) setRuleMaps(m ruleMapHandles) { c.maps = m; c.exact = exactDNSState{} }
+func (c *ruleMapCore) setRuleMaps(m ruleMapHandles) {
+	c.maps, c.exact, c.recordingSince = m, exactDNSState{}, 0
+	c.noteModeLocked()
+}
+
+// noteModeLocked follows a possible mode change. The program looks destinations
+// up, and records their use, only while the allowlist decides.
+func (c *ruleMapCore) noteModeLocked() {
+	if !recordsDNSUse(c.maps.exact4) {
+		return
+	}
+	var mode uint8
+	if err := c.maps.mode.Lookup(uint32(0), &mode); err != nil || PolicyMode(mode) != ModeAllowlist {
+		c.recordingSince = 0
+	} else if c.recordingSince == 0 {
+		c.recordingSince, _ = dnsUseClock()
+	}
+}
 
 func (c *ruleMapCore) protectedBackendLocked() (protectedRuleBackend, error) {
 	m := c.maps
@@ -61,6 +83,7 @@ func (c *ruleMapCore) SetMode(mode PolicyMode) error {
 	if c.maps.mode == nil {
 		return fmt.Errorf("filter handles are closed")
 	}
+	defer c.noteModeLocked()
 	return c.maps.mode.Put(uint32(0), uint8(mode))
 }
 
@@ -141,6 +164,7 @@ func (c *ruleMapCore) ReplaceProtectedRules(allowed, denied []*net.IPNet, mode P
 	if err != nil {
 		return err
 	}
+	defer c.noteModeLocked()
 	return replaceProtectedRules(b, allowed, denied, mode)
 }
 
@@ -204,6 +228,42 @@ func (c *ruleMapCore) DNSAllowOccupancy() (DNSAllowOccupancy, error) {
 	return c.exact.usage(b)
 }
 
+// RecordsDNSUse reports whether the filter was built with Options.RecordDNSUse.
+func (c *ruleMapCore) RecordsDNSUse() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return recordsDNSUse(c.maps.exact4)
+}
+
+// DNSUnusedFor returns how long the workload has certainly not used a
+// DNS-allowed address. A use is a packet which it sends there through a TC
+// filter, or a connect or unconnected send which it makes through a cgroup
+// filter. Adding the address also counts, and so does everything before the
+// current allowlist mode began. It fails for an address which DNS does not allow.
+func (c *ruleMapCore) DNSUnusedFor(addr netip.Addr) (time.Duration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !recordsDNSUse(c.maps.exact4) || c.recordingSince == 0 {
+		return 0, nil
+	}
+	var used uint64
+	var err error
+	if addr = addr.Unmap(); addr.Is4() {
+		err = c.maps.exact4.Lookup(addr.As4(), &used)
+	} else {
+		err = c.maps.exact6.Lookup(addr.As16(), &used)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("reading the last use of %s: %w", addr, err)
+	}
+	now, err := dnsUseClock()
+	if err != nil {
+		return 0, err
+	}
+	// The last use can follow the recorded one by almost a second.
+	return max(0, time.Duration(now-max(used, c.recordingSince))-time.Second), nil
+}
+
 // ClearRules removes every protected LPM and DNS exact-tier rule while
 // leaving mode and statistics untouched.
 func (c *ruleMapCore) ClearRules() error {
@@ -237,10 +297,10 @@ func (c *ruleMapCore) ClearRules() error {
 
 func clearMap[K any](m *ebpf.Map) error {
 	var keys []K
-	var value uint8
+	value := newRuleValue(m)
 	var key K
 	iter := m.Iterate()
-	for iter.Next(&key, &value) {
+	for iter.Next(&key, value) {
 		keys = append(keys, key)
 	}
 	if err := iter.Err(); err != nil {

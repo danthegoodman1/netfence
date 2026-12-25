@@ -1651,7 +1651,7 @@ func TestFutureSchemaMarkerAbortsBeforeVersionSpecificLoads(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer marker.Close()
-			future := currentPinSchemaVersion + 1
+			future := recordingPinSchemaVersion + 1
 			if err := writePinSchemaVersion(marker, future); err != nil {
 				t.Fatal(err)
 			}

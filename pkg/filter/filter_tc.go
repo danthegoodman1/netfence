@@ -74,6 +74,15 @@ func (f *TCFilter) syncRuleMaps() {
 	})
 }
 
+// tcSpec returns the TC programs, optionally built to record the use of
+// DNS-allowed hosts.
+func tcSpec(recording bool) (*ebpf.CollectionSpec, error) {
+	if recording {
+		return loadTcRecording()
+	}
+	return loadTc()
+}
+
 // NewTCFilter creates a new TC-based filter attached to the specified
 // interface in the given direction (see TCDirection for how to choose). The
 // carve-outs are baked into the program as a load-time constant (see
@@ -106,7 +115,7 @@ func NewTCFilterWithOptions(ifaceName string, mode PolicyMode, direction TCDirec
 	// Load the eBPF spec and bake the carve-out flags in before load: the
 	// JIT folds the constant, so the per-packet cost is zero, and the value
 	// is per-attachment because each filter loads its own program instance.
-	spec, err := loadTc()
+	spec, err := tcSpec(opts.RecordDNSUse)
 	if err != nil {
 		return nil, fmt.Errorf("loading TC BPF spec: %w", err)
 	}
@@ -172,7 +181,7 @@ func NewTCFilterWithOptions(ifaceName string, mode PolicyMode, direction TCDirec
 		removePinDir: os.RemoveAll,
 	}
 	f.syncRuleMaps()
-	if err := writePinSchemaVersion(f.objs.PinSchemaVersion, currentPinSchemaVersion); err != nil {
+	if err := writePinSchemaVersion(f.objs.PinSchemaVersion, pinSchemaOf(spec)); err != nil {
 		return fail(fmt.Errorf("initializing TC pin schema: %w", err), f)
 	}
 
@@ -222,7 +231,7 @@ func loadPinnedTCFilter(ifaceName string, direction TCDirection, pinDir string, 
 		return nil, err
 	}
 	f.objs.PinSchemaVersion = marker
-	committed, err := classifyPinnedSchema(marker, markerPresent)
+	committed, recording, err := classifyPinnedSchema(marker, markerPresent)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +286,7 @@ func loadPinnedTCFilter(ifaceName string, direction TCDirection, pinDir string, 
 		}
 	}
 	if committed {
-		spec, err := loadTc()
+		spec, err := tcSpec(recording)
 		if err != nil {
 			return nil, fmt.Errorf("loading current TC spec to validate committed pins: %w", err)
 		}
@@ -367,7 +376,7 @@ func loadPinnedTCFilter(ifaceName string, direction TCDirection, pinDir string, 
 
 func (f *TCFilter) migratePinnedSchema(carveouts Carveouts, opts Options, markerPresent, exact4Present, exact6Present bool, migrationOps pinMigrationOps) (retErr error) {
 	ops := migrationOps.withDefaults()
-	spec, err := loadTc()
+	spec, err := tcSpec(recordsDNSUse(f.objs.DnsAllowedIpv4) || recordsDNSUse(f.objs.DnsAllowedIpv6))
 	if err != nil {
 		return fmt.Errorf("loading current TC BPF spec for pinned migration: %w", err)
 	}
@@ -442,7 +451,7 @@ func (f *TCFilter) migratePinnedSchema(carveouts Carveouts, opts Options, marker
 	if err := verifyUpdatedLinkProgram(f.tcLink, upgraded.FilterEgress, expectedAttach); err != nil {
 		return fmt.Errorf("verifying pinned TCX link %s before schema commit: %w", pinLinkTCX, err)
 	}
-	if err := ops.writeSchema(upgraded.PinSchemaVersion, currentPinSchemaVersion); err != nil {
+	if err := ops.writeSchema(upgraded.PinSchemaVersion, pinSchemaOf(spec)); err != nil {
 		return fmt.Errorf("committing migrated TC pin schema: %w", err)
 	}
 	if err := upgraded.tcPrograms.Close(); err != nil {
