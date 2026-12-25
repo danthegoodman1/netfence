@@ -5,12 +5,13 @@ package filter
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+
+	"github.com/danthegoodman1/netfence/internal/ifindex"
 )
 
 // TCDirection selects which TCX hook the TC filter attaches to.
@@ -144,7 +145,7 @@ func NewTCFilterWithOptions(ifaceName string, mode PolicyMode, direction TCDirec
 	}
 
 	// Attach to interface using TCX (modern TC attachment)
-	iface, err := net.InterfaceByName(ifaceName)
+	index, err := ifindex.ByName(ifaceName)
 	if err != nil {
 		return fail(fmt.Errorf("getting interface %s: %w", ifaceName, err), &TCFilter{objs: objs, pinDir: opts.PinDir, removePinDir: os.RemoveAll})
 	}
@@ -155,7 +156,7 @@ func NewTCFilterWithOptions(ifaceName string, mode PolicyMode, direction TCDirec
 	}
 
 	tcLink, err := link.AttachTCX(link.TCXOptions{
-		Interface: iface.Index,
+		Interface: index,
 		Program:   objs.FilterEgress,
 		Attach:    attach,
 	})
@@ -313,11 +314,11 @@ func loadPinnedTCFilter(ifaceName string, direction TCDirection, pinDir string, 
 	// same name leaves this pin loadable but defunct — adopting it would
 	// report enforcement while the recreated interface runs unfiltered (see
 	// validateTCXLinkTarget).
-	iface, err := net.InterfaceByName(ifaceName)
+	index, err := ifindex.ByName(ifaceName)
 	if err != nil {
 		return nil, fmt.Errorf("getting interface %s: %w", ifaceName, err)
 	}
-	if iface.Index <= 0 {
+	if index <= 0 {
 		return nil, fmt.Errorf("%w: current TCX target exposes no identity", ErrPinnedSchemaIncompatible)
 	}
 	expectedAttach := ebpf.AttachTCXEgress
@@ -346,8 +347,8 @@ func loadPinnedTCFilter(ifaceName string, direction TCDirection, pinDir string, 
 	}
 	// As with cgroup, schema/map coherence outranks a discardable target
 	// reincarnation classification.
-	if pinnedIfindex != uint32(iface.Index) {
-		return nil, fmt.Errorf("%w: pinned link %s is attached to ifindex %d but the interface is now ifindex %d", ErrPinnedTargetMismatch, pinLinkTCX, pinnedIfindex, iface.Index)
+	if pinnedIfindex != uint32(index) {
+		return nil, fmt.Errorf("%w: pinned link %s is attached to ifindex %d but the interface is now ifindex %d", ErrPinnedTargetMismatch, pinLinkTCX, pinnedIfindex, index)
 	}
 
 	if committed {

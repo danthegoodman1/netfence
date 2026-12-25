@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,11 +29,17 @@ const (
 	// grpc-go clamps the ping interval to a 10s minimum client-side.
 	defaultKeepaliveTime    = 30 * time.Second
 	defaultKeepaliveTimeout = 10 * time.Second
+	// outboundQueueSize holds the results of a command burst that applies
+	// faster than sendLoop can report it. A full queue drops events.
+	outboundQueueSize = 8192
+	// heartbeatQueueLimit stops heartbeats, which carry the stats of every
+	// attachment, from piling up behind a peer that has stopped reading.
+	heartbeatQueueLimit = 100
 	// A configured subscribe_ack_timeout of zero deliberately lets a new
 	// Attach return without waiting, but restored attachments must still be
 	// ack-driven: otherwise their needsResync flag could never be cleared
-	// safely. Background restore attempts use this bounded timeout and retry
-	// on a later connection.
+	// safely. For a background restore this timeout bounds how long one
+	// declaration holds a window slot; its ack may still arrive later.
 	maxPendingRestores                = 32
 	defaultRestoreSubscribeAckTimeout = 5 * time.Second
 )
@@ -75,13 +82,19 @@ type pendingSubscription struct {
 	// so disconnect cleanup cannot clobber a newer retry or a normal Attach
 	// subscription.
 	restoreEpoch  uint64
-	restoreWindow chan struct{} // one slot held until removal under pendingAcksMu
+	restoreWindow chan struct{} // one slot held until removal or timeout under pendingAcksMu
 	// sentEpoch is the connection epoch on which this exact Subscribed was
 	// most recently dispatched. Ack claims must match it, preventing a delayed
 	// command from an older stream from consuming a newer retry. Guarded by
 	// pendingAcksMu; zero means not dispatched in production (epochs start at 1).
 	sentEpoch uint64
 	timer     *time.Timer // guarded by pendingAcksMu
+	// overdue is set under pendingAcksMu when the response timeout passes
+	// first. An overdue ack applies only if no policy command was running at
+	// the declaration or has started since. commandsAtDeclaration is the
+	// attachment's finished-command count from just before the declaration.
+	overdue               bool
+	commandsAtDeclaration uint64
 }
 
 type ControlPlaneClient struct {
@@ -154,6 +167,7 @@ type outboundEvent struct {
 var (
 	errSubscriptionAlreadyPending = errors.New("subscription already pending")
 	errSubscriptionQueueFull      = errors.New("send channel full")
+	errOverdueAckSuperseded       = errors.New("ignoring overdue ack: a policy command was running at the declaration or arrived after it; send a complete BulkUpdate or reconnect")
 )
 
 // enqueue stamps the event with the current connection epoch and queues it
@@ -182,7 +196,7 @@ func NewControlPlaneClient(url string, server *Server, logger zerolog.Logger, me
 		keepaliveTimeout:    defaultKeepaliveTimeout,
 		reconnectBackoffMax: defaultReconnectBackoffMax,
 		state:               apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED,
-		sendCh:              make(chan outboundEvent, 100),
+		sendCh:              make(chan outboundEvent, outboundQueueSize),
 		pendingAcks:         make(map[string]*pendingSubscription),
 	}
 }
@@ -570,8 +584,14 @@ func (c *ControlPlaneClient) forgetPendingLocked(p *pendingSubscription) {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
+	p.releaseRestoreSlotLocked()
+}
+
+// The caller owns pendingAcksMu.
+func (p *pendingSubscription) releaseRestoreSlotLocked() {
 	if p.restoreWindow != nil {
 		<-p.restoreWindow
+		p.restoreWindow = nil
 	}
 }
 
@@ -689,11 +709,14 @@ func (c *ControlPlaneClient) restoreSubscribeAckTimeout() time.Duration {
 // The sender owns a window slot before registration. If registration
 // fails, the caller returns it. There is only one attempt per ID per epoch.
 func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, candidate restoreCandidate, window chan struct{}) *pendingSubscription {
+	// Count first: the declaration may miss a command that finishes while the
+	// daemon builds it.
+	commands := candidate.state.policyCommandsFinished.Load()
 	sub := c.server.restoreDeclaration(candidate)
 	if sub == nil {
 		return nil
 	}
-	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window}
+	pending := &pendingSubscription{sub: sub, purpose: subscriptionPurposeRestore, state: candidate.state, restoreEpoch: epoch, restoreWindow: window, commandsAtDeclaration: commands}
 	c.pendingAcksMu.Lock()
 	if ctx.Err() != nil || c.admissionStopped.Load() || c.pendingAcks[sub.Id] != nil {
 		c.pendingAcksMu.Unlock()
@@ -712,6 +735,12 @@ func (c *ControlPlaneClient) registerRestore(ctx context.Context, epoch uint64, 
 
 // A slow Send cannot consume the peer's response budget. An ack may
 // already have claimed this exact attempt by the time Send returns.
+//
+// The timeout frees the slot so the remaining restores can proceed. The
+// attempt itself stays pending: its ack still applies on this stream unless a
+// policy command was running at the declaration or arrived after it. A
+// disconnect, teardown or stop removes it. Each restored attachment has at most
+// one entry, which bounds the pending map.
 func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 	c.pendingAcksMu.Lock()
 	defer c.pendingAcksMu.Unlock()
@@ -720,8 +749,15 @@ func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 	}
 	timeout := c.restoreSubscribeAckTimeout()
 	pending.timer = time.AfterFunc(timeout, func() {
-		if c.removePendingSubscription(pending) {
-			c.logger.Warn().Str("id", pending.sub.Id).Dur("timeout", timeout).Msg("timeout waiting for restored attachment subscribed ack; will retry after reconnect")
+		c.pendingAcksMu.Lock()
+		waiting := c.pendingAcks[pending.sub.Id] == pending
+		if waiting {
+			pending.overdue = true
+			pending.releaseRestoreSlotLocked()
+		}
+		c.pendingAcksMu.Unlock()
+		if waiting {
+			c.logger.Warn().Str("id", pending.sub.Id).Dur("timeout", timeout).Msg("restored attachment subscribed ack is overdue; still accepting it on this stream")
 		}
 	})
 }
@@ -735,6 +771,11 @@ func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.Daem
 		}
 
 		c.handleCommandForEpoch(cmd, epoch)
+		// Give sendLoop a turn before a burst of commands fills the queue. A
+		// yield never waits for the peer.
+		if len(c.sendCh) > cap(c.sendCh)/2 {
+			runtime.Gosched()
+		}
 	}
 }
 
@@ -747,19 +788,23 @@ func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			event := outboundEvent{
-				event: &apiv1.DaemonEvent{
-					Event: &apiv1.DaemonEvent_Heartbeat{
-						Heartbeat: &apiv1.Heartbeat{
-							Stats: c.server.GetAttachmentStats(),
-						},
-					},
-				},
-			}
-			if !c.enqueue(event) {
-				c.logger.Warn().Msg("send channel full, dropping heartbeat")
-			}
+			c.sendHeartbeat()
 		}
+	}
+}
+
+func (c *ControlPlaneClient) sendHeartbeat() {
+	event := outboundEvent{
+		event: &apiv1.DaemonEvent{
+			Event: &apiv1.DaemonEvent_Heartbeat{
+				Heartbeat: &apiv1.Heartbeat{
+					Stats: c.server.GetAttachmentStats(),
+				},
+			},
+		},
+	}
+	if len(c.sendCh) >= heartbeatQueueLimit || !c.enqueue(event) {
+		c.logger.Warn().Msg("send channel full, dropping heartbeat")
 	}
 }
 
@@ -816,8 +861,8 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 		reportResult = false
 		pending := c.takePendingSubscriptionForEpoch(cmd.Id, epoch)
 		if pending == nil {
-			// The attempt timed out, disconnected, detached, or already consumed
-			// this ack. Applying it now could mutate removed/replaced state.
+			// The attempt disconnected, detached, or already consumed this ack.
+			// Applying it now could mutate removed/replaced state.
 			c.logger.Debug().Str("id", cmd.Id).Msg("ignoring subscribed ack with no exact pending subscription")
 			break
 		}
@@ -1049,6 +1094,11 @@ func (c *ControlPlaneClient) applyPendingSubscribedAck(id string, pending *pendi
 		return errors.Join(validationErr, quarantineErr)
 	}
 
+	if pending.overdue && prepared != nil {
+		prepared.stillCurrent = func() bool {
+			return pending.state.policyCommandsStarted.Load() == pending.commandsAtDeclaration
+		}
+	}
 	if err := c.server.applyPreparedRules(id, prepared); err != nil {
 		if zeroTimeoutAttach {
 			if errors.Is(err, errProtectedPolicyDurablyDegraded) {
@@ -1114,6 +1164,8 @@ type preparedBulkUpdate struct {
 	preparedDNS *preparedDNSRules
 	allowCIDRs  []parsedCIDR
 	denyCIDRs   []parsedCIDR
+	// stillCurrent, when set, runs under the mutation lease before any change.
+	stillCurrent func() bool
 }
 
 // prepareBulkUpdate validates every nested field before attachment mutation
@@ -1173,6 +1225,9 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 		if preflightErr := state.dns.preflightPreparedRules(preparedDNS); preflightErr != nil {
 			return fmt.Errorf("preflighting DNS configuration: %w", preflightErr)
 		}
+	}
+	if prepared.stillCurrent != nil && !prepared.stillCurrent() {
+		return errOverdueAckSuperseded
 	}
 
 	degradedActivationHeld, holdErr := s.holdAuthoritativeRecoveryIfNeededAdmitted(id, state)

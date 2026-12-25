@@ -61,6 +61,7 @@ type DNSServer struct {
 	listenAddr      string
 	defaultUpstream string
 	logger          zerolog.Logger
+	failures        *dnsFailureLog
 	sink            DNSFilterSink
 	decisions       *dnsDecisions
 	proxyFunc       DnsProxyFunc
@@ -134,6 +135,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
 	}
+	server.failures = &dnsFailureLog{logger: server.logger}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {
 		resourceConfig = concrete.server.cfg.DNS
@@ -451,6 +453,7 @@ func (s *DNSServer) Stop() error {
 	if serveDone != nil {
 		<-serveDone
 	}
+	s.failures.reportAll()
 
 	s.serverMu.Lock()
 	if state != nil {
@@ -639,18 +642,38 @@ func (s *DNSServer) currentConfigLocked() *apiv1.DnsConfig {
 	return cfg
 }
 
+// domainEdit is one rule edit: allow and deny upsert that list's entry, and
+// none removes the domain from both lists.
+type domainEdit struct {
+	rule              domainDecision
+	domain            string
+	includeSubdomains bool
+}
+
 func (s *DNSServer) mutateConfig(mut func(*apiv1.DnsConfig) error) error {
+	return s.mutateDomain(nil, mut)
+}
+
+// mutateDomain commits one local policy change. mut makes the change on the
+// full config. A non-nil edit names the same change, which then applies in
+// place when it leaves DNS ownership alone. Both ways share the commit below,
+// so work added there covers every change.
+func (s *DNSServer) mutateDomain(edit *domainEdit, mut func(*apiv1.DnsConfig) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cfg := s.currentConfigLocked()
-	if err := mut(cfg); err != nil {
-		return err
+	prepared := s.editInPlaceLocked(edit)
+	inPlace := prepared != nil
+	if !inPlace {
+		cfg := s.currentConfigLocked()
+		if err := mut(cfg); err != nil {
+			return err
+		}
+		var err error
+		if prepared, err = s.prepareConfig(cfg); err != nil {
+			return err
+		}
 	}
-	prepared, err := s.prepareConfig(cfg)
-	if err != nil {
-		return err
-	}
-	if s.sink != nil {
+	if s.sink != nil && !inPlace {
 		resolver := ownershipResolver(prepared.mode, prepared.allowedDomains, prepared.deniedDomains)
 		if err := s.sink.ReconcilePolicy(prepared.limits, prepared.churn, prepared.policyDomains, resolver, false); err != nil {
 			return errors.Join(err, s.sink.FailClosedIfAmbiguous(err))
@@ -683,12 +706,39 @@ func (s *DNSServer) setModeForRestore(mode apiv1.DnsMode) {
 	s.generation++
 }
 
+// editInPlaceLocked writes an edit straight into the rule maps when ownership
+// needs no reconciliation, so its cost does not depend on the number of
+// configured domains. Otherwise it changes nothing and returns nil. s.mu's
+// write lock covers the map writes; every reader holds its read side.
+func (s *DNSServer) editInPlaceLocked(edit *domainEdit) *preparedDNSRules {
+	if edit == nil || s.sink == nil {
+		return nil
+	}
+	if s.mode != apiv1.DnsMode_DNS_MODE_ALLOWLIST && s.mode != apiv1.DnsMode_DNS_MODE_DENYLIST {
+		return nil
+	}
+	if !s.sink.EditPolicyDomain(s.limits, s.churnLimits, edit.domain, edit.rule != domainDecisionNone) {
+		return nil
+	}
+	switch edit.rule {
+	case domainDecisionAllow:
+		s.allowedDomains[edit.domain] = edit.includeSubdomains
+	case domainDecisionDeny:
+		s.deniedDomains[edit.domain] = edit.includeSubdomains
+	default:
+		delete(s.allowedDomains, edit.domain)
+		delete(s.deniedDomains, edit.domain)
+	}
+	return &preparedDNSRules{mode: s.mode, allowedDomains: s.allowedDomains, deniedDomains: s.deniedDomains,
+		upstreams: s.upstreams, limits: s.limits, churn: s.churnLimits}
+}
+
 func (s *DNSServer) AllowDomain(domain string, includeSubdomains bool) error {
 	normalized, err := validateAndNormalizeDomain(domain)
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.mutateDomain(&domainEdit{domainDecisionAllow, normalized, includeSubdomains}, func(cfg *apiv1.DnsConfig) error {
 		cfg.AllowDomains = upsertDomainEntry(cfg.AllowDomains, normalized, includeSubdomains)
 		return nil
 	})
@@ -699,7 +749,7 @@ func (s *DNSServer) DenyDomain(domain string, includeSubdomains bool) error {
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.mutateDomain(&domainEdit{domainDecisionDeny, normalized, includeSubdomains}, func(cfg *apiv1.DnsConfig) error {
 		cfg.DenyDomains = upsertDomainEntry(cfg.DenyDomains, normalized, includeSubdomains)
 		return nil
 	})
@@ -721,7 +771,7 @@ func (s *DNSServer) RemoveDomain(domain string) error {
 	if err != nil {
 		return err
 	}
-	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
+	return s.mutateDomain(&domainEdit{rule: domainDecisionNone, domain: normalized}, func(cfg *apiv1.DnsConfig) error {
 		cfg.AllowDomains = removeDomainEntry(cfg.AllowDomains, normalized)
 		cfg.DenyDomains = removeDomainEntry(cfg.DenyDomains, normalized)
 		return nil
@@ -885,7 +935,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		if snapshot.proxyFunc == nil {
-			s.logger.Warn().Str("domain", domain).Msg("DNS proxy unavailable")
+			s.failures.event(dnsFailureProxyUnavailable, nil).Str("domain", domain).Msg("DNS proxy unavailable")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -898,7 +948,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 			decision, err = snapshot.proxyFunc(queryCtx, dns.Fqdn(snapshot.queryDomain), queryType)
 		}
 		if err != nil {
-			s.logger.Error().Err(err).Str("domain", domain).Msg("control plane query failed")
+			s.failures.event(dnsFailureProxyQuery, err).Str("domain", domain).Msg("control plane query failed")
 			s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 			return
 		}
@@ -917,7 +967,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 			snapshot.answerAge = decision.age
 			resp, err := s.proxyResponse(req, domain, decision.IPs, decision.TTLSeconds)
 			if err != nil {
-				s.logger.Error().Err(err).Str("domain", domain).Msg("invalid proxy override response")
+				s.failures.event(dnsFailureProxyAnswer, err).Str("domain", domain).Msg("invalid proxy override response")
 				s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 				return
 			}
@@ -934,7 +984,7 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	resp, err := exchangeUpstreams(queryCtx, req, snapshot.upstreams)
 	if err != nil {
-		s.logger.Error().Err(err).Str("domain", domain).Msg("upstream DNS query failed")
+		s.failures.event(upstreamFailureKind(err), err).Str("domain", domain).Msg("upstream DNS query failed")
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
@@ -1034,13 +1084,17 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		s.mu.RUnlock()
 		done()
 		admissionErr := errors.Join(err, failClosedErr)
-		if isDNSAdmissionPressure(err) && !errors.Is(err, filter.ErrDNSAllowRollback) {
+		if errors.Is(err, filter.ErrDNSAllowRollback) {
+			// This quarantine closes admission until a restart, so it happens
+			// once and always shows.
+			s.logger.Warn().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
+		} else if isDNSAdmissionPressure(err) {
 			// The production sink owns the rate-limited capacity warning and
 			// cumulative counter. Keep per-query diagnostics below Warn so
 			// sustained resolver pressure cannot bypass that limiter.
 			s.logger.Debug().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response rejected by bounded admission pressure")
 		} else {
-			s.logger.Warn().Err(admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
+			s.failures.event(dnsFailureAdmission, admissionErr).Str("domain", snapshot.queryDomain).Msg("DNS response admission failed")
 		}
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
@@ -1122,7 +1176,7 @@ func (s *DNSServer) writeOutcome(w dns.ResponseWriter, req, resp *dns.Msg, outco
 	}
 	if err := w.WriteMsg(resp); err != nil {
 		s.queriesErrors.Add(1)
-		s.logger.Error().Err(err).Msg("failed to write DNS response")
+		s.failures.event(dnsFailureResponseWrite, err).Msg("failed to write DNS response")
 		return
 	}
 	switch outcome {
@@ -1191,10 +1245,23 @@ func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*
 	return nil, errors.Join(errs...)
 }
 
-// exchangeDNSContext augments miekg/dns's deadline support with immediate
-// cancellation. ExchangeWithConnContext applies context deadlines, but a
-// context cancelled after a blocking read begins does not itself wake that
-// read; closing this query-local socket does.
+// exchangeDNSContext asks one upstream and returns the reply that answers req.
+//
+// Attachments share the daemon's source ports, so a late reply to one
+// attachment's query can reach the socket of another's. Every query therefore
+// carries its own random ID, and only a reply that repeats the ID and the
+// question counts. Over UDP, any other packet is dropped and the wait continues
+// until the read deadline that ExchangeWithConnContext set. Over TCP it fails the
+// exchange.
+//
+// Some servers leave the question out of a reply that only turns the query away.
+// Over UDP such a reply ends the wait: an error fails the exchange, and a
+// truncated reply yields an empty truncated message that asks for a TCP retry.
+//
+// This also augments miekg/dns's deadline support with immediate cancellation.
+// ExchangeWithConnContext applies context deadlines, but a context cancelled
+// after a blocking read begins does not itself wake that read; closing this
+// query-local socket does.
 func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, error) {
 	conn, err := client.DialContext(ctx, upstream)
 	if err != nil {
@@ -1203,13 +1270,70 @@ func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, u
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
-	resp, _, exchangeErr := client.ExchangeWithConnContext(ctx, req, conn)
+	query := *req
+	query.Id = dns.Id()
+	resp, _, exchangeErr := client.ExchangeWithConnContext(ctx, &query, conn)
+	for client.Net == "udp" && isStrayPacket(&query, resp, exchangeErr) {
+		resp, exchangeErr = conn.ReadMsg()
+	}
 	stopCancel()
 	_ = conn.Close()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	return resp, exchangeErr
+	if exchangeErr != nil {
+		return nil, exchangeErr
+	}
+	if !answersQuery(&query, resp) {
+		if client.Net == "udp" && resp.Truncated {
+			resp = new(dns.Msg).SetReply(req)
+			resp.Truncated = true
+			return resp, nil
+		}
+		return nil, fmt.Errorf("reply does not answer the query: %s with %d questions", dns.RcodeToString[resp.Rcode], len(resp.Question))
+	}
+	resp.Id = req.Id
+	return resp, nil
+}
+
+// isStrayPacket reports whether a UDP read, with the results of dns.Conn.ReadMsg,
+// received something that neither answers query nor turns it away. ReadMsg
+// returns a message with its error when a packet does not parse or its TSIG does
+// not verify, and no message when the packet is shorter than a header or the
+// socket failed.
+func isStrayPacket(query, resp *dns.Msg, err error) bool {
+	if resp == nil {
+		return errors.Is(err, dns.ErrShortRead)
+	}
+	if err != nil && resp.IsTsig() == nil {
+		return true
+	}
+	return !answersQuery(query, resp) && !turnsQueryAway(query, resp)
+}
+
+// answersQuery reports whether resp is a response with the query's ID and its one
+// question. An upstream may change the case of the name.
+func answersQuery(query, resp *dns.Msg) bool {
+	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 1 {
+		return false
+	}
+	got, want := resp.Question[0], query.Question[0]
+	return got.Qtype == want.Qtype && got.Qclass == want.Qclass && strings.EqualFold(got.Name, want.Name)
+}
+
+// turnsQueryAway reports whether resp is a response with the query's ID and no
+// question that is truncated or carries an error. The random ID ties it to the
+// query, and none of its data is used, so a forged one can at worst fail the
+// exchange.
+func turnsQueryAway(query, resp *dns.Msg) bool {
+	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 0 {
+		return false
+	}
+	switch resp.Rcode {
+	case dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused:
+		return true
+	}
+	return resp.Truncated
 }
 
 // sanitizeAddressHints always copies the response before applying policy so a

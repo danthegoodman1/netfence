@@ -16,14 +16,15 @@ import (
 // BeginAdmission acquires the attachment mutation barrier and its exclusive
 // mutationSerialMu lane; callers then take the DNSServer policy lock,
 // revalidate their generation/owner, and invoke AdmitCanonicalResponse.
-// ReconcilePolicy/Expire are called by server paths already holding that same
-// serialized mutation lease. SeedPinned is startup-only before publication.
-// This split preserves the global lock order: attachment mutation lane -> DNS
-// policy/generation -> ownership manager.
+// ReconcilePolicy/EditPolicyDomain/Expire are called by server paths already
+// holding that same serialized mutation lease. SeedPinned is startup-only
+// before publication. This split preserves the global lock order: attachment
+// mutation lane -> DNS policy/generation -> ownership manager.
 type DNSFilterSink interface {
 	BeginAdmission() (func(), error)
 	AdmitCanonicalResponse(dnsCanonicalAdmissionRequest) error
 	ReconcilePolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error
+	EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool
 	PreflightPolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error
 	Expire(time.Time) error
 	SeedPinned() error
@@ -50,6 +51,7 @@ type dnsFilterSink struct {
 	budgetThrottles   atomic.Uint64
 	pressureActive    atomic.Uint32
 	pressureReported  atomic.Uint32
+	reclaimFault      sync.Once
 }
 
 func (s *dnsFilterSink) bindDNS(server *DNSServer) {
@@ -99,6 +101,11 @@ const (
 )
 
 func (s *dnsFilterSink) recordAdmissionResult(err error, outcome dnsAdmissionOutcome) error {
+	if s.manager.reclaimOff {
+		s.reclaimFault.Do(func() {
+			s.logger.Error().Msg("DNS eviction index failed its audit; every eviction on this attachment now scans the whole ownership graph; please report this")
+		})
+	}
 	if err == nil {
 		s.logPressureRecovery(outcome)
 		return nil
@@ -127,6 +134,10 @@ func (s *dnsFilterSink) ReconcilePolicy(limits dnsAdmissionLimits, churn dnsChur
 	// so it does not contribute to compatibility map_full_drops. The command
 	// path returns and logs its precise error.
 	return s.manager.reconcileWithChurn(limits, churn, policyDomains, resolve, authoritative)
+}
+
+func (s *dnsFilterSink) EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool {
+	return s.manager.editPolicyDomain(limits, churn, domain, configured)
 }
 
 func isDNSCapacityError(err error) bool {

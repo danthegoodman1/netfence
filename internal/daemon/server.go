@@ -153,6 +153,11 @@ type attachmentState struct {
 	// policy after the failed operation releases its lease.
 	mutationSerialMu sync.Mutex
 	mutationsClosed  bool // guarded by Server.mu
+	// These count policy commands from both APIs, refused ones included. An
+	// overdue restore ack applies only if every command started so far had
+	// finished when its declaration was built. Two counts are needed because a
+	// command can start before the declaration and take the lease after it.
+	policyCommandsStarted, policyCommandsFinished atomic.Uint64
 
 	info    *store.Attachment
 	dns     *DNSServer
@@ -1315,7 +1320,8 @@ func isExplicitTargetNotFound(err error) bool {
 	if errors.Is(err, os.ErrNotExist) {
 		return true
 	}
-	// net.InterfaceByName returns an unexported plain error on some platforms.
+	// ifindex.ByName and net.InterfaceByName report absence with an unexported
+	// error.
 	return strings.Contains(strings.ToLower(err.Error()), "no such network interface")
 }
 
