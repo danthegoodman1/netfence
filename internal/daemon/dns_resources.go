@@ -26,6 +26,7 @@ type dnsResources struct {
 	queries     chan struct{}
 	waiting     chan struct{}
 	connections chan struct{}
+	turnQueue   *dnsTurnQueue // daemon-wide only
 }
 
 // receiveBufferBytes sizes the UDP receive buffer for a burst that fills the
@@ -66,6 +67,7 @@ func newGlobalDNSResources(cfg config.DNSConfig) *dnsResources {
 		queries:     make(chan struct{}, defaultPositive(cfg.MaxGlobalQueries, 4096)),
 		waiting:     make(chan struct{}, defaultPositive(cfg.MaxGlobalWaitingQueries, defaultMaxGlobalWaitingQueries)),
 		connections: make(chan struct{}, defaultPositive(cfg.MaxGlobalTCPConnections, 1024)),
+		turnQueue:   new(dnsTurnQueue),
 	}
 }
 

@@ -127,6 +127,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
 		churnCeiling:    churnCeiling,
+		globalResources: dnsResources{turnQueue: new(dnsTurnQueue)},
 	}
 	var resourceConfig config.DNSConfig
 	if concrete, ok := sink.(*dnsFilterSink); ok {

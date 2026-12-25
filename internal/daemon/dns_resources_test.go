@@ -14,7 +14,7 @@ import (
 )
 
 func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) {
-	global := &dnsResources{queries: make(chan struct{}, 2), connections: make(chan struct{}, 4)}
+	global := &dnsResources{queries: make(chan struct{}, 2), connections: make(chan struct{}, 4), turnQueue: new(dnsTurnQueue)}
 	started := make(chan string, 4)
 	makeServer := func(id string) *DNSServer {
 		s := NewDNSServer(id, "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil,
@@ -67,7 +67,7 @@ func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) 
 }
 
 func TestDNSTCPConnectionLimitsIncludeIdleConnections(t *testing.T) {
-	global := &dnsResources{queries: make(chan struct{}, 8), connections: make(chan struct{}, 2)}
+	global := &dnsResources{queries: make(chan struct{}, 8), connections: make(chan struct{}, 2), turnQueue: new(dnsTurnQueue)}
 	makeServer := func(id string) *DNSServer {
 		s := NewDNSServer(id, "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil, nil)
 		s.globalResources = *global

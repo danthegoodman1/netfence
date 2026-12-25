@@ -224,6 +224,8 @@ its attachment busy waits up to 500 ms for one, or half of `query_timeout` if
 that is shorter. A freed slot goes to the newest waiter, whose client is the
 likeliest to still want the answer. The slot of a query slower than that limit
 goes to the next arrival instead, so waiters can expire while slots stand free.
+Waiters also leave a quarter of `max_global_queries` free, 1,024 at the default,
+so queries that arrive at other attachments still find a slot during a burst.
 Only plain queries wait: one question and at most an OPT record with eight
 options.
 

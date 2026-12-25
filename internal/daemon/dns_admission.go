@@ -14,6 +14,10 @@ import (
 // shortest timeout stub resolvers commonly use.
 const dnsMaxQueryWait = 500 * time.Millisecond
 
+// dnsWaiterHeadroom is the share of the daemon-wide active slots, one in this
+// many, that waiters leave free for arrivals.
+const dnsWaiterHeadroom = 4
+
 // dnsMaxWaitingOptions covers cookie, client subnet, keepalive, and padding
 // with room to spare.
 const dnsMaxWaitingOptions = 8
@@ -38,10 +42,18 @@ var (
 //   - A query holds its slot longer than a wait may last while every slot is
 //     taken. The room reopens the same time after the last such query.
 type dnsWaiters struct {
-	mu              sync.Mutex
 	turns           list.List // chan struct{}, oldest first; closed to grant a slot
+	freed           int       // slots this attachment freed for its waiters
 	overloadedUntil time.Time
 	slowUntil       time.Time
+}
+
+// dnsTurnQueue shares the daemon-wide active slots among waiters. Its mutex
+// covers every attachment's waiters and every change of an active slot, so a
+// waiter never misses one.
+type dnsTurnQueue struct {
+	mu          sync.Mutex
+	attachments list.List // *DNSServer whose waiters.freed is positive
 }
 
 // maxQueryWait is shorter than dnsMaxQueryWait under a short query timeout, so a
@@ -53,13 +65,7 @@ func (s *DNSServer) maxQueryWait() time.Duration {
 // admitQuery takes an active slot, waiting for one if the attachment has used
 // all of its own. The caller returns the slot with releaseQuery.
 func (s *DNSServer) admitQuery(req *dns.Msg) error {
-	if acquireDNSSlots(s.resources.queries, s.globalResources.queries) {
-		return nil
-	}
-	if cap(s.resources.waiting) == 0 || !mayWaitForDNSSlot(req) {
-		return errDNSActiveLimit
-	}
-	place, err := s.joinWaiters()
+	place, err := s.joinWaiters(req)
 	if err != nil || place == nil {
 		return err
 	}
@@ -75,8 +81,8 @@ func (s *DNSServer) admitQuery(req *dns.Msg) error {
 		err = errDNSStopping
 	}
 
-	s.waiters.mu.Lock()
-	defer s.waiters.mu.Unlock()
+	s.globalResources.turnQueue.mu.Lock()
+	defer s.globalResources.turnQueue.mu.Unlock()
 	select {
 	case <-turn:
 	default:
@@ -88,22 +94,21 @@ func (s *DNSServer) admitQuery(req *dns.Msg) error {
 	}
 	select {
 	case <-stopping:
-		s.passSlotLocked()
+		s.freeSlotLocked()
 		return errDNSStopping
 	default:
 		return nil
 	}
 }
 
-// joinWaiters returns the caller's place, or nil if it took a slot that freed up
-// meanwhile. Releases hold the same mutex, so a waiter never misses one.
-func (s *DNSServer) joinWaiters() (*list.Element, error) {
-	s.waiters.mu.Lock()
-	defer s.waiters.mu.Unlock()
+// joinWaiters returns the caller's place, or nil if it took a free slot.
+func (s *DNSServer) joinWaiters(req *dns.Msg) (*list.Element, error) {
+	s.globalResources.turnQueue.mu.Lock()
+	defer s.globalResources.turnQueue.mu.Unlock()
 	if acquireDNSSlots(s.resources.queries, s.globalResources.queries) {
 		return nil, nil
 	}
-	if dnsSlotsExhausted(s.globalResources.queries) {
+	if cap(s.resources.waiting) == 0 || !mayWaitForDNSSlot(req) || dnsSlotsExhausted(s.globalResources.queries) {
 		return nil, errDNSActiveLimit
 	}
 	now := time.Now()
@@ -127,10 +132,10 @@ func (s *DNSServer) leaveWaitersLocked(place *list.Element) {
 
 // releaseQuery returns the slot of a query that held it for the given time.
 func (s *DNSServer) releaseQuery(held time.Duration) {
-	s.waiters.mu.Lock()
-	defer s.waiters.mu.Unlock()
+	s.globalResources.turnQueue.mu.Lock()
+	defer s.globalResources.turnQueue.mu.Unlock()
 	if held <= s.maxQueryWait() {
-		s.passSlotLocked()
+		s.freeSlotLocked()
 		return
 	}
 	// Slow answers come too late for most waiters, so the slot goes to the next
@@ -140,19 +145,46 @@ func (s *DNSServer) releaseQuery(held time.Duration) {
 		s.waiters.slowUntil = time.Now().Add(s.maxQueryWait())
 	}
 	releaseDNSSlots(s.resources.queries, s.globalResources.queries)
+	s.globalResources.grantTurnsLocked()
 }
 
-// passSlotLocked gives the caller's slot to the newest waiter or frees it. An
-// exhausted daemon-wide limit belongs to every attachment, so waiters leave its
-// slots to whichever query arrives next.
-func (s *DNSServer) passSlotLocked() {
-	newest := s.waiters.turns.Back()
-	if newest == nil || dnsSlotsExhausted(s.globalResources.queries) {
-		releaseDNSSlots(s.resources.queries, s.globalResources.queries)
-		return
+// freeSlotLocked frees the caller's slot for the attachment's newest waiter.
+func (s *DNSServer) freeSlotLocked() {
+	releaseDNSSlots(s.resources.queries, s.globalResources.queries)
+	if s.waiters.freed < s.waiters.turns.Len() {
+		s.waiters.freed++
+		if s.waiters.freed == 1 {
+			s.globalResources.turnQueue.attachments.PushBack(s)
+		}
 	}
-	s.leaveWaitersLocked(newest)
-	close(newest.Value.(chan struct{}))
+	s.globalResources.grantTurnsLocked()
+}
+
+// grantTurnsLocked gives freed slots to waiters, one attachment after another.
+// Waiting prolongs a burst's hold on active slots, so waiters stop short of the
+// daemon-wide limit and leave the rest to arrivals of every attachment. The next
+// release resumes here.
+func (r dnsResources) grantTurnsLocked() {
+	queue := &r.turnQueue.attachments
+	for queue.Len() > 0 && r.waiterHeadroom() {
+		s := queue.Remove(queue.Front()).(*DNSServer)
+		newest := s.waiters.turns.Back()
+		if newest == nil || !acquireDNSSlots(s.resources.queries, r.queries) {
+			s.waiters.freed = 0
+			continue
+		}
+		s.leaveWaitersLocked(newest)
+		close(newest.Value.(chan struct{}))
+		if s.waiters.freed--; s.waiters.freed > 0 {
+			queue.PushBack(s)
+		}
+	}
+}
+
+// waiterHeadroom reports whether a waiter may take a daemon-wide active slot.
+func (r dnsResources) waiterHeadroom() bool {
+	free := cap(r.queries) - len(r.queries)
+	return r.queries == nil || free > max(1, cap(r.queries)/dnsWaiterHeadroom)
 }
 
 // mayWaitForDNSSlot admits to the waiting room only what stub resolvers send:

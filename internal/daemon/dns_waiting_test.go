@@ -9,11 +9,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/danthegoodman1/netfence/internal/config"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 	"github.com/miekg/dns"
 	"github.com/rs/zerolog"
@@ -24,6 +26,7 @@ import (
 // its slot until the test finishes it, and then gets REFUSED.
 type slotServer struct {
 	*DNSServer
+	mu        sync.Mutex
 	started   []string // query names in the order they took a slot
 	deadlines []time.Time
 	finish    map[string]chan struct{}
@@ -42,11 +45,11 @@ func newSlotServer(t *testing.T, active, waiting int, global dnsResources) *slot
 		func(ctx context.Context, name, _ string) (DnsProxyDecision, error) {
 			name = strings.TrimSuffix(name, ".")
 			deadline, _ := ctx.Deadline()
-			s.waiters.mu.Lock()
+			s.mu.Lock()
 			s.started, s.deadlines = append(s.started, name), append(s.deadlines, deadline)
 			finish := make(chan struct{})
 			s.finish[name] = finish
-			s.waiters.mu.Unlock()
+			s.mu.Unlock()
 			select {
 			case <-finish:
 				return DnsProxyDecision{Allow: false}, nil
@@ -54,7 +57,9 @@ func newSlotServer(t *testing.T, active, waiting int, global dnsResources) *slot
 				return DnsProxyDecision{}, ctx.Err()
 			}
 		})
-	s.globalResources = global
+	if global.turnQueue != nil {
+		s.globalResources = global
+	}
 	s.resources.queries = make(chan struct{}, active)
 	s.resources.waiting = make(chan struct{}, waiting)
 	s.mode = apiv1.DnsMode_DNS_MODE_PROXY
@@ -230,8 +235,8 @@ func TestDNSPastSlowQueriesLeaveRoomOpen(t *testing.T) {
 
 func TestDNSWaitingRoomIsolatesAttachments(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		global := dnsResources{queries: make(chan struct{}, 4), waiting: make(chan struct{}, 4)}
-		busy, calm := newSlotServer(t, 1, 2, global), newSlotServer(t, 1, 2, global)
+		global := newGlobalDNSResources(config.DNSConfig{MaxGlobalQueries: 4, MaxGlobalWaitingQueries: 4})
+		busy, calm := newSlotServer(t, 1, 2, *global), newSlotServer(t, 1, 2, *global)
 		for i := range 10 {
 			busy.query(fmt.Sprint("busy", i))
 		}
@@ -249,8 +254,8 @@ func TestDNSWaitingRoomIsolatesAttachments(t *testing.T) {
 
 func TestDNSWaitersLeaveExhaustedDaemonSlotsToOthers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		global := dnsResources{queries: make(chan struct{}, 2), waiting: make(chan struct{}, 8)}
-		busy, other, late := newSlotServer(t, 1, 4, global), newSlotServer(t, 1, 4, global), newSlotServer(t, 1, 4, global)
+		global := newGlobalDNSResources(config.DNSConfig{MaxGlobalQueries: 2})
+		busy, other, late := newSlotServer(t, 1, 4, *global), newSlotServer(t, 1, 4, *global), newSlotServer(t, 1, 4, *global)
 		busy.query("active")
 		busy.query("waiter")
 		other.query("active")
@@ -260,6 +265,45 @@ func TestDNSWaitersLeaveExhaustedDaemonSlotsToOthers(t *testing.T) {
 		require.Equal(t, []string{"active"}, busy.started, "the waiter leaves the shared slot free")
 		require.False(t, late.query("after").closed.Load())
 		require.Equal(t, []string{"after"}, late.started)
+	})
+}
+
+// A waiter that left its slot to other attachments gets one when any attachment's
+// query frees enough of the daemon-wide limit.
+func TestDNSWaiterResumesWhenHeadroomReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := newGlobalDNSResources(config.DNSConfig{MaxGlobalQueries: 8})
+		busy, crowd := newSlotServer(t, 2, 4, *global), newSlotServer(t, 6, 4, *global)
+		for _, name := range []string{"slow", "x", "y"} {
+			crowd.query(name)
+		}
+		time.Sleep(dnsMaxQueryWait + time.Millisecond)
+		var waiters []*slotQuery
+		for _, name := range []string{"a", "b", "c", "d", "e"} {
+			waiters = append(waiters, busy.query(name))
+		}
+		for _, name := range []string{"1", "2", "3"} {
+			crowd.query(name)
+		}
+		busy.complete("a")
+		busy.complete("b")
+		require.Len(t, busy.started, 2)
+		crowd.complete("slow")
+		require.Equal(t, []string{"a", "b", "e"}, busy.started, "a waiter leaves two of eight slots free")
+		crowd.complete("1")
+		require.Equal(t, []string{"a", "b", "e", "d"}, busy.started)
+		crowd.complete("2")
+		require.Len(t, busy.started, 4, "both slots are taken")
+		busy.complete("e")
+		busy.complete("d")
+		busy.complete("c")
+		requireRefused(t, waiters...)
+		for _, name := range []string{"3", "x", "y"} {
+			crowd.complete(name)
+		}
+		require.Empty(t, global.queries)
+		require.Empty(t, global.waiting)
+		require.Zero(t, global.turnQueue.attachments.Len())
 	})
 }
 
@@ -348,6 +392,58 @@ func TestDNSFullWaitingRoomMemory(t *testing.T) {
 		require.Empty(t, s.resources.waiting)
 		s.complete("active")
 	})
+}
+
+// Waiting prolongs a burst, yet neighbours whose queries arrive in the meantime
+// must find active slots, as they do without waiting.
+func TestDNSWaitingLeavesSlotsForNeighbours(t *testing.T) {
+	const rtt, neighbourQueries = 20 * time.Millisecond, 128
+	for name, tc := range map[string]struct {
+		holding, bursting, burst, neighbours int
+	}{
+		"30 attachments hold every slot and one bursts": {holding: 30, bursting: 1, burst: 512, neighbours: 2},
+		"31 attachments burst":                          {bursting: 31, burst: 256, neighbours: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				global := newGlobalDNSResources(config.DNSConfig{})
+				var answered atomic.Int64
+				start := func(attachments, queries int, hold time.Duration, answered *atomic.Int64) {
+					for range attachments {
+						s := NewDNSServer("load", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil,
+							func(context.Context, string, string) (DnsProxyDecision, error) {
+								time.Sleep(hold)
+								return DnsProxyDecision{Allow: false}, nil
+							})
+						s.mode = apiv1.DnsMode_DNS_MODE_PROXY
+						s.globalResources = *global
+						for range queries {
+							go func() {
+								req := new(dns.Msg)
+								req.SetQuestion("example.com.", dns.TypeA)
+								w := &dnsLoadWriter{answered: make(chan struct{})}
+								s.handleDNS(w, req)
+								select {
+								case <-w.answered:
+									answered.Add(1)
+								default:
+								}
+							}()
+						}
+					}
+					synctest.Wait()
+				}
+				start(tc.holding, 128, time.Second, new(atomic.Int64))
+				start(tc.bursting, tc.burst, rtt, new(atomic.Int64))
+				time.Sleep(rtt * 3 / 2)
+				start(tc.neighbours, neighbourQueries, rtt, &answered)
+				time.Sleep(2 * time.Second)
+				if got, want := int(answered.Load()), tc.neighbours*neighbourQueries; got != want {
+					t.Errorf("%d of %d neighbours' queries answered", got, want)
+				}
+			})
+		})
+	}
 }
 
 func TestDNSDisabledWaitingRejectsAtOnce(t *testing.T) {
