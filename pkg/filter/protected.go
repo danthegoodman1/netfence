@@ -68,8 +68,10 @@ type protectedRuleBackend interface {
 	setMode(PolicyMode) error
 }
 
-func canonicalProtectedRuleKeys(allowed, denied []*net.IPNet) ([]protectedRuleKey, error) {
-	keys := make(map[protectedRuleKey]struct{}, len(allowed)+len(denied))
+// canonicalProtectedRuleKeys returns the deduplicated desired keys. Every value
+// starts false; planning sets it for a key the physical maps already hold.
+func canonicalProtectedRuleKeys(allowed, denied []*net.IPNet) (map[protectedRuleKey]bool, error) {
+	keys := make(map[protectedRuleKey]bool, len(allowed)+len(denied))
 	appendList := func(cidrs []*net.IPNet, deniedList bool) error {
 		for i, cidr := range cidrs {
 			prefix, err := CIDRPrefix(cidr)
@@ -93,7 +95,7 @@ func canonicalProtectedRuleKeys(allowed, denied []*net.IPNet) ([]protectedRuleKe
 				}
 				key.addr = prefix.Addr().As16()
 			}
-			keys[key] = struct{}{}
+			keys[key] = false
 		}
 		return nil
 	}
@@ -103,12 +105,7 @@ func canonicalProtectedRuleKeys(allowed, denied []*net.IPNet) ([]protectedRuleKe
 	if err := appendList(denied, true); err != nil {
 		return nil, fmt.Errorf("canonicalizing denied rules: %w", err)
 	}
-	out := make([]protectedRuleKey, 0, len(keys))
-	for key := range keys {
-		out = append(out, key)
-	}
-	sortProtectedRuleKeys(out)
-	return out, nil
+	return keys, nil
 }
 
 func sortProtectedRuleKeys(keys []protectedRuleKey) {
@@ -123,8 +120,8 @@ func sortProtectedRuleKeys(keys []protectedRuleKey) {
 	})
 }
 
-func snapshotProtectedRules(b protectedRuleBackend) (map[protectedRuleKey]struct{}, ProtectedRuleOccupancy, error) {
-	snapshot := make(map[protectedRuleKey]struct{})
+func snapshotProtectedRules(b protectedRuleBackend) ([]protectedRuleKey, ProtectedRuleOccupancy, error) {
+	var snapshot []protectedRuleKey
 	var occupancy ProtectedRuleOccupancy
 	for _, bucket := range protectedRuleBuckets {
 		keys, err := b.keys(bucket)
@@ -138,8 +135,8 @@ func snapshotProtectedRules(b protectedRuleBackend) (map[protectedRuleKey]struct
 			if err := validateProtectedRuleKey(key); err != nil {
 				return nil, occupancy, fmt.Errorf("%w: invalid %s key: %v", ErrProtectedRuleSnapshot, bucket, err)
 			}
-			snapshot[key] = struct{}{}
 		}
+		snapshot = append(snapshot, keys...)
 		capacity, err := b.capacity(bucket)
 		if err != nil {
 			return nil, occupancy, fmt.Errorf("%w: reading %s capacity: %v", ErrProtectedRuleSnapshot, bucket, err)
@@ -239,7 +236,7 @@ func replaceProtectedRules(b protectedRuleBackend, allowed, denied []*net.IPNet,
 	if targetMode != ModeDisabled && targetMode != ModeAllowlist && targetMode != ModeBlockAll && targetMode != ModeDenylist {
 		return fmt.Errorf("invalid protected-rule target mode %d", targetMode)
 	}
-	desiredKeys, err := canonicalProtectedRuleKeys(allowed, denied)
+	desired, err := canonicalProtectedRuleKeys(allowed, denied)
 	if err != nil {
 		return err
 	}
@@ -247,10 +244,8 @@ func replaceProtectedRules(b protectedRuleBackend, allowed, denied []*net.IPNet,
 	if err != nil {
 		return err
 	}
-	desired := make(map[protectedRuleKey]struct{}, len(desiredKeys))
-	var final [4]uint64
-	for _, key := range desiredKeys {
-		desired[key] = struct{}{}
+	var final [len(protectedRuleBuckets)]uint64
+	for key := range desired {
 		final[key.bucket]++
 	}
 	for _, bucket := range protectedRuleBuckets {
@@ -268,33 +263,29 @@ func replaceProtectedRules(b protectedRuleBackend, allowed, denied []*net.IPNet,
 	}
 
 	type bucketDelta struct {
-		bucket   protectedRuleBucket
 		remove   []protectedRuleKey
 		add      []protectedRuleKey
 		addFirst bool
 	}
-	deltas := make(map[protectedRuleBucket]bucketDelta, len(protectedRuleBuckets))
+	var deltas [len(protectedRuleBuckets)]bucketDelta
+	for _, key := range before {
+		if _, keep := desired[key]; keep {
+			desired[key] = true
+		} else {
+			deltas[key.bucket].remove = append(deltas[key.bucket].remove, key)
+		}
+	}
+	for key, installed := range desired {
+		if !installed {
+			deltas[key.bucket].add = append(deltas[key.bucket].add, key)
+		}
+	}
 	for _, bucket := range protectedRuleBuckets {
-		delta := bucketDelta{bucket: bucket}
-		for key := range before {
-			if key.bucket == bucket {
-				if _, keep := desired[key]; !keep {
-					delta.remove = append(delta.remove, key)
-				}
-			}
-		}
-		for key := range desired {
-			if key.bucket == bucket {
-				if _, present := before[key]; !present {
-					delta.add = append(delta.add, key)
-				}
-			}
-		}
+		delta := &deltas[bucket]
 		sortProtectedRuleKeys(delta.remove)
 		sortProtectedRuleKeys(delta.add)
 		usage := protectedUsage(occupancy, bucket)
 		delta.addFirst = uint64(usage.Entries)+uint64(len(delta.add)) <= uint64(usage.Capacity)
-		deltas[bucket] = delta
 	}
 
 	mapAttempted := false
@@ -460,8 +451,12 @@ func replaceProtectedRules(b protectedRuleBackend, allowed, denied []*net.IPNet,
 	return nil
 }
 
-func protectedMutationFailure(b protectedRuleBackend, before map[protectedRuleKey]struct{}, oldMode PolicyMode, mapAttempted bool, mutationErr error) error {
-	if rollbackErr := restoreProtectedRuleSnapshot(b, before, oldMode, mapAttempted); rollbackErr != nil {
+func protectedMutationFailure(b protectedRuleBackend, before []protectedRuleKey, oldMode PolicyMode, mapAttempted bool, mutationErr error) error {
+	want := make(map[protectedRuleKey]struct{}, len(before))
+	for _, key := range before {
+		want[key] = struct{}{}
+	}
+	if rollbackErr := restoreProtectedRuleSnapshot(b, want, oldMode, mapAttempted); rollbackErr != nil {
 		if errors.Is(rollbackErr, ErrProtectedRuleModeAmbiguous) {
 			return errors.Join(mutationErr, rollbackErr)
 		}

@@ -501,6 +501,7 @@ func BenchmarkDNSOwnershipNearCapacityNoopExpiry(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		manager.expiry = expiryBound{} // scan on every run
 		if err := manager.expire(now); err != nil {
 			b.Fatal(err)
 		}
@@ -885,7 +886,7 @@ func benchmarkDNSLookup(b *testing.B, addr string, cold bool, reset func(), ff *
 	}
 }
 
-func startBenchmarkDNSServer(b *testing.B, server *DNSServer) {
+func startBenchmarkDNSServer(b testing.TB, server *DNSServer) {
 	b.Helper()
 	if err := server.Start(); err != nil {
 		b.Fatal(err)

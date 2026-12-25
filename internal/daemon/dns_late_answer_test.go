@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/danthegoodman1/netfence/v1"
@@ -203,12 +204,48 @@ func TestDNSLateAnswersMatchPromptAnswers(t *testing.T) {
 	t.Logf("allowed %d, blocked %d, failed %d, evictions %d, late answers with a removed address %d", allowed, blocked, failed, evictions, outdated)
 }
 
+// A policy change must turn away an answer that is still in flight, also while
+// another answer is late. The refusal must not hold the policy lease either.
+func TestDNSInFlightAnswerRevalidatesWhileAnotherIsLate(t *testing.T) {
+	for _, allowed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("allow_%t", allowed), func(t *testing.T) {
+			asked, decide := make(chan struct{}), make(chan struct{})
+			sink := &recordingSink{}
+			s := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), sink,
+				func(context.Context, string, string) (DnsProxyDecision, error) {
+					close(asked)
+					<-decide
+					return DnsProxyDecision{Allow: allowed, AddToFilter: allowed, IPs: []string{"192.0.2.44"}}, nil
+				})
+			require.NoError(t, s.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
+			s.lateWrites.Store(1)
+			take, done := make(chan struct{}), make(chan struct{})
+			writer := &blockingDNSWriter{entered: make(chan struct{}), release: take}
+			go func() {
+				defer close(done)
+				s.handleDNS(writer, dnsQuery("race.example", dns.TypeA))
+			}()
+			<-asked
+			require.NoError(t, s.ReplaceRules(apiv1.DnsMode_DNS_MODE_DISABLED, nil, nil))
+			close(decide)
+			<-writer.entered
+			require.True(t, s.mu.TryLock(), "a refusal must not hold the policy lease while another answer is late")
+			s.mu.Unlock()
+			close(take)
+			<-done
+			require.Equal(t, dns.RcodeServerFailure, writer.msg.Rcode)
+			require.Zero(t, sink.calls())
+		})
+	}
+}
+
 // Admissions run one at a time. Many stalled answers must not each hold a
 // waiting rule change up for the full lease write limit.
 func TestDNSStalledAnswersShareOneLeaseWriteLimit(t *testing.T) {
 	daemon, _, id, _, s := newTestServerWithAttachment(t)
 	require.NoError(t, daemon.ReplaceDNSRules(id, apiv1.DnsMode_DNS_MODE_ALLOWLIST,
 		[]*apiv1.DomainEntry{{Domain: "example.com"}}, nil, []string{startTestUpstream(t)}))
+	require.Equal(t, time.Millisecond, s.leaseWriteLimit, "the README states this limit")
 	s.leaseWriteLimit = 100 * time.Millisecond
 
 	release := make(chan struct{})

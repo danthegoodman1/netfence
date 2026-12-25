@@ -871,6 +871,7 @@ func TestDNSCapacityWarningsAreRateLimitedButOtherFailuresRemainVisible(t *testi
 	logger := zerolog.New(&logs).Level(zerolog.DebugLevel)
 	server.logger = logger
 	dnsServer.logger = logger.With().Str("component", "dns").Logger()
+	dnsServer.failures.logger = dnsServer.logger
 	server.mu.RLock()
 	sink := server.attachments[id].dnsSink
 	server.mu.RUnlock()
@@ -1288,6 +1289,7 @@ func TestDNSOwnershipNearCapacityNoopExpiryAllocatesNothing(t *testing.T) {
 	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	manager := populatedDNSOwnershipManager(t, 4095, now)
 	allocs := testing.AllocsPerRun(100, func() {
+		manager.expiry = expiryBound{} // scan on every run
 		if err := manager.expire(now); err != nil {
 			panic(err)
 		}
