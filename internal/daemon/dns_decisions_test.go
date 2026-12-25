@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/miekg/dns"
 	"github.com/rs/zerolog"
@@ -185,6 +186,34 @@ func TestDNSDecisionReuseKeepsFilterDeadline(t *testing.T) {
 	open, _ := a.filter.dnsSnapshot()
 	assert.Empty(t, open)
 	assert.EqualValues(t, 1, a.asked.Load())
+}
+
+// Reuse can admit an evicted address again for less than the TTL floor. The
+// address still closes on the janitor's first tick at its deadline.
+func TestDNSDecisionReadmittedAddressClosesOnTime(t *testing.T) {
+	server, clock, a := newProxyFixture(t)
+	sweep := func(seconds int) {
+		for range seconds {
+			clock.Advance(time.Second)
+			server.sweepExpiredTTLs(clock.Now())
+		}
+	}
+	a.decide = func(string, string) (DnsProxyDecision, error) { return overrideDecision(300, 100, "198.51.100.1"), nil }
+	for i := range 30 {
+		name := fmt.Sprintf("%d.example.com", i)
+		a.query(name, dns.TypeA)
+		sweep(90)
+		evictDNSAddress(t, a, "198.51.100.1")
+		sweep(3)
+		a.query(name, dns.TypeA)
+		sweep(6)
+		open, _ := a.filter.dnsSnapshot()
+		require.Equal(t, []string{"198.51.100.1"}, open)
+		sweep(1)
+		open, _ = a.filter.dnsSnapshot()
+		require.Empty(t, open, "the address outlived its deadline")
+		require.EqualValues(t, i+1, a.asked.Load())
+	}
 }
 
 // evictDNSAddress removes one admitted address the way LRU pressure does.
@@ -485,6 +514,50 @@ func TestDNSDecisionKeepsNewestAnswer(t *testing.T) {
 			assert.Equal(t, 1, server.dnsDecisions.recent.Len())
 			assert.Equal(t, d.held[key].size, d.bytes)
 			assert.Equal(t, d.bytes, server.heldDNSDecisionBytes())
+		})
+	}
+}
+
+// skewWallClock returns now as a host reads it when its wall clock has moved by
+// skew more than its monotonic clock, as after a suspension. The time package
+// has no way to build one, so this adds whole seconds to the wall field of
+// time.Time and checks the outcome.
+func skewWallClock(t *testing.T, now time.Time, skew time.Duration) time.Time {
+	t.Helper()
+	skewed := now
+	*(*uint64)(unsafe.Pointer(&skewed)) += uint64(int64(skew/time.Second)) << 30
+	require.Zero(t, skewed.Sub(now))
+	require.Equal(t, skew, skewed.Round(0).Sub(now.Round(0)))
+	return skewed
+}
+
+// A lifetime ends when either clock says so.
+func TestDNSDecisionLifetimeUsesBothClocks(t *testing.T) {
+	for _, tt := range []struct {
+		title         string
+		elapsed, skew time.Duration
+		ttl           uint32 // left in a reused reply; zero: asked again
+	}{
+		{"suspended past the lifetime", time.Second, 8 * time.Hour, 0},
+		{"suspended within the lifetime", time.Second, time.Minute, 239},
+		{"wall clock set back", time.Second, -8 * time.Hour, 299},
+		{"wall clock set back, lifetime over", 300 * time.Second, -8 * time.Hour, 0},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			server, _, a := newProxyFixture(t)
+			now := time.Now()
+			server.now = func() time.Time { return now }
+			a.decide = func(string, string) (DnsProxyDecision, error) { return overrideDecision(300, 300, "198.51.100.1"), nil }
+			a.query("api.example.com", dns.TypeA)
+			now = skewWallClock(t, now.Add(tt.elapsed), tt.skew)
+			resp := a.query("api.example.com", dns.TypeA)
+			require.Len(t, resp.Answer, 1)
+			if tt.ttl == 0 {
+				assert.EqualValues(t, 2, a.asked.Load())
+				return
+			}
+			assert.EqualValues(t, 1, a.asked.Load())
+			assert.Equal(t, tt.ttl, resp.Answer[0].Header().Ttl)
 		})
 	}
 }
