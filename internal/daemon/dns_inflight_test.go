@@ -268,6 +268,20 @@ func TestDNSInFlightAnswerRejectedWhenItsPolicyChanges(t *testing.T) {
 	}
 }
 
+func TestDNSInFlightDenylistDefaultAnswerRejectedAfterARuleOwnedTheName(t *testing.T) {
+	f := newInFlightFixture(t, denylist)
+	resp := f.lookup(t, "plain.example", func() {
+		// The default and the rule both own the name as plain.example, so only
+		// the owner's kind tells them apart.
+		f.allow(t, "plain.example", false)
+		f.remove(t, "plain.example")
+	})
+	assert.Equal(t, dns.RcodeServerFailure, resp.Rcode)
+	assert.Empty(t, resp.Answer)
+	admitted, _ := f.filter.dnsSnapshot()
+	assert.Empty(t, admitted)
+}
+
 func TestDNSInFlightProxyDecisionRejectedByAnyEdit(t *testing.T) {
 	proxyMode := apiv1.DnsMode_DNS_MODE_PROXY
 	for name, edit := range map[string]func(*DNSServer) error{
@@ -313,6 +327,39 @@ func TestDNSInFlightQueryTrackedAfterAnEditStaysRejected(t *testing.T) {
 	server.mu.RLock()
 	defer server.mu.RUnlock()
 	assert.False(t, server.queryStillCurrentLocked(snapshot))
+}
+
+// Holding inFlightMu stops an edit at its renewal. No reader may see the new
+// generation until the renewal is done, so the edit must hold mu throughout.
+func TestDNSInFlightRenewalHoldsThePolicyLock(t *testing.T) {
+	for name, edit := range map[string]func(*DNSServer) error{
+		"edit one domain": func(s *DNSServer) error { return s.AllowDomain("new.example", false) },
+		"replay":          func(s *DNSServer) error { return s.ReplaceRules(allowlist, nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+			require.NoError(t, server.SetMode(allowlist))
+			before := server.generation
+			server.inFlightMu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- edit(server) }()
+			// The edit has reached its renewal once mu stays locked.
+			for locked := 0; locked < 100; time.Sleep(100 * time.Microsecond) {
+				locked++
+				if server.mu.TryRLock() {
+					locked = 0
+					generation := server.generation
+					server.mu.RUnlock()
+					if !assert.Equal(t, before, generation, "a reader ran between the edit and its renewal") {
+						break
+					}
+				}
+			}
+			server.inFlightMu.Unlock()
+			require.NoError(t, <-done)
+			assert.Equal(t, before+1, server.generation)
+		})
+	}
 }
 
 // epochSink fails the test when an answer fetched in one allow epoch is
