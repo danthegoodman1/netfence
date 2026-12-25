@@ -579,6 +579,7 @@ type dnsOwnershipManager struct {
 	filter   filter.Filter
 	limits   dnsAdmissionLimits
 	entries  map[netip.Addr]dnsOwnedIP
+	expiry   expiryBound // covers every finite deadline in entries
 	seeded   bool
 	minTTL   time.Duration
 	now      func() time.Time
@@ -869,7 +870,7 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 		if ttl < m.minTTL {
 			ttl = m.minTTL
 		}
-		deadline := now.Add(ttl)
+		deadline := m.expiry.schedule(now, ttl)
 		if old, ok := deadlines[addr]; !ok || old.Before(deadline) {
 			deadlines[addr] = deadline
 		}
@@ -1877,19 +1878,34 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 }
 
 // expire leaves the graph and every reverse index untouched until the
-// exact-map batch succeeds. A tick scans all deadlines but retains only
-// addresses with an expired edge. Permanent and provisional owners survive.
-func (m *dnsOwnershipManager) expire(now time.Time) error {
+// exact-map batch succeeds. A tick at or past the earliest deadline scans every
+// edge but retains only addresses with an expired one; an earlier tick returns
+// at once. Permanent and provisional owners survive.
+func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
+	if !m.expiry.due(now) {
+		return nil
+	}
+	next := expiryBound{known: true}
+	defer func() {
+		// A failed batch keeps the old bound, so the next tick retries.
+		if err == nil {
+			m.expiry = next
+		}
+	}()
 	var changed []netip.Addr
 	var remove []net.IP
 	for addr, entry := range m.entries {
 		expired := 0
 		if d := entry.owners.inlineDeadline; !d.IsZero() && !d.After(now) {
 			expired++
+		} else {
+			next.note(entry.owners.inlineDeadline)
 		}
 		for _, state := range entry.owners.overflow {
 			if !state.deadline.IsZero() && !state.deadline.After(now) {
 				expired++
+			} else {
+				next.note(state.deadline)
 			}
 		}
 		if expired == 0 {
@@ -1972,6 +1988,7 @@ func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {
 	m.normalIPv4, m.normalIPv6, m.physicalIPv4, m.physicalIPv6, m.edgeCount = 0, 0, 0, 0, 0
 	m.queryRefs = make(map[string]uint64)
 	m.ownerIPRefs = make(map[dnsPolicyOwner]dnsOwnerIPRefSet)
+	m.expiry = expiryBound{}
 	var physical4, physical6 uint64
 	for addr, entry := range m.entries {
 		if addr.Is4() {

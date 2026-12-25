@@ -63,7 +63,7 @@ func removeCidrCmd(id, cidr string) *apiv1.ControlCommand {
 
 func assertProtectedCurrent(t testing.TB, reg *ttlRegistry, allow4, allow6, deny4, deny6 uint32) {
 	t.Helper()
-	reg.mu.Lock()
+	reg.mu.lockKeepingBound()
 	defer reg.mu.Unlock()
 	assert.Equal(t, protectedRuleCurrent{allow4, allow6, deny4, deny6}, reg.protectedCurrent)
 }

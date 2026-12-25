@@ -20,7 +20,7 @@ type Config struct {
 	// mode-0660 local control socket. Empty keeps the daemon's effective GID.
 	SocketGroup string            `mapstructure:"socket_group"`
 	Metadata    map[string]string `mapstructure:"metadata"`
-	// TTLJanitorInterval is how often the daemon scans attachments for
+	// TTLJanitorInterval is how often the daemon checks attachments for
 	// expired TTL'd rules and removes them from the eBPF filters. It bounds
 	// how long past its TTL an entry can linger. Zero (or unset) falls back
 	// to the default of 1s — it does NOT disable the janitor.

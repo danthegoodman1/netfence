@@ -65,7 +65,7 @@ func (f *ttlEffectFilter) ReplaceProtectedRules(allow, deny []*net.IPNet, mode f
 
 func ttlEntryFor(t testing.TB, reg *ttlRegistry, cidr *net.IPNet, list ruleList) (protectedEntry, bool) {
 	t.Helper()
-	reg.mu.Lock()
+	reg.mu.lockKeepingBound()
 	defer reg.mu.Unlock()
 	entry, ok := reg.entries[ttlKey{cidr: cidr.String(), list: list}]
 	return entry, ok
