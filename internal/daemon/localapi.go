@@ -21,6 +21,17 @@ type preparedPolicyCommand struct {
 	apply func(*Server) error
 }
 
+// trackPolicyCommand counts a command against overdue restore acks from its
+// arrival until the returned function runs, whatever its outcome.
+func (s *Server) trackPolicyCommand(cmd *apiv1.ControlCommand) (finish func()) {
+	state := s.getAttachmentState(cmd.GetId())
+	if state == nil {
+		return func() {}
+	}
+	state.policyCommandsStarted.Add(1)
+	return func() { state.policyCommandsFinished.Add(1) }
+}
+
 func invalidPolicyCommandf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errInvalidPolicyCommand, fmt.Sprintf(format, args...))
 }
@@ -167,6 +178,7 @@ func validateRuleList(list apiv1.RuleList) error {
 // acks, epochs, admission shutdown, result events, and logging stay in the
 // control-plane client; this method only validates and applies policy.
 func (s *Server) ApplyPolicyCommand(cmd *apiv1.ControlCommand) error {
+	defer s.trackPolicyCommand(cmd)()
 	prepared, err := s.preparePolicyCommand(cmd)
 	if err != nil {
 		return err
@@ -208,6 +220,7 @@ func (s *Server) requireAttachmentReady(id string, mutation bool) error {
 // CommandResult exists only on the control-plane stream; unary RPC status is
 // the local caller's exact outcome.
 func (s *Server) ApplyCommand(ctx context.Context, cmd *apiv1.ControlCommand) (*emptypb.Empty, error) {
+	defer s.trackPolicyCommand(cmd)()
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
