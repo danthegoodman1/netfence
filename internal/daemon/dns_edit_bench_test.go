@@ -60,20 +60,15 @@ func BenchmarkDomainEditLoad1000(b *testing.B) {
 	}
 }
 
-// BenchmarkDomainEdit alternates one allow and one removal. "unrelated" edits
-// a domain no owned query matches, with and without the subdomain scan;
-// "owned" edits a domain that covers an owned query and must reconcile.
+// BenchmarkDomainEdit alternates one allow and one removal. "unrelated" edits a
+// domain no owned query matches; "owned" edits one that covers an owned query
+// and must reconcile.
 func BenchmarkDomainEdit(b *testing.B) {
 	for _, size := range []struct{ rules, addresses, queries int }{
 		{1, 0, 1}, {100, 0, 1}, {1000, 0, 1}, {1000, 2000, 24}, {1000, 4096, 24}, {1000, 4096, 4096},
 	} {
-		for _, edit := range []struct {
-			name, domain string
-			subdomains   bool
-		}{
-			{"unrelated", "churn.example.org", false},
-			{"unrelated-subdomains", "churn.example.org", true},
-			{"owned", "host-00000.owned.example", false},
+		for _, edit := range []struct{ name, domain string }{
+			{"unrelated", "churn.example.org"}, {"owned", "host-00000.owned.example"},
 		} {
 			if edit.name == "owned" && size.addresses == 0 {
 				continue
@@ -85,7 +80,7 @@ func BenchmarkDomainEdit(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					var err error
 					if i%2 == 0 {
-						err = server.AllowDomain(id, edit.domain, edit.subdomains)
+						err = server.AllowDomain(id, edit.domain, false)
 					} else {
 						err = server.RemoveDomain(id, edit.domain)
 					}

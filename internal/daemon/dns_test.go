@@ -51,7 +51,7 @@ func (r *recordingSink) AdmitCanonicalResponse(req dnsCanonicalAdmissionRequest)
 func (r *recordingSink) ReconcilePolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error {
 	return nil
 }
-func (r *recordingSink) EditPolicyDomain(dnsAdmissionLimits, dnsChurnLimits, string, bool, dnsEditScope) bool {
+func (r *recordingSink) EditPolicyDomain(dnsAdmissionLimits, dnsChurnLimits, string, bool) bool {
 	return false
 }
 func (r *recordingSink) PreflightPolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error {
@@ -1336,8 +1336,8 @@ func (s *failOnNthSink) AdmitCanonicalResponse(req dnsCanonicalAdmissionRequest)
 func (s *failOnNthSink) ReconcilePolicy(l dnsAdmissionLimits, c dnsChurnLimits, d map[string]struct{}, r dnsOwnershipResolver, a bool) error {
 	return s.wrapped.ReconcilePolicy(l, c, d, r, a)
 }
-func (s *failOnNthSink) EditPolicyDomain(l dnsAdmissionLimits, c dnsChurnLimits, domain string, configured bool, scope dnsEditScope) bool {
-	return s.wrapped.EditPolicyDomain(l, c, domain, configured, scope)
+func (s *failOnNthSink) EditPolicyDomain(l dnsAdmissionLimits, c dnsChurnLimits, domain string, configured bool) bool {
+	return s.wrapped.EditPolicyDomain(l, c, domain, configured)
 }
 func (s *failOnNthSink) PreflightPolicy(l dnsAdmissionLimits, c dnsChurnLimits, d map[string]struct{}, r dnsOwnershipResolver, a bool) error {
 	return s.wrapped.PreflightPolicy(l, c, d, r, a)

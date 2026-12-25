@@ -74,22 +74,16 @@ func (f *domainEditFixture) configure(cfg *apiv1.DnsConfig) error {
 	return f.dns.applyPreparedRules(prepared)
 }
 
-type domainEdit struct {
-	rule       domainDecision
-	domain     string
-	subdomains bool
-}
-
 func (e domainEdit) String() string {
-	return fmt.Sprintf("%s(%q, %t)", [...]string{"remove", "allow", "deny"}[e.rule], e.domain, e.subdomains)
+	return fmt.Sprintf("%s(%q, %t)", [...]string{"remove", "allow", "deny"}[e.rule], e.domain, e.includeSubdomains)
 }
 
 func (e domainEdit) apply(s *DNSServer) error {
 	switch e.rule {
 	case domainDecisionAllow:
-		return s.AllowDomain(e.domain, e.subdomains)
+		return s.AllowDomain(e.domain, e.includeSubdomains)
 	case domainDecisionDeny:
-		return s.DenyDomain(e.domain, e.subdomains)
+		return s.DenyDomain(e.domain, e.includeSubdomains)
 	default:
 		return s.RemoveDomain(e.domain)
 	}
@@ -104,9 +98,9 @@ func (e domainEdit) reconcile(s *DNSServer) error {
 	return s.mutateConfig(func(cfg *apiv1.DnsConfig) error {
 		switch e.rule {
 		case domainDecisionAllow:
-			cfg.AllowDomains = upsertDomainEntry(cfg.AllowDomains, domain, e.subdomains)
+			cfg.AllowDomains = upsertDomainEntry(cfg.AllowDomains, domain, e.includeSubdomains)
 		case domainDecisionDeny:
-			cfg.DenyDomains = upsertDomainEntry(cfg.DenyDomains, domain, e.subdomains)
+			cfg.DenyDomains = upsertDomainEntry(cfg.DenyDomains, domain, e.includeSubdomains)
 		default:
 			cfg.AllowDomains = removeDomainEntry(cfg.AllowDomains, domain)
 			cfg.DenyDomains = removeDomainEntry(cfg.DenyDomains, domain)
@@ -133,8 +127,8 @@ func TestDomainEditReconcilesOnlyAffectedOwnership(t *testing.T) {
 		{"label suffix is not a parent", allowlist, domainEdit{deny, "example.a.example", true}, 0, apiRule},
 		{"shared string suffix is not a parent", allowlist, domainEdit{deny, "i.a.example", true}, 0, apiRule},
 		{"missing rule removal", allowlist, domainEdit{remove, "b.example", false}, 0, apiRule},
-		{"identical allow", allowlist, domainEdit{allow, "A.example.", true}, 0, apiRule},
-		{"parent without subdomains", allowlist, domainEdit{deny, "example", false}, 0, apiRule},
+		{"identical allow", allowlist, domainEdit{allow, "A.example.", true}, 1, apiRule},
+		{"parent without subdomains", allowlist, domainEdit{deny, "example", false}, 1, apiRule},
 		{"parent with subdomains", allowlist, domainEdit{deny, "example", true}, 1, apiRule},
 		{"root with subdomains", allowlist, domainEdit{deny, ".", true}, 1, apiRule},
 		{"exact allow takes ownership", allowlist, domainEdit{allow, "api.a.example", false}, 1, dnsPolicyOwner{kind: dnsOwnerRule, domain: "api.a.example"}},
@@ -191,34 +185,42 @@ func TestDomainEditsLoadPolicyWithoutReconciling(t *testing.T) {
 	assertDNSOwnershipIndexes(t, f.sink.manager)
 }
 
-// An unrelated edit leaves expired ownership to the expiry pass. An edit that
-// needs its tracked-domain slot, or that covers the expired query, reclaims it.
-func TestDomainEditExpiredOwnership(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		edit  domainEdit
-		limit uint32
-		swept bool
-	}{
-		{"unrelated", domainEdit{domainDecisionAllow, "b.example", false}, 10, false},
-		{"slot needed", domainEdit{domainDecisionAllow, "b.example", false}, 2, true},
-		{"covered", domainEdit{domainDecisionDeny, "api.a.example", false}, 10, true},
+// Every edit closes an expired allow at once, whichever domain it names.
+func TestDomainEditRemovesExpiredOwnership(t *testing.T) {
+	for _, edit := range []domainEdit{
+		{domainDecisionAllow, "b.example", false},
+		{domainDecisionDeny, "api.a.example", false},
+		{domainDecisionNone, "b.example", false},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(edit.String(), func(t *testing.T) {
 			clock := newFakeClock()
 			f := newDomainEditFixture(t, clock)
-			require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST, MaxTrackedDomains: tt.limit,
+			require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST,
 				AllowDomains: []*apiv1.DomainEntry{{Domain: "a.example", IncludeSubdomains: true}}}))
+			require.NoError(t, f.admit("www.a.example", 2*time.Minute, "192.0.2.1"))
 			require.NoError(t, f.admit("api.a.example", time.Minute, "192.0.2.1"))
+			shared := netip.MustParseAddr("192.0.2.1")
 			clock.Advance(time.Minute)
-			require.NoError(t, tt.edit.apply(f.dns))
+			require.NoError(t, edit.apply(f.dns))
+			owners := f.sink.manager.entries[shared].owners
+			require.Equal(t, 1, owners.len(), "only the live query keeps the shared address")
+			clock.Advance(time.Minute)
+			require.NoError(t, edit.apply(f.dns))
 			exact, _ := f.filter.dnsSnapshot()
-			require.Equal(t, tt.swept, len(exact) == 0)
-			f.server.sweepExpiredTTLs(clock.Now())
-			exact, _ = f.filter.dnsSnapshot()
 			require.Empty(t, exact)
 			assertDNSOwnershipIndexes(t, f.sink.manager)
 		})
+	}
+}
+
+// Edits in PROXY and DISABLED mode always reconcile.
+func TestDomainEditReconcilesOutsideRuleModes(t *testing.T) {
+	for _, mode := range []apiv1.DnsMode{apiv1.DnsMode_DNS_MODE_PROXY, apiv1.DnsMode_DNS_MODE_DISABLED} {
+		f := newDomainEditFixture(t, newFakeClock())
+		require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: mode}))
+		f.sink.reconciles = 0
+		require.NoError(t, f.server.AllowDomain(f.id, "a.example", false))
+		require.Equal(t, 1, f.sink.reconciles, mode)
 	}
 }
 
@@ -272,18 +274,23 @@ type domainEditState struct {
 	generation uint64
 	decisions  map[string]dnsPolicyDecision
 	owned      []string
+	exact      []string
 	policy     map[string]struct{}
 	limits     dnsAdmissionLimits
+	churn      dnsChurnLimits
+	stats      dnsOwnershipStats
 }
 
-// live captures every decision and unexpired ownership edge. Expired edges may
-// wait for the expiry pass, so the caller compares exact maps after one.
-func (f *domainEditFixture) live(t *testing.T, queries []string, now time.Time) (domainEditState, *apiv1.DnsConfig) {
+// snapshot captures the config and everything an edit can move: decisions,
+// ownership edges, exact-map contents, limits, and counters.
+func (f *domainEditFixture) snapshot(t *testing.T, queries []string) (domainEditState, *apiv1.DnsConfig) {
 	t.Helper()
 	f.dns.mu.RLock()
 	defer f.dns.mu.RUnlock()
 	state := domainEditState{generation: f.dns.generation, decisions: make(map[string]dnsPolicyDecision),
-		policy: f.sink.manager.policyDomains, limits: f.sink.manager.limits}
+		policy: f.sink.manager.policyDomains, limits: f.sink.manager.limits, churn: f.sink.manager.churnLimits, stats: f.sink.manager.stats()}
+	state.exact, _ = f.filter.dnsSnapshot()
+	sort.Strings(state.exact)
 	for _, query := range queries {
 		decision, err := f.dns.queryDecisionLocked(query)
 		require.NoError(t, err)
@@ -291,9 +298,7 @@ func (f *domainEditFixture) live(t *testing.T, queries []string, now time.Time) 
 	}
 	for addr, entry := range f.sink.manager.entries {
 		entry.owners.eachObserved(func(edge dnsOwnershipKey, deadline, observed time.Time) {
-			if deadline.IsZero() || deadline.After(now) {
-				state.owned = append(state.owned, fmt.Sprint(addr, edge, deadline.UnixNano(), observed.UnixNano()))
-			}
+			state.owned = append(state.owned, fmt.Sprint(addr, edge, deadline.UnixNano(), observed.UnixNano()))
 		})
 	}
 	sort.Strings(state.owned)
@@ -302,8 +307,8 @@ func (f *domainEditFixture) live(t *testing.T, queries []string, now time.Time) 
 
 // TestDomainEditMatchesFullReconciliation replays random histories on two
 // attachments. One uses the public edits; the other rewrites and reconciles
-// the full config each time. Errors, decisions, owners, config snapshots, and
-// exact-map contents must agree throughout.
+// the full config each time. After every step, the two must agree on the error,
+// the config, and everything snapshot captures.
 func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 	raw := []string{".", "com", "example.com", "a.example.com", "b.a.example.com", "c.b.a.example.com", "ample.com",
 		`x\.example.com`, "test", "a.test", "b.test", "net", "z.net", "y.z.net", "a", "org"}
@@ -341,14 +346,12 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 				var action string
 				var errs [2]error
 				switch roll := rng.Intn(100); {
-				case roll < 50:
+				case roll < 48:
 					edit := domainEdit{domainDecision(rng.Intn(3)), spellings[rng.Intn(len(spellings))], rng.Intn(2) == 0}
 					action = edit.String()
 					if rng.Intn(8) == 0 {
-						// Expire first so both sides need the same exact-map removals.
 						action += " with a failing exact map"
 						for _, f := range both {
-							require.NoError(t, f.sink.Expire(clock.Now()))
 							f.filter.dnsRemoveErr = errors.New("injected remove failure")
 						}
 					}
@@ -363,7 +366,7 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 					default:
 						reconciled++
 					}
-				case roll < 87:
+				case roll < 80:
 					query, ttl := queries[rng.Intn(len(queries))], time.Duration(1+rng.Intn(180))*time.Second
 					var answer []string
 					for _, i := range rng.Perm(len(ips))[:1+rng.Intn(3)] {
@@ -374,8 +377,14 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 						errs[i] = f.admit(query, ttl, answer...)
 					}
 				case roll < 94:
-					clock.Advance(time.Duration(rng.Intn(60)) * time.Second)
+					clock.Advance(time.Duration(rng.Intn(25)) * time.Second)
 					action = "advance"
+					if rng.Intn(2) == 0 {
+						action = "advance and expire"
+						for i, f := range both {
+							errs[i] = f.sink.Expire(clock.Now())
+						}
+					}
 				case roll < 98:
 					cfg := &apiv1.DnsConfig{Mode: modes[rng.Intn(len(modes))], AllowDomains: domains(), DenyDomains: domains(),
 						MaxTrackedDomains: uint32(6 + rng.Intn(12)), MaxIpsPerPolicyDomain: uint32(3 + rng.Intn(8))}
@@ -391,19 +400,11 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 					}
 				}
 				require.Equal(t, fmt.Sprint(errs[1]), fmt.Sprint(errs[0]), "step %d: %s", step, action)
-				gotState, gotConfig := got.live(t, queries, clock.Now())
-				wantState, wantConfig := want.live(t, queries, clock.Now())
+				gotState, gotConfig := got.snapshot(t, queries)
+				wantState, wantConfig := want.snapshot(t, queries)
 				require.Equal(t, wantState, gotState, "step %d: %s", step, action)
 				require.True(t, proto.Equal(wantConfig, gotConfig), "step %d: %s: config %v, want %v", step, action, gotConfig, wantConfig)
-				if step%5 == 0 {
-					for _, f := range both {
-						require.NoError(t, f.sink.Expire(clock.Now()))
-						assertDNSOwnershipIndexes(t, f.sink.manager)
-					}
-					gotExact, _ := got.filter.dnsSnapshot()
-					wantExact, _ := want.filter.dnsSnapshot()
-					require.ElementsMatch(t, wantExact, gotExact, "step %d: %s", step, action)
-				}
+				assertDNSOwnershipIndexes(t, got.sink.manager)
 			}
 		})
 	}

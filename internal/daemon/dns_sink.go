@@ -24,7 +24,7 @@ type DNSFilterSink interface {
 	BeginAdmission() (func(), error)
 	AdmitCanonicalResponse(dnsCanonicalAdmissionRequest) error
 	ReconcilePolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error
-	EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool, scope dnsEditScope) bool
+	EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool
 	PreflightPolicy(dnsAdmissionLimits, dnsChurnLimits, map[string]struct{}, dnsOwnershipResolver, bool) error
 	Expire(time.Time) error
 	SeedPinned() error
@@ -130,8 +130,8 @@ func (s *dnsFilterSink) ReconcilePolicy(limits dnsAdmissionLimits, churn dnsChur
 	return s.manager.reconcileWithChurn(limits, churn, policyDomains, resolve, authoritative)
 }
 
-func (s *dnsFilterSink) EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool, scope dnsEditScope) bool {
-	return s.manager.editPolicyDomain(limits, churn, domain, configured, scope)
+func (s *dnsFilterSink) EditPolicyDomain(limits dnsAdmissionLimits, churn dnsChurnLimits, domain string, configured bool) bool {
+	return s.manager.editPolicyDomain(limits, churn, domain, configured)
 }
 
 func isDNSCapacityError(err error) bool {
