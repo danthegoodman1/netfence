@@ -240,6 +240,9 @@ successfully answered policy-allowed queries (including NXDOMAIN),
 `dns_queries_blocked` counts policy `REFUSED` responses, and
 `dns_queries_errors` counts resolver, proxy, filter-admission, response-write,
 and other error paths. A processed query increments exactly one bucket.
+Each attachment logs its first five failures of a kind in 30 seconds, then one
+line with the count of the rest; to log every failure, set `log_level: debug`
+or `NETFENCE_LOG_LEVEL=debug` and restart the daemon.
 
 Every address-bearing response in a filtering DNS mode is admitted to the
 attachment's exact IPv4/IPv6 HASH tier as one transaction before any A/AAAA
