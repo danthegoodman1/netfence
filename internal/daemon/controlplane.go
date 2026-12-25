@@ -1338,6 +1338,15 @@ func validateFullDesiredModes(mode apiv1.PolicyMode, dns *apiv1.DnsConfig) error
 type parsedCIDR struct {
 	cidr *net.IPNet
 	ttl  time.Duration
+	// canonical is filter.CIDRString(cidr) when parsing already computed it.
+	canonical string
+}
+
+func (d parsedCIDR) key() string {
+	if d.canonical != "" {
+		return d.canonical
+	}
+	return filter.CIDRString(d.cidr)
 }
 
 // parseIncrementalCIDREntry is shared by control-plane and local unary
@@ -1398,7 +1407,7 @@ func (s *Server) parseDesiredCIDRs(id, list string, entries []*apiv1.CIDREntry) 
 		if err != nil {
 			return nil, fmt.Errorf("invalid TTL for %s CIDR %q: %w", list, entry.Cidr, err)
 		}
-		parsed = append(parsed, parsedCIDR{cidr: cidr, ttl: ttl})
+		parsed = append(parsed, parsedCIDR{cidr: cidr, ttl: ttl, canonical: canonical})
 	}
 	return parsed, nil
 }

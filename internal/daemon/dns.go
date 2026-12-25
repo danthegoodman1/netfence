@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,6 +81,9 @@ type DNSServer struct {
 	churnLimits    dnsChurnLimits
 	churnCeiling   dnsChurnLimits
 
+	inFlightMu sync.Mutex                     // leaf lock; acquired after mu
+	inFlight   map[*dnsInFlightQuery]struct{} // queries renewInFlightLocked may renew
+
 	serverMu        sync.Mutex
 	udp             *dns.Server
 	tcp             *dns.Server
@@ -133,6 +137,7 @@ func NewDNSServer(attachmentID, listenAddr, upstream string, logger zerolog.Logg
 		deniedDomains:   make(map[string]bool),
 		upstreams:       upstreams,
 		generation:      1,
+		inFlight:        make(map[*dnsInFlightQuery]struct{}),
 		limits:          ceilings,
 		limitCeilings:   ceilings,
 		churnLimits:     churnCeiling,
@@ -591,6 +596,7 @@ func (s *DNSServer) applyPreparedRules(prepared *preparedDNSRules) error {
 			return errors.Join(err, s.sink.FailClosedIfAmbiguous(err))
 		}
 	}
+	domainRulesOnly := s.changesOnlyDomainRulesLocked(prepared)
 	s.mode = prepared.mode
 	s.allowedDomains = cloneDomainRules(prepared.allowedDomains)
 	s.deniedDomains = cloneDomainRules(prepared.deniedDomains)
@@ -598,6 +604,9 @@ func (s *DNSServer) applyPreparedRules(prepared *preparedDNSRules) error {
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
 	s.generation++
+	if domainRulesOnly {
+		s.renewInFlightLocked()
+	}
 	s.logger.Debug().Str("mode", prepared.mode.String()).Uint64("generation", s.generation).Msg("DNS rules replaced")
 	return nil
 }
@@ -682,6 +691,7 @@ func (s *DNSServer) mutateDomain(edit *domainEdit, mut func(*apiv1.DnsConfig) er
 			return errors.Join(err, s.sink.FailClosedIfAmbiguous(err))
 		}
 	}
+	domainRulesOnly := s.changesOnlyDomainRulesLocked(prepared)
 	s.mode = prepared.mode
 	s.allowedDomains = prepared.allowedDomains
 	s.deniedDomains = prepared.deniedDomains
@@ -689,7 +699,31 @@ func (s *DNSServer) mutateDomain(edit *domainEdit, mut func(*apiv1.DnsConfig) er
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
 	s.generation++
+	if domainRulesOnly {
+		s.renewInFlightLocked()
+	}
 	return nil
+}
+
+func (s *DNSServer) changesOnlyDomainRulesLocked(prepared *preparedDNSRules) bool {
+	return prepared.mode == s.mode && slices.Equal(prepared.upstreams, s.upstreams) &&
+		prepared.limits == s.limits && prepared.churn == s.churnLimits
+}
+
+// renewInFlightLocked runs after an edit of the domain rules alone has advanced
+// the generation, which rejects every in-flight answer. It renews each query
+// that was current until this edit and keeps its decision and owner. A query it
+// passes over stays rejected: denying a domain drops its admitted addresses, so
+// allowing it again must not revive an answer requested before the denial.
+func (s *DNSServer) renewInFlightLocked() {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	for query := range s.inFlight {
+		decision, err := s.queryDecisionLocked(query.domain)
+		if query.generation == s.generation-1 && err == nil && decision == query.decision {
+			query.generation = s.generation
+		}
+	}
 }
 
 func (s *DNSServer) SetMode(mode apiv1.DnsMode) error {
@@ -811,8 +845,14 @@ func (s *DNSServer) Stats() (allowed, blocked, queryErrors uint64) {
 	return s.queriesAllowed.Load(), s.queriesBlocked.Load(), s.queriesErrors.Load()
 }
 
+type dnsInFlightQuery struct {
+	domain     string
+	decision   dnsPolicyDecision
+	generation uint64 // guarded by DNSServer.mu
+}
+
 type dnsQuerySnapshot struct {
-	generation  uint64
+	inFlight    *dnsInFlightQuery
 	mode        apiv1.DnsMode
 	queryDomain string
 	owner       dnsPolicyOwner
@@ -880,6 +920,25 @@ func (s *DNSServer) queryDecisionLocked(domain string) (dnsPolicyDecision, error
 	return decision, nil
 }
 
+// trackInFlight lets edits of the domain rules renew query until finishInFlight.
+// Only a name the local rules allow can be renewed, so any edit rejects blocked
+// names and every query in DISABLED or PROXY mode. An edit that lands between
+// the snapshot and this call also rejects the query.
+func (s *DNSServer) trackInFlight(query *dnsInFlightQuery) {
+	if !query.decision.shouldAdmit {
+		return
+	}
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	s.inFlight[query] = struct{}{}
+}
+
+func (s *DNSServer) finishInFlight(query *dnsInFlightQuery) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	delete(s.inFlight, query)
+}
+
 func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error) {
 	normalized, err := validateAndNormalizeDomain(domain)
 	if err != nil {
@@ -892,7 +951,7 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		return dnsQuerySnapshot{}, false, err
 	}
 	snapshot := dnsQuerySnapshot{
-		generation:  s.generation,
+		inFlight:    &dnsInFlightQuery{domain: normalized, decision: decision, generation: s.generation},
 		mode:        decision.mode,
 		queryDomain: normalized,
 		owner:       decision.owner,
@@ -935,6 +994,8 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
+	s.trackInFlight(snapshot.inFlight)
+	defer s.finishInFlight(snapshot.inFlight)
 
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		if snapshot.proxyFunc == nil {
@@ -1017,7 +1078,7 @@ func (s *DNSServer) writeIfCurrent(w dns.ResponseWriter, req, resp *dns.Msg, sna
 }
 
 func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
-	if s.generation != snapshot.generation || s.mode != snapshot.mode {
+	if s.generation != snapshot.inFlight.generation || s.mode != snapshot.mode {
 		return false
 	}
 	decision, err := s.queryDecisionLocked(snapshot.queryDomain)

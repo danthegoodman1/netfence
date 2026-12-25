@@ -192,8 +192,10 @@ static __always_inline int filter_ipv4_address(const __u8 *addr, __u8 mode)
     struct ipv4_lpm_key key = {.prefixlen = 32};
     __builtin_memcpy(key.addr, addr, sizeof(key.addr));
     if (mode == 1) {
-        if (bpf_map_lookup_elem(&allowed_ipv4, &key) ||
-            bpf_map_lookup_elem(&dns_allowed_ipv4, addr)) {
+        // Either tier allows. The constant-time hash lookup spares
+        // DNS-resolved destinations the longer trie walk.
+        if (bpf_map_lookup_elem(&dns_allowed_ipv4, addr) ||
+            bpf_map_lookup_elem(&allowed_ipv4, &key)) {
             increment_stat(0);
             return 1;
         }
@@ -227,8 +229,8 @@ static __always_inline int filter_ipv6_address(const __u8 *addr, __u8 mode)
     struct ipv6_lpm_key key = {.prefixlen = 128};
     __builtin_memcpy(key.addr, addr, sizeof(key.addr));
     if (mode == 1) {
-        if (bpf_map_lookup_elem(&allowed_ipv6, &key) ||
-            bpf_map_lookup_elem(&dns_allowed_ipv6, addr)) {
+        if (bpf_map_lookup_elem(&dns_allowed_ipv6, addr) ||
+            bpf_map_lookup_elem(&allowed_ipv6, &key)) {
             increment_stat(0);
             return 1;
         }
