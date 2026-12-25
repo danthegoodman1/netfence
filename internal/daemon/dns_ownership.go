@@ -605,7 +605,9 @@ type dnsOwnershipManager struct {
 	reclaimPlans        uint64
 	reclaimOff          bool          // an audit found the index wrong
 	evictIdleAfter      time.Duration // zero disables idle eviction
-	idleFilled          time.Time     // when idle eviction last filled a queue
+	dnsUse              dnsUseRecorder
+	idleFilled          time.Time // when idle eviction last filled a queue
+	idleRest            time.Time // idle eviction plans nothing before then
 	workScale           uint32
 	workMaxItems        uint64
 	lastClock           time.Time

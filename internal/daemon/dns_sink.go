@@ -63,13 +63,20 @@ func (s *Server) newDNSFilterSink(id string, f filter.Filter) (*dnsFilterSink, e
 	if err != nil {
 		return nil, err
 	}
-	manager.evictIdleAfter = s.dnsEvictIdleAfter
+	logger := s.logger.With().Str("id", id).Logger()
+	if s.dnsEvictIdleAfter != 0 {
+		if use, ok := f.(dnsUseRecorder); ok && use.RecordsDNSUse() {
+			manager.evictIdleAfter, manager.dnsUse = s.dnsEvictIdleAfter, use
+		} else {
+			logger.Warn().Msg("dns.evict_idle_after is off for this attachment, because its filter does not record which addresses are in use; detach and attach it again")
+		}
+	}
 	return &dnsFilterSink{
 		server:  s,
 		id:      id,
 		filter:  f,
 		manager: manager,
-		logger:  s.logger.With().Str("id", id).Logger(),
+		logger:  logger,
 	}, nil
 }
 

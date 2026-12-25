@@ -9,7 +9,7 @@ import (
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
-func createFilter(pinDir, target string, attachType apiv1.AttachmentType, mode apiv1.PolicyMode, direction apiv1.TcDirection, maxRuleEntries, maxDNSRuleEntries uint32) (filter.Filter, error) {
+func createFilter(pinDir, target string, attachType apiv1.AttachmentType, mode apiv1.PolicyMode, direction apiv1.TcDirection, maxRuleEntries, maxDNSRuleEntries uint32, recordDNSUse bool) (filter.Filter, error) {
 	filterMode := apiModeToFilterMode(mode)
 
 	// Default carve-out posture (localhost + IPv6 ND allowed, IPv4
@@ -18,7 +18,7 @@ func createFilter(pinDir, target string, attachType apiv1.AttachmentType, mode a
 	// follow-up; allowlisting 169.254.169.254/32 is the override for
 	// workloads that need the metadata service.
 	carveouts := filter.DefaultCarveouts()
-	opts := filter.Options{MaxRuleEntries: maxRuleEntries, MaxDNSRuleEntries: maxDNSRuleEntries, PinDir: pinDir}
+	opts := filter.Options{MaxRuleEntries: maxRuleEntries, MaxDNSRuleEntries: maxDNSRuleEntries, RecordDNSUse: recordDNSUse, PinDir: pinDir}
 
 	switch attachType {
 	case apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP:

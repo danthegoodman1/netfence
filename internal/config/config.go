@@ -81,8 +81,10 @@ type DNSConfig struct {
 	ChurnWindow time.Duration `mapstructure:"churn_window"`
 	// EvictIdleAfter lets new hosts replace old ones after the slow-planning work
 	// allowance is spent, until the churn budget runs out too. Only hosts which
-	// nobody has resolved for this long give way, and an address may leave the
-	// filter before its TTL ends. Zero, the default, returns SERVFAIL instead.
+	// nobody has resolved and the workload has not used for this long give way,
+	// and an address may leave the filter before its TTL ends. It applies to
+	// attachments created while it is set. Zero, the default, returns SERVFAIL
+	// instead.
 	EvictIdleAfter time.Duration `mapstructure:"evict_idle_after"`
 }
 

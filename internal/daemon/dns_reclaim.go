@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -142,8 +143,8 @@ type dnsReclaimIndex struct {
 	// configures. It fills with domains.
 	queries map[string]map[dnsQueryEdge]struct{}
 	domains *dnsReclaimQueue[string]
-	aged    *dnsReclaimQueue[string] // the same queries by age alone
 	owners  map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
+	aged    dnsIdleQueues
 }
 
 func newDNSReclaimIndex(m *dnsOwnershipManager) *dnsReclaimIndex {
@@ -231,17 +232,13 @@ func (idx *dnsReclaimIndex) inserted(addr netip.Addr, first, key dnsOwnershipKey
 		idx.file(addr, key)
 		for _, query := range []string{first.query, key.query} {
 			if idx.queries[query] != nil {
-				idx.touchQuery(query)
+				idx.domains.touch(query)
 			}
 		}
+		idx.aged.inserted(idx.queries, key)
 	}
 	idx.owners[first.owner].touch(addr)
 	idx.owners[key.owner].touch(addr)
-}
-
-func (idx *dnsReclaimIndex) touchQuery(query string) {
-	idx.domains.touch(query)
-	idx.aged.touch(query)
 }
 
 // released follows a removed edge. owned reports whether another query still
@@ -252,12 +249,12 @@ func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned
 	}
 	if edges := idx.queries[key.query]; edges != nil {
 		if delete(edges, dnsQueryEdge{addr, key.owner}); len(edges) != 0 {
-			idx.touchQuery(key.query)
+			idx.domains.touch(key.query)
 		} else {
 			delete(idx.queries, key.query)
 			idx.domains.remove(key.query)
-			idx.aged.remove(key.query)
 		}
+		idx.aged.released(edges, key.query)
 	}
 	if owned {
 		idx.owners[key.owner].touch(addr)
@@ -272,13 +269,8 @@ func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned
 // while the clock stands still, when a lower address can tie its newest
 // observation.
 func (idx *dnsReclaimIndex) refreshed(query string, observed time.Time) {
-	if idx == nil {
-		return
-	}
-	for _, q := range []*dnsReclaimQueue[string]{idx.domains, idx.aged} {
-		if q != nil && q.byKey[query] != nil && !q.byKey[query].rank.stamp.Before(observed) {
-			q.touch(query)
-		}
+	if idx != nil && idx.queries[query] != nil && !idx.domains.byKey[query].rank.stamp.Before(observed) {
+		idx.domains.touch(query)
 	}
 }
 
@@ -295,7 +287,7 @@ type dnsReclaimPlan struct {
 	now      time.Time
 	edge     dnsOwnershipKey
 	incoming map[netip.Addr]time.Time
-	victim   string // the query which loses every edge
+	victims  []string // the queries which lose every edge
 
 	keys                     [2]uint64 // per family
 	edges, domains, ownerIPs uint64
@@ -423,7 +415,7 @@ func (p *dnsReclaimPlan) evictQuery(query string) {
 	if _, configured := p.m.policyDomains[query]; configured {
 		return
 	}
-	p.victim = query
+	p.victims = append(p.victims, query)
 	for edge := range p.idx.queries[query] {
 		key := dnsOwnershipKey{query: query, owner: edge.owner}
 		if deadline, _ := p.m.entries[edge.addr].owners.get(key); !dnsDeadlineExpired(deadline, p.now) {
@@ -530,7 +522,7 @@ func (p *dnsReclaimPlan) drop(addr netip.Addr, key dnsOwnershipKey) bool {
 		}
 	}
 	if p.idx.queries[key.query] != nil {
-		p.idx.touchQuery(key.query)
+		p.idx.domains.touch(key.query)
 	}
 	p.idx.owners[key.owner].touch(addr)
 	p.addrLeft[addr]--
@@ -548,9 +540,9 @@ func (p *dnsReclaimPlan) evict(addr netip.Addr, key dnsOwnershipKey) {
 	}
 }
 
-// keeps reports whether an edge outlives the expiry and the victim so far.
+// keeps reports whether an edge outlives the expiry and the victims so far.
 func (p *dnsReclaimPlan) keeps(key dnsOwnershipKey, deadline time.Time) bool {
-	return !dnsDeadlineExpired(deadline, p.now) && (p.victim == "" || key.query != p.victim)
+	return !dnsDeadlineExpired(deadline, p.now) && !slices.Contains(p.victims, key.query)
 }
 
 // rankQuery ranks a query by its newest edge. This avoids partially destroying

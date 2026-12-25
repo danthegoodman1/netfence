@@ -177,7 +177,8 @@ dns:
   max_churn_units: 8192
   churn_window: 1m
   # Once the planning allowance is spent, let new hosts replace hosts which
-  # nobody has resolved for this long. Zero, the default, returns SERVFAIL.
+  # had neither a lookup nor traffic for this long. Zero, the default, returns
+  # SERVFAIL. It applies to attachments created while it is set.
   evict_idle_after: 0s
 ```
 
@@ -316,19 +317,36 @@ limit never rescales or forgets active work history.
 
 `dns.evict_idle_after` keeps new hosts resolving after that allowance is spent.
 An admission which meets the tracked-domain or per-policy-domain limit may then
-evict the addresses which nobody has resolved for the longest time, if that time
-is at least the setting. An attachment at its tracked-domain limit admits about
-`max_tracked_domains` new hosts per `evict_idle_after`: 1,024 a minute when the
-setting is `1m`. These evictions spend churn units as usual and read only the
-index, which they may rebuild eight times per churn window. An evicted address
-closes even before its TTL ends. A client may hold a connection, or reuse a
-cached answer, without resolving its host again, so choose a time longer than
-your clients do either. A client which caches an answer for its full TTL loses
-the address before then. For example, resolve 100 services once, with three
-addresses and a one-hour TTL each, then crawl 20 new two-address hosts a second:
-`1m` closes all 100 within two minutes, and the default closes none in ten. A
-setting at or above your hosts' TTLs gains nothing. The default, zero, turns this
-off.
+evict idle hosts, the longest idle first. A host is idle when, for at least the
+setting, nobody has looked it up and the workload has used none of its addresses.
+An attachment at its tracked-domain limit admits about `max_tracked_domains` new
+hosts per `evict_idle_after` while its old ones are idle: 1,024 a minute when the
+setting is `1m`. While they are all in use, only the planning allowance makes
+room, and it ignores traffic. Idle evictions spend churn units as usual and read
+only the index, which they may rebuild eight times per churn window. The default,
+zero, turns them off.
+
+The attachment type decides what counts as use:
+
+- TC: every packet which the workload sends to the address, including
+  acknowledgements and keepalives. An open connection which sends nothing for the
+  whole time can lose its address, so choose a time longer than your clients'
+  keepalive interval.
+- Cgroup: every connect and every send from an unconnected UDP socket. A connected
+  socket keeps working after an eviction. Its host needs a new lookup before the
+  next connect.
+
+An evicted address closes even before its TTL ends, so a client which reuses a
+cached answer after a silence longer than the setting has to look the host up
+again. An address which another host keeps allowed for at least as long does not
+count as use, because it stays open. Netfence records uses in allowlist mode, the
+only mode which checks DNS addresses. A restart or a change to that mode starts
+the idle time of every address again.
+
+Netfence chooses the recording program when it creates an attachment. An
+attachment created while the setting was zero keeps its program and never evicts
+idle hosts. The daemon logs a warning when it restores one with the setting on;
+detach and attach it again to apply the setting.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`
@@ -633,6 +651,12 @@ or claim they provide resolver isolation. The listener IP, assigned port, and
 reserved port range are immutable for an attachment; changing them likewise
 requires controlled recreation. Compatible schema-2 restart verifies and reuses
 the guard without rewriting it.
+
+Schema 3 marks an attachment created with `dns.evict_idle_after` set. Its two
+DNS exact maps hold the time of each address's last use. The daemon adopts both
+schemas whatever the setting is now. A daemon which supports only schema 2
+preserves schema-3 pins, which keep enforcing, and stops at startup. Detach those
+attachments before you downgrade to one.
 
 Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative

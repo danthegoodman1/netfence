@@ -538,7 +538,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		pinRoot:              pinRoot,
 		detachOnStop:         cfg.Filter.DetachOnStop,
 		newFilter: func(pinDir, target string, attachType apiv1.AttachmentType, mode apiv1.PolicyMode, direction apiv1.TcDirection, maxRules uint32) (filter.Filter, error) {
-			return createFilter(pinDir, target, attachType, mode, direction, maxRules, maxDNSRuleEntries)
+			return createFilter(pinDir, target, attachType, mode, direction, maxRules, maxDNSRuleEntries, cfg.DNS.EvictIdleAfter != 0)
 		},
 		loadPinnedFilter: func(pinDir, target string, attachType apiv1.AttachmentType, direction apiv1.TcDirection) (filter.Filter, error) {
 			return loadPinnedFilterWithOptions(pinDir, target, attachType, direction, maxDNSRuleEntries)

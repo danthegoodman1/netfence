@@ -4,12 +4,10 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand"
 	"net"
 	"net/netip"
 	"reflect"
-	"slices"
 	"testing"
 	"time"
 
@@ -385,9 +383,20 @@ func checkDNSReclaimIndex(m *dnsOwnershipManager) error {
 	}
 	if idx.domains != nil {
 		errs = append(errs, checkDNSReclaimQueue("domains", idx.domains, fresh.domainQueue(graph(dnsPolicyOwner{}))))
-		if idx.aged != nil {
-			aged := newDNSReclaimQueue(slices.Collect(maps.Keys(fresh.queries)), graph(dnsPolicyOwner{}).rankAge)
-			errs = append(errs, checkDNSReclaimQueue("aged", idx.aged, aged))
+		var active map[string]time.Time
+		if len(idx.aged) != 0 {
+			active = latestDNSActivity(m)
+		}
+		for owner, queue := range idx.aged {
+			var queries []string
+			for query, edges := range fresh.queries {
+				if dnsEdgesOf(edges, owner) {
+					queries = append(queries, query)
+				}
+			}
+			errs = append(errs, checkDNSReclaimQueue("idle "+owner.domain, queue, newDNSReclaimQueue(queries, func(query string) (dnsReclaimRank, bool) {
+				return dnsReclaimRank{stamp: active[query], query: query}, true
+			})))
 		}
 		if !reflect.DeepEqual(idx.queries, fresh.queries) {
 			errs = append(errs, fmt.Errorf("query edges: got %v, want %v", idx.queries, fresh.queries))
