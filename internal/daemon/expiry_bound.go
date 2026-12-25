@@ -34,11 +34,14 @@ func (b *expiryBound) observe(now time.Time) {
 }
 
 // scan starts a full scan, which must visit every deadline. The registry stays
-// due until the caller stores the scan's bound. The random part of the limit
-// spreads the scans of many attachments over many ticks.
+// due until the caller stores the scan's bound. The first bound falls at a random
+// point within limit, so registries filled together rescan on different ticks.
 func (b *expiryBound) scan(now time.Time, limit time.Duration) expiryScan {
 	b.next = time.Time{}
-	return expiryScan{now: now, seen: b.seen, next: now.Add(limit/2 + rand.N(limit/2+1))}
+	if b.seen.IsZero() {
+		limit = rand.N(limit)
+	}
+	return expiryScan{now: now, seen: b.seen, next: now.Add(limit)}
 }
 
 type expiryScan struct {
@@ -47,13 +50,11 @@ type expiryScan struct {
 	late      int       // expired deadlines that an earlier tick skipped
 }
 
-// expired reports whether deadline is due. A zero deadline is permanent.
+// expired reports whether deadline is due. A zero deadline is permanent. Callers
+// test deadline.Before(s.next) first, because that call inlines and rules out most
+// deadlines.
 func (s *expiryScan) expired(deadline time.Time) bool {
-	return deadline.Before(s.next) && s.expiredBeforeNext(deadline)
-}
-
-func (s *expiryScan) expiredBeforeNext(deadline time.Time) bool {
-	if deadline.IsZero() {
+	if deadline.IsZero() || !deadline.Before(s.next) {
 		return false
 	}
 	if deadline.After(s.now) {

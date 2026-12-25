@@ -290,6 +290,8 @@ func TestIdleJanitorTicksVisitNoEntriesUntilRescan(t *testing.T) {
 		return len(allowed) + len(denied) + n - len(exact)
 	}
 	server.sweepExpiredTTLs(clock.Now())
+	clock.Advance(expiryRescanInterval) // the first bound falls at random before this
+	server.sweepExpiredTTLs(clock.Now())
 	require.Zero(t, visits())
 
 	for key, entry := range state.ttls.entries {
@@ -302,34 +304,38 @@ func TestIdleJanitorTicksVisitNoEntriesUntilRescan(t *testing.T) {
 		entry.owners.inlineDeadline = clock.Now()
 		manager.entries[addr] = entry
 	}
-	for elapsed := time.Second; elapsed < expiryRescanInterval/2; elapsed += time.Second {
+	for elapsed := time.Second; elapsed < expiryRescanInterval; elapsed += time.Second {
 		clock.Advance(time.Second)
 		server.sweepExpiredTTLs(clock.Now())
 	}
 	assert.Zero(t, visits(), "ticks before the bound must visit no entries")
 	assert.Empty(t, logs.String())
 
-	clock.Advance(expiryRescanInterval/2 + time.Second)
+	clock.Advance(time.Second)
 	server.sweepExpiredTTLs(clock.Now())
 	assert.Equal(t, 3*n, visits(), "the rescan must visit every entry")
 	assert.Equal(t, 2*n, strings.Count(logs.String(), "CIDR outlived its TTL"))
 	assert.Contains(t, logs.String(), `"edges":64,"message":"DNS allows outlived their TTL`)
 }
 
-// Attachments created together must not all rescan on the same tick.
+// Attachments filled together must not all rescan on the same tick, in the first
+// round of rescans or in later ones.
 func TestExpiryRescansSpreadOverTicks(t *testing.T) {
 	now := time.Unix(1700000000, 0)
-	perSecond := make(map[time.Duration]int)
-	for i := 0; i < 1000; i++ {
-		var bound expiryBound
-		scan := bound.scan(now, expiryRescanInterval)
-		wait := scan.bound().next.Sub(now)
-		require.GreaterOrEqual(t, wait, expiryRescanInterval/2)
-		require.LessOrEqual(t, wait, expiryRescanInterval)
-		perSecond[wait.Truncate(time.Second)]++
-	}
-	for second, n := range perSecond {
-		assert.Less(t, n, 200, "rescans after %s", second)
+	bounds := make([]expiryBound, 1000)
+	for tick := 0; tick < 200; tick++ {
+		scans := 0
+		for i := range bounds {
+			if bounds[i].due(now) {
+				scan := bounds[i].scan(now, expiryRescanInterval)
+				bounds[i] = scan.bound()
+				scans++
+			}
+		}
+		if tick > 0 {
+			assert.Less(t, scans, 100, "tick %d", tick)
+		}
+		now = now.Add(time.Second)
 	}
 }
 

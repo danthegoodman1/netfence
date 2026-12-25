@@ -1885,32 +1885,27 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 
 // expire leaves the graph and every reverse index untouched until the
 // exact-map batch succeeds. A scan visits every edge but retains only addresses
-// with an expired one. Permanent and provisional owners survive.
+// with an expired one. Permanent and provisional owners survive. A scan that
+// returns early leaves the graph due.
 //
 // The scan limit is at most minTTL. Every edge admitted after a scan lives for
 // at least minTTL, so it expires no earlier than the next scan and admissions
 // leave the bound alone.
-func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
+func (m *dnsOwnershipManager) expire(now time.Time) error {
 	m.lateEdges = 0
 	if !m.expiry.due(now) {
 		return nil
 	}
 	scan := m.expiry.scan(now, min(expiryRescanInterval, m.minTTL))
-	defer func() {
-		m.lateEdges = scan.late
-		if err == nil { // a failed batch stays due
-			m.expiry = scan.bound()
-		}
-	}()
 	var changed []netip.Addr
 	var remove []net.IP
 	for addr, entry := range m.entries {
 		expired := 0
-		if scan.expired(entry.owners.inlineDeadline) {
+		if d := entry.owners.inlineDeadline; d.Before(scan.next) && scan.expired(d) {
 			expired++
 		}
 		for _, state := range entry.owners.overflow {
-			if scan.expired(state.deadline) {
+			if state.deadline.Before(scan.next) && scan.expired(state.deadline) {
 				expired++
 			}
 		}
@@ -1922,7 +1917,9 @@ func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
 			remove = append(remove, net.IP(addr.AsSlice()))
 		}
 	}
+	m.lateEdges = scan.late
 	if len(changed) == 0 {
+		m.expiry = scan.bound()
 		return nil
 	}
 	if len(remove) != 0 {
@@ -1969,6 +1966,7 @@ func (m *dnsOwnershipManager) expire(now time.Time) (err error) {
 		}
 	}
 	m.publishStats()
+	m.expiry = scan.bound()
 	return nil
 }
 

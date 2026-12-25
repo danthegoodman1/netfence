@@ -638,7 +638,7 @@ func (r *ttlRegistry) hasExpiredRemovableAllow(now time.Time) bool {
 	scan := r.mu.expiry.scan(now, expiryRescanInterval)
 	work := false
 	for key, entry := range r.entries {
-		if entry.cp == cpNone && !entry.system || entry.cp == cpFinite && scan.expired(entry.deadline) {
+		if entry.cp == cpNone && !entry.system || entry.cp == cpFinite && entry.deadline.Before(scan.next) && scan.expired(entry.deadline) {
 			if key.list == listAllow && !entry.system && entry.registryPresent {
 				return true
 			}
@@ -688,7 +688,7 @@ func (r *ttlRegistry) expire(f filter.Filter, now time.Time) []sweptEntry {
 	var swept []sweptEntry
 	for key, entry := range r.entries {
 		changed, late := false, false
-		if entry.cp == cpFinite && scan.expired(entry.deadline) {
+		if entry.cp == cpFinite && entry.deadline.Before(scan.next) && scan.expired(entry.deadline) {
 			late = !entry.deadline.After(scan.seen)
 			entry.cp, entry.deadline = cpNone, time.Time{}
 			changed = true
