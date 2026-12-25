@@ -217,10 +217,13 @@ func (c *ControlPlaneClient) setState(state apiv1.ConnectionState) {
 func (c *ControlPlaneClient) Run(ctx context.Context) {
 	// Reconnect pacing: jittered exponential backoff from the floor up to
 	// reconnectBackoffMax, so a flapping or overloaded control plane is not
-	// hammered on a fixed cadence. The schedule resets to the floor only
-	// after a connection stayed CONNECTED for cpConnectionHealthyAge — an
-	// instantly-dying connection keeps escalating instead of thrashing.
+	// hammered on a fixed cadence. A connection that stayed CONNECTED for
+	// cpConnectionHealthyAge earns one early dial and resets the schedule to
+	// the floor — an instantly-dying connection keeps escalating instead of
+	// thrashing. Only a daemon whose DNS fails while disconnected takes the
+	// early dial; every other daemon follows the schedule alone.
 	backoff := newReconnectBackoff(reconnectBackoffFloor, c.reconnectBackoffMax, nil)
+	var dialBy time.Time
 	for {
 		if c.admissionStopped.Load() {
 			return
@@ -229,12 +232,15 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			connectedAt := c.connect(ctx)
+			connectedAt := c.connect(ctx, dialBy)
 			if c.admissionStopped.Load() {
 				return
 			}
-			backoff.noteOutcome(connectedAt, time.Now())
-			delay := backoff.next()
+			now := time.Now()
+			backoff.noteOutcome(connectedAt, now)
+			backoff.early = backoff.early && c.server.hasProxyAttachment()
+			var delay time.Duration
+			delay, dialBy = backoff.next(now)
 			c.logger.Debug().Dur("delay", delay).Msg("waiting before control plane reconnect")
 			select {
 			case <-ctx.Done():
@@ -248,8 +254,10 @@ func (c *ControlPlaneClient) Run(ctx context.Context) {
 // connect dials the control plane, runs the stream until it dies, and
 // returns when it became CONNECTED (the zero time if it never did) so Run
 // can distinguish a healthy-then-lost connection from one that failed
-// outright when deciding whether to reset the reconnect backoff.
-func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time) {
+// outright when deciding whether to reset the reconnect backoff. A non-zero
+// dialBy abandons an attempt that has no connection by then; a connection made
+// in time keeps running.
+func (c *ControlPlaneClient) connect(ctx context.Context, dialBy time.Time) (connectedAt time.Time) {
 	if c.admissionStopped.Load() {
 		return time.Time{}
 	}
@@ -306,7 +314,16 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	c.mu.Unlock()
 	defer cancel()
 
+	// Connect blocks until the transport is ready, so canceling its context
+	// abandons a peer that accepts TCP and stays silent.
+	var dialTimer *time.Timer
+	if !dialBy.IsZero() {
+		dialTimer = time.AfterFunc(time.Until(dialBy), cancel)
+	}
 	stream, err := client.Connect(streamCtx)
+	if dialTimer != nil && !dialTimer.Stop() && err == nil {
+		err = context.DeadlineExceeded // the timer already canceled this stream
+	}
 	if err != nil {
 		c.logger.Error().Err(err).Msg("failed to connect stream")
 		c.setState(apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED)

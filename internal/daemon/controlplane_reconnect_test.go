@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,7 +139,7 @@ func startConnect(c *ControlPlaneClient, ctx context.Context) chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.connect(ctx)
+		c.connect(ctx, time.Time{})
 	}()
 	return done
 }
@@ -721,4 +722,177 @@ func TestRestoreBlockedSendDoesNotStartTimeout(t *testing.T) {
 	waitDone(t, done, "stream did not stop")
 	require.Empty(t, c.snapshotPendingSubscriptions())
 	require.Len(t, s.restoreCandidates(), 2)
+}
+
+// silentListener completes the TCP handshake and then says nothing on every
+// connection that arrives while silent is set, like a load balancer whose
+// backend is gone.
+type silentListener struct {
+	net.Listener
+	silent atomic.Bool
+	held   []net.Conn
+}
+
+func (l *silentListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil || !l.silent.Load() {
+			return conn, err
+		}
+		l.held = append(l.held, conn)
+	}
+}
+
+func startSilentControlPlane(t *testing.T, cp *testControlPlane) (*silentListener, string) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	silent := &silentListener{Listener: lis}
+	srv := grpc.NewServer()
+	apiv1.RegisterControlPlaneServer(srv, cp)
+	go func() { _ = srv.Serve(silent) }()
+	t.Cleanup(func() {
+		srv.Stop() // joins Accept, the only writer of held
+		for _, conn := range silent.held {
+			_ = conn.Close()
+		}
+	})
+	return silent, lis.Addr().String()
+}
+
+func TestConnectDialDeadline(t *testing.T) {
+	const limit = 200 * time.Millisecond
+
+	t.Run("abandons a silent peer", func(t *testing.T) {
+		server, _, _, _, _ := newTestServerWithAttachment(t)
+		silent, addr := startSilentControlPlane(t, &testControlPlane{})
+		silent.silent.Store(true)
+		c := newReconnectTestClient(t, addr, server, time.Second)
+
+		start := time.Now()
+		require.Zero(t, c.connect(context.Background(), start.Add(limit)))
+		require.InDelta(t, limit, time.Since(start), float64(limit))
+		require.Equal(t, apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED, c.State())
+	})
+
+	t.Run("keeps a stream that connected in time", func(t *testing.T) {
+		server, _, _, _, _ := newTestServerWithAttachment(t)
+		cp := &testControlPlane{}
+		c := newReconnectTestClient(t, startTestControlPlane(t, cp), server, time.Second)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.connect(ctx, time.Now().Add(limit))
+		}()
+		require.Never(t, func() bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}, 2*limit, 10*time.Millisecond, "the dial deadline ended an established stream")
+		require.Equal(t, 1, cp.connCount())
+		cancel()
+		waitDone(t, done, "connect did not stop")
+	})
+}
+
+func TestHasProxyAttachment(t *testing.T) {
+	server, _, id, _, _ := newTestServerWithAttachment(t)
+	for _, mode := range []apiv1.DnsMode{
+		apiv1.DnsMode_DNS_MODE_DISABLED,
+		apiv1.DnsMode_DNS_MODE_PROXY,
+		apiv1.DnsMode_DNS_MODE_ALLOWLIST,
+		apiv1.DnsMode_DNS_MODE_PROXY,
+		apiv1.DnsMode_DNS_MODE_DENYLIST,
+	} {
+		require.NoError(t, server.SetDnsMode(id, mode))
+		require.Equal(t, mode == apiv1.DnsMode_DNS_MODE_PROXY, server.hasProxyAttachment(), mode)
+	}
+
+	require.NoError(t, server.SetDnsMode(id, apiv1.DnsMode_DNS_MODE_PROXY))
+	server.mu.Lock()
+	server.attachments[id].mutationsClosed = true
+	server.mu.Unlock()
+	require.False(t, server.hasProxyAttachment(), "a closed attachment serves no DNS")
+}
+
+// TestControlPlaneEarlyDial closes healthy streams and checks when each daemon
+// returns: within the early window, or on the schedule's first dial.
+func TestControlPlaneEarlyDial(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for cpConnectionHealthyAge")
+	}
+	t.Parallel()
+	const (
+		allowlist = apiv1.DnsMode_DNS_MODE_ALLOWLIST
+		proxy     = apiv1.DnsMode_DNS_MODE_PROXY
+	)
+	tests := []struct {
+		name       string
+		mode       apiv1.DnsMode // while the stream ages
+		modeAtDrop apiv1.DnsMode // set just before the close
+		silent     time.Duration // the address accepts and says nothing this long after the close
+		early      bool
+	}{
+		{name: "proxy attachment", mode: proxy, modeAtDrop: proxy, early: true},
+		{name: "no proxy attachment", mode: allowlist, modeAtDrop: allowlist},
+		{name: "enters proxy just before the close", mode: allowlist, modeAtDrop: proxy, early: true},
+		{name: "leaves proxy just before the close", mode: proxy, modeAtDrop: allowlist},
+		{name: "address silent past the early window", mode: proxy, modeAtDrop: proxy, silent: 500 * time.Millisecond},
+	}
+
+	type daemon struct {
+		server *Server
+		id     string
+		cp     *testControlPlane
+		silent *silentListener
+	}
+	daemons := make([]daemon, len(tests))
+	for i, tt := range tests {
+		server, _, id, _, _ := newTestServerWithAttachment(t)
+		require.NoError(t, server.SetDnsMode(id, tt.mode))
+		cp := &testControlPlane{}
+		silent, addr := startSilentControlPlane(t, cp)
+		daemons[i] = daemon{server, id, cp, silent}
+
+		c := newReconnectTestClient(t, addr, server, time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(ctx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			waitDone(t, done, "Run did not stop")
+		})
+		require.Eventually(t, func() bool { return c.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED },
+			5*time.Second, 10*time.Millisecond)
+	}
+	time.Sleep(cpConnectionHealthyAge + 100*time.Millisecond)
+
+	// The schedule's first dial starts no sooner than this after the close.
+	scheduled := time.Duration(float64(reconnectBackoffFloor) * (1 - backoffJitterFraction))
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := daemons[i]
+			require.NoError(t, d.server.SetDnsMode(d.id, tt.modeAtDrop))
+			if tt.silent != 0 {
+				d.silent.silent.Store(true)
+				time.AfterFunc(tt.silent, func() { d.silent.silent.Store(false) })
+			}
+			start := time.Now()
+			d.cp.conn(0).killConn()
+			require.Eventually(t, func() bool { return d.cp.connCount() == 2 }, 5*time.Second, time.Millisecond)
+			if tt.early {
+				require.Less(t, time.Since(start), scheduled)
+			} else {
+				require.GreaterOrEqual(t, time.Since(start), scheduled)
+			}
+		})
+	}
 }
