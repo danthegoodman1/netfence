@@ -118,7 +118,8 @@ var lpmBatchLookup = (*ebpf.Map).BatchLookup
 
 // readLPMKeys lists every key of an LPM map. Batch lookups need Linux 5.13 for
 // LPM tries. On any batch error it discards the partial listing and walks the
-// map one key at a time, so a caller always gets a complete listing or an error.
+// map one key at a time. The listing is complete only if nothing writes the map
+// meanwhile; the kernel's walk can skip live keys while the trie changes.
 func readLPMKeys[K, T any](m *ebpf.Map, convert func(K) T) ([]T, error) {
 	if out, err := batchLPMKeys(m, convert); err == nil {
 		return out, nil
