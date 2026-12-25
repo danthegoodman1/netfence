@@ -1116,7 +1116,7 @@ func (s *Server) provePinnedStateSafeForStaleCleanup(pinDir string) error {
 	if err != nil {
 		return fmt.Errorf("inspecting pin dir %s before stale cleanup: %w", pinDir, err)
 	}
-	if state != filter.PinnedSchemaCurrent {
+	if state != filter.PinnedSchemaCurrent && state != filter.PinnedSchemaDetached {
 		return fmt.Errorf("pin dir %s is uncommitted; possible live enforcement requires inspection", pinDir)
 	}
 	return nil
@@ -1188,7 +1188,16 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 					}
 					return nil, false, lerr
 				}
-				if !errors.Is(lerr, filter.ErrPinnedStateInvalid) &&
+				// The loader refuses links that have no target. If the kernel has
+				// detached every link, the target was deleted and a new object has
+				// its name, so the old pins can go like those of any replaced target.
+				detached := false
+				if errors.Is(lerr, filter.ErrPinnedSchemaIncompatible) {
+					state, inspectErr := s.inspectPinSchema(pinDir)
+					detached = inspectErr == nil && state == filter.PinnedSchemaDetached
+				}
+				if !detached &&
+					!errors.Is(lerr, filter.ErrPinnedStateInvalid) &&
 					!errors.Is(lerr, filter.ErrPinnedTargetMismatch) {
 					// EACCES, EIO, ENOMEM, and every other untyped error leave the
 					// exact pins in place. They may still be the live enforcing state.

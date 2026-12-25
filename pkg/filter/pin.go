@@ -45,12 +45,21 @@ func InspectPinnedSchema(pinDir string) (PinnedSchemaState, error) {
 	return inspectPinnedSchema(pinDir, false)
 }
 
-// InspectStalePins additionally vetoes deletion of an owned TCX link.
-// A link with a nonzero ifindex still names a device, even after a rename
-// or namespace move. Missing metadata remains an error in both modes.
+// InspectStalePins also decides whether the pins of a missing target may be
+// deleted. It vetoes a TCX link with a nonzero ifindex, which still names a
+// device, even after a rename or namespace move. It reports
+// PinnedSchemaDetached when every link has lost its target.
 func InspectStalePins(pinDir string) (PinnedSchemaState, error) {
-	return inspectPinnedSchema(pinDir, true)
+	state, err := inspectPinnedSchema(pinDir, true)
+	if errors.Is(err, errPinnedLinksMixed) {
+		// rmdir returns before the kernel detaches the links. It then detaches
+		// all of them under one lock, so a second pass cannot fall in between.
+		state, err = inspectPinnedSchema(pinDir, true)
+	}
+	return state, err
 }
+
+var errPinnedLinksMixed = errors.New("committed cgroup links identify mixed targets")
 
 func inspectPinnedSchema(pinDir string, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	marker, present, err := loadOptionalPinnedMap(pinDir, pinSchemaVersion)
@@ -173,7 +182,7 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanu
 			return PinnedSchemaUncommitted, fmt.Errorf("reading inspected TCX link info: %w", err)
 		}
 		tcx := info.TCX()
-		if tcx == nil || tcx.Ifindex == 0 || (uint32(tcx.AttachType) != uint32(ebpf.AttachTCXIngress) && uint32(tcx.AttachType) != uint32(ebpf.AttachTCXEgress)) {
+		if tcx == nil || (tcx.Ifindex == 0 && !staleCleanup) || (uint32(tcx.AttachType) != uint32(ebpf.AttachTCXIngress) && uint32(tcx.AttachType) != uint32(ebpf.AttachTCXEgress)) {
 			return PinnedSchemaUncommitted, fmt.Errorf("%w: committed TCX link has invalid type/attach metadata", ErrPinnedSchemaIncompatible)
 		}
 		if err := verifyPinnedLinkUsesMaps(l, map[string]*ebpf.Map{
@@ -184,12 +193,15 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanu
 		}); err != nil {
 			return PinnedSchemaUncommitted, err
 		}
+		if tcx.Ifindex == 0 {
+			return PinnedSchemaDetached, nil
+		}
 		if staleCleanup {
 			return PinnedSchemaCurrent, fmt.Errorf("pinned TCX link %d still targets ifindex %d (hook %d); restore the original interface name before restarting", info.ID, tcx.Ifindex, tcx.AttachType)
 		}
 	} else {
 		var coherentCgroupID uint64
-		for _, item := range []struct {
+		for i, item := range []struct {
 			name   string
 			attach ebpf.AttachType
 			ipv6   bool
@@ -205,13 +217,13 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanu
 				return PinnedSchemaUncommitted, fmt.Errorf("reading inspected cgroup link %s info: %w", item.name, err)
 			}
 			cg := info.Cgroup()
-			if cg == nil || cg.CgroupId == 0 || uint32(cg.AttachType) != uint32(item.attach) {
+			if cg == nil || (cg.CgroupId == 0 && !staleCleanup) || uint32(cg.AttachType) != uint32(item.attach) {
 				return PinnedSchemaUncommitted, fmt.Errorf("%w: committed cgroup link %s has wrong attach metadata", ErrPinnedSchemaIncompatible, item.name)
 			}
-			if coherentCgroupID == 0 {
+			if i == 0 {
 				coherentCgroupID = cg.CgroupId
 			} else if cg.CgroupId != coherentCgroupID {
-				return PinnedSchemaUncommitted, fmt.Errorf("%w: committed cgroup links identify mixed targets (%d and %d)", ErrPinnedSchemaIncompatible, coherentCgroupID, cg.CgroupId)
+				return PinnedSchemaUncommitted, fmt.Errorf("%w: %w (%d and %d)", ErrPinnedSchemaIncompatible, errPinnedLinksMixed, coherentCgroupID, cg.CgroupId)
 			}
 			expected := map[string]*ebpf.Map{pinPolicyMode: maps[pinPolicyMode], pinStats: maps[pinStats], pinResolverEndpoint: maps[pinResolverEndpoint]}
 			if item.ipv6 {
@@ -222,6 +234,9 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanu
 			if err := verifyPinnedLinkUsesMaps(l, expected); err != nil {
 				return PinnedSchemaUncommitted, fmt.Errorf("verifying inspected cgroup link %s maps: %w", item.name, err)
 			}
+		}
+		if coherentCgroupID == 0 {
+			return PinnedSchemaDetached, nil
 		}
 	}
 	return PinnedSchemaCurrent, nil
