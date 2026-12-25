@@ -15,7 +15,7 @@ const (
 
 	// Once useless resends to an upstream outnumber useful ones by dnsFreeResends,
 	// the next one waits for dnsResendPause. Every further one doubles the pause, up
-	// to 64 times.
+	// to 64 times. The count stops there.
 	dnsFreeResends         = 4
 	dnsResendPause         = time.Second
 	dnsResendPauseDoubling = 6
@@ -89,7 +89,8 @@ func answersQuestion(resp, req *dns.Msg) bool {
 // all, and soon gets one datagram per query apart from a rare resend that checks
 // whether it has recovered. Quick answers to first copies count for nothing, and a
 // useful resend makes up for only one useless one: an overloaded upstream may still
-// answer cached names quickly.
+// answer cached names quickly. The count has a ceiling, so a few useful resends
+// make up for any number of names that never answered.
 //
 // All attachments share one limit, because they may share an upstream. The zero
 // value is ready to use.
@@ -111,9 +112,9 @@ func (l *dnsResendLimit) allow(upstream string) bool {
 	if now.Before(useless.next) {
 		return false
 	}
-	useless.count++
+	useless.count = min(useless.count+1, dnsFreeResends+dnsResendPauseDoubling)
 	if pauses := useless.count - dnsFreeResends; pauses >= 0 {
-		useless.next = now.Add(dnsResendPause << min(pauses, dnsResendPauseDoubling))
+		useless.next = now.Add(dnsResendPause << pauses)
 	}
 	if len(l.byUpstream) >= dnsResendMaxUpstreams {
 		clear(l.byUpstream)
