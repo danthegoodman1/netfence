@@ -120,7 +120,8 @@ func (d *dnsDecisions) find(key dnsDecisionKey, generation uint64) (DnsProxyDeci
 }
 
 // keep holds the control plane's answer to question for the lifetime it grants.
-// An answer with override addresses is held no longer than its own TTL.
+// An answer with override addresses is held no longer than its own TTL. When
+// questions for one key overlap, the answer to the newest question stays.
 func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
 	if decision.LifetimeSeconds == 0 {
 		return
@@ -157,6 +158,9 @@ func (d *dnsDecisions) keep(question dnsQuestion, decision DnsProxyDecision) {
 		return
 	}
 	if old := d.held[held.key]; old != nil {
+		if old.asked.After(held.asked) {
+			return
+		}
 		d.removeLocked(old)
 	}
 	if d.held == nil {

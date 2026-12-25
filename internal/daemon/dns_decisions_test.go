@@ -452,6 +452,43 @@ func TestDNSDecisionsAreReleasedOnDetach(t *testing.T) {
 	assert.Zero(t, server.heldDNSDecisionBytes())
 }
 
+// The newest question decides, whichever answer arrives last, and the byte
+// budget counts one decision.
+func TestDNSDecisionKeepsNewestAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		title      string
+		apart      time.Duration // between the two questions
+		newerFirst bool          // whether the newer question is answered first
+	}{
+		{"in order", time.Second, false},
+		{"older answer last", time.Second, true},
+		{"asked at once", 0, false},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			server, clock, a := newProxyFixture(t)
+			d, key := a.dns.decisions, dnsDecisionKey{name: "api.example.com", qtype: dns.TypeA}
+			_, older, _ := d.find(key, 1)
+			clock.Advance(tt.apart)
+			_, newer, _ := d.find(key, 1)
+			if tt.newerFirst {
+				d.keep(newer, DnsProxyDecision{LifetimeSeconds: 300})
+			}
+			d.keep(older, overrideDecision(300, 300, "198.51.100.1"))
+			if !tt.newerFirst {
+				d.keep(newer, DnsProxyDecision{LifetimeSeconds: 300})
+			}
+
+			decision, _, reused := d.find(key, 1)
+			require.True(t, reused)
+			assert.False(t, decision.Allow)
+			assert.Equal(t, 1, d.recent.Len())
+			assert.Equal(t, 1, server.dnsDecisions.recent.Len())
+			assert.Equal(t, d.held[key].size, d.bytes)
+			assert.Equal(t, d.bytes, server.heldDNSDecisionBytes())
+		})
+	}
+}
+
 // decidingControlPlane is a real gRPC control plane that also answers QueryDns.
 type decidingControlPlane struct {
 	testControlPlane
