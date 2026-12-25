@@ -18,7 +18,7 @@ import (
 // time until the last lookup of the burst ends.
 func BenchmarkDNSLookupBurst(b *testing.B) {
 	upstream := startDelayedTestUpstream(b, 20*time.Millisecond)
-	for _, lookups := range []int{64, 65, 100, 400} {
+	for _, lookups := range []int{64, 65, 100, 200, 400} {
 		b.Run(fmt.Sprintf("lookups_%d", lookups), func(b *testing.B) {
 			server := NewDNSServer("burst", "127.0.0.1:0", upstream, zerolog.Nop(), nil, nil)
 			startBenchmarkDNSServer(b, server)

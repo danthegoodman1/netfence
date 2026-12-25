@@ -1,10 +1,17 @@
 package daemon
 
-import "github.com/danthegoodman1/netfence/internal/config"
+import (
+	"net"
+
+	"github.com/danthegoodman1/netfence/internal/config"
+	"golang.org/x/sys/unix"
+)
 
 const (
-	defaultMaxWaitingQueries       = 1024
-	defaultMaxGlobalWaitingQueries = 8192
+	// The default room and the active slots absorb 256 lookups of A and AAAA.
+	// Their receive buffer fits a net.core.rmem_max of 208 KiB.
+	defaultMaxWaitingQueries       = 384
+	defaultMaxGlobalWaitingQueries = 2048
 
 	// Linux doubles the requested buffer and charges about 960 bytes for a small
 	// query, so 400 bytes per query hold five sixths of a burst. The reader
@@ -27,6 +34,26 @@ type dnsResources struct {
 // active slots and the waiting room.
 func (r dnsResources) receiveBufferBytes() int {
 	return min(dnsReceiveBytesPerQuery*(cap(r.queries)+cap(r.waiting)), maxDNSReceiveBufferBytes)
+}
+
+// growDNSReceiveBuffer raises a smaller socket receive buffer to size bytes, or
+// to net.core.rmem_max if that is lower.
+func growDNSReceiveBuffer(conn *net.UDPConn, size int) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var current int
+	if controlErr := raw.Control(func(fd uintptr) {
+		current, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+	}); controlErr != nil {
+		return controlErr
+	}
+	// Linux stores and reports double the requested size.
+	if err == nil && current >= 2*size {
+		return nil
+	}
+	return conn.SetReadBuffer(size)
 }
 
 func defaultPositive(value, fallback int) int {

@@ -3,7 +3,6 @@
 package daemon
 
 import (
-	"errors"
 	"net"
 	"syscall"
 	"testing"
@@ -18,15 +17,6 @@ import (
 // Queries arrive before the reader starts, so the socket alone must hold them.
 func TestDNSReceiveBufferHoldsBurst(t *testing.T) {
 	s := NewDNSServer("buffer", "127.0.0.1:0", startTestUpstream(t), zerolog.Nop(), nil, nil)
-	probe, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
-	require.NoError(t, err)
-	err = unix.SetsockoptInt(probe, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, s.resources.receiveBufferBytes())
-	require.NoError(t, unix.Close(probe))
-	if errors.Is(err, unix.EPERM) {
-		t.Skip("exceeding net.core.rmem_max needs CAP_NET_ADMIN")
-	}
-	require.NoError(t, err)
-
 	require.Eventually(t, func() bool { return s.Bind() == nil }, 5*time.Second, time.Millisecond)
 	t.Cleanup(func() { s.Stop() })
 	conn, err := net.Dial("udp", s.udpConn.LocalAddr().String())
@@ -47,16 +37,34 @@ func TestDNSReceiveBufferHoldsBurst(t *testing.T) {
 	require.Zero(t, s.queriesErrors.Load())
 }
 
+func dnsReceiveBufferSize(t *testing.T, conn net.PacketConn) (bytes int) {
+	raw, err := conn.(syscall.Conn).SyscallConn()
+	require.NoError(t, err)
+	require.NoError(t, raw.Control(func(fd uintptr) {
+		bytes, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+	}))
+	require.NoError(t, err)
+	return bytes
+}
+
+func TestDNSDefaultReceiveBufferFitsCommonLimit(t *testing.T) {
+	const commonMax = 212992 // net.core.rmem_max on kernels that keep the traditional default
+	s := NewDNSServer("limit", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil, nil)
+	require.LessOrEqual(t, s.resources.receiveBufferBytes(), commonMax)
+}
+
+func TestDNSReceiveBufferOnlyGrows(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer conn.Close()
+	udp := conn.(*net.UDPConn)
+	require.NoError(t, growDNSReceiveBuffer(udp, 200<<10))
+	require.Equal(t, 400<<10, dnsReceiveBufferSize(t, conn))
+	require.NoError(t, growDNSReceiveBuffer(udp, 100<<10))
+	require.Equal(t, 400<<10, dnsReceiveBufferSize(t, conn))
+}
+
 func TestDNSDisabledWaitingKeepsDefaultReceiveBuffer(t *testing.T) {
-	size := func(conn net.PacketConn) (bytes int) {
-		raw, err := conn.(syscall.Conn).SyscallConn()
-		require.NoError(t, err)
-		require.NoError(t, raw.Control(func(fd uintptr) {
-			bytes, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
-		}))
-		require.NoError(t, err)
-		return bytes
-	}
 	plain, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer plain.Close()
@@ -65,5 +73,5 @@ func TestDNSDisabledWaitingKeepsDefaultReceiveBuffer(t *testing.T) {
 	s.resources.waiting = nil
 	require.Eventually(t, func() bool { return s.Bind() == nil }, 5*time.Second, time.Millisecond)
 	t.Cleanup(func() { s.Stop() })
-	require.Equal(t, size(plain), size(s.udpConn))
+	require.Equal(t, dnsReceiveBufferSize(t, plain), dnsReceiveBufferSize(t, s.udpConn))
 }

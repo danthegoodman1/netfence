@@ -218,8 +218,8 @@ func TestDNSWaitingAnswersBursts(t *testing.T) {
 		rtt         time.Duration
 		burst, want int
 	}{
-		{20 * time.Millisecond, 1152, 1152},
-		{100 * time.Millisecond, 700, 640},
+		{20 * time.Millisecond, 512, 512},
+		{100 * time.Millisecond, 700, 512},
 		{200 * time.Millisecond, 800, 384},
 		{600 * time.Millisecond, 800, 128},
 	} {
