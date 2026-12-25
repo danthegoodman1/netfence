@@ -885,7 +885,7 @@ func benchmarkDNSLookup(b *testing.B, addr string, cold bool, reset func(), ff *
 	}
 }
 
-func startBenchmarkDNSServer(b *testing.B, server *DNSServer) {
+func startBenchmarkDNSServer(b testing.TB, server *DNSServer) {
 	b.Helper()
 	if err := server.Start(); err != nil {
 		b.Fatal(err)
