@@ -3,6 +3,7 @@ package daemon
 import (
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -213,6 +214,46 @@ func TestDNSDecisionAfterSilence(t *testing.T) {
 			require.EqualValues(t, map[bool]int64{false: 1, true: 2}[revoked], cp.asked.Load())
 		})
 	}
+}
+
+// A client that stalls on a reused answer holds up neither a revocation nor the
+// probe answers behind it.
+func TestDNSDecisionStalledClient(t *testing.T) {
+	const name = "api.example.com"
+	server, clock, a := newProxyFixture(t)
+	cp := &decidingControlPlane{response: &apiv1.DnsQueryResponse{
+		Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 600, DecisionTtlSeconds: 300,
+	}}
+	_, connect := connectDecidingControlPlane(t, server, a, cp)
+	connect()
+	a.query(name, dns.TypeA)
+	take, answered := make(chan struct{}), make(chan struct{})
+	stalled := &blockingDNSWriter{entered: make(chan struct{}), release: take}
+	go func() {
+		defer close(answered)
+		a.dns.handleDNS(stalled, dnsQuery(name, dns.TypeA))
+	}()
+	<-stalled.entered
+	require.EqualValues(t, 1, cp.asked.Load())
+
+	cp.conn(0).send(&apiv1.ControlCommand{Id: a.id, CommandId: "revoke", Command: &apiv1.ControlCommand_SetDnsMode{
+		SetDnsMode: &apiv1.SetDnsMode{Mode: apiv1.DnsMode_DNS_MODE_PROXY},
+	}})
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(cp.conn(0).snapshot(), func(event *apiv1.DaemonEvent) bool {
+			return event.GetCommandResult().GetSuccess()
+		})
+	}, 5*time.Second, time.Millisecond)
+	a.query(name, dns.TypeA)
+	require.EqualValues(t, 2, cp.asked.Load())
+	clock.Advance(time.Second)
+	waitConfirmed(t, server)
+
+	close(take)
+	<-answered
+	require.Equal(t, dns.RcodeSuccess, stalled.msg.Rcode)
+	a.query(name, dns.TypeA)
+	require.EqualValues(t, 2, cp.asked.Load())
 }
 
 // One probe at a time is in flight, and an answer proves contact only from when
