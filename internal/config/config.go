@@ -45,6 +45,11 @@ type DNSConfig struct {
 	// from churning the rule maps. Zero (or unset) falls back to the default
 	// of 60s — it does NOT disable the floor.
 	MinFilterTTL time.Duration `mapstructure:"min_filter_ttl"`
+	// MaxCachedAnswers bounds the upstream answers each attachment keeps for
+	// reuse within their record TTL. The cache also stays within 512 bytes of
+	// heap per configured answer. Zero uses the safe default (512); -1 disables the
+	// cache, so every query goes upstream.
+	MaxCachedAnswers int `mapstructure:"max_cached_answers"`
 	// MaxIPsPerFamily is the default and hard ceiling for one attachment's
 	// logical DNS-derived IPv4 and IPv6 working sets. Zero derives the ceiling
 	// from filter.max_dns_rule_entries (4096 when that setting is also zero).
@@ -178,6 +183,7 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("socket", "/var/run/netfence.sock")
 	v.SetDefault("socket_group", "")
 	v.SetDefault("dns.min_filter_ttl", 60*time.Second)
+	v.SetDefault("dns.max_cached_answers", 512)
 	v.SetDefault("dns.max_churn_units", 8192)
 	v.SetDefault("dns.churn_window", time.Minute)
 	v.SetDefault("filter.max_rule_entries", 4096)
@@ -254,6 +260,9 @@ func (c *Config) Validate() error {
 		if value < 0 || int64(value) > math.MaxUint32 {
 			return fmt.Errorf("%s must be between 0 (default) and %d", name, uint32(math.MaxUint32))
 		}
+	}
+	if c.DNS.MaxCachedAnswers < -1 || int64(c.DNS.MaxCachedAnswers) > math.MaxUint32 {
+		return fmt.Errorf("dns.max_cached_answers must be -1 (disabled) or between 0 (default) and %d", uint32(math.MaxUint32))
 	}
 	// 0 means "use the compiled-in default" (4096); anything else must fit
 	// the kernel's u32 max_entries without truncation.

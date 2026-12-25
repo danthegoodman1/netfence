@@ -814,8 +814,11 @@ func benchmarkDNSProxyQuery(b *testing.B, cold bool) {
 	benchmarkDNSLookup(b, server.listenAddr, cold, reset, ff)
 }
 
+// benchmarkDNSAllowlistQuery disables the answer cache so that every query
+// covers the upstream exchange.
 func benchmarkDNSAllowlistQuery(b *testing.B, cold bool) {
 	server, ff, reset := benchmarkRegistrySink(b)
+	server.answers = nil
 	if err := server.ReplaceRules(apiv1.DnsMode_DNS_MODE_ALLOWLIST,
 		[]*apiv1.DomainEntry{{Domain: "example.com"}}, nil, []string{startTestUpstream(b)}); err != nil {
 		b.Fatal(err)

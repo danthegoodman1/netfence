@@ -114,6 +114,27 @@ func TestDNSChurnDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestDNSCachedAnswersDefaultAndValidation(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.MaxCachedAnswers != 512 {
+		t.Fatalf("dns.max_cached_answers default = %d, want 512", cfg.DNS.MaxCachedAnswers)
+	}
+	for value, valid := range map[int]bool{-2: false, -1: true, 0: true, 4096: true} {
+		cfg := validBase()
+		cfg.DNS.MaxCachedAnswers = value
+		err := cfg.Validate()
+		if valid && err != nil {
+			t.Fatalf("dns.max_cached_answers %d should validate: %v", value, err)
+		}
+		if !valid && (err == nil || !strings.Contains(err.Error(), "dns.max_cached_answers")) {
+			t.Fatalf("dns.max_cached_answers %d should name its knob, got %v", value, err)
+		}
+	}
+}
+
 // validBase returns a Config that passes every non-control-plane Validate
 // check, so control-plane cases only exercise the invariant under test.
 func validBase() *Config {

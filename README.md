@@ -101,7 +101,9 @@ any tail of the prior handler after the client received its packet) and thus
 measures the current client Exchange. `raw-total-ns/op` reports both together.
 The reset preserves configured policy domains and backing storage, and the
 benchmark asserts one physical exact-map add per query. Warm rows prime
-ownership once and assert one physical add across the run.
+ownership once and assert one physical add across the run. Both allowlist rows
+turn the answer cache off, so every query includes the upstream exchange;
+`BenchmarkDNSRepeatedLookups` measures cached lookups.
 
 The internal ownership microbenchmarks below are scalability diagnostics, not
 end-to-end DNS query-path acceptance rows. The cached helper is retained only
@@ -219,6 +221,58 @@ drops a UDP query or closes a TCP connection. The existing `dns_queries_errors`
 counter also includes these rejections (including TCP accept rejection before a
 query exists). Shutdown cancels active queries and releases connection slots.
 Client socket writes retain their separate five-second bound.
+
+Each attachment caches the upstream answers it admits, so a repeated lookup
+skips the upstream round trip:
+
+```yaml
+dns:
+  max_cached_answers: 512            # per attachment; -1 disables the cache
+```
+
+Zero/unset selects the default. A cache also stays within 512 bytes of heap per
+configured answer and evicts the least recently used answer first. At the
+default, a cache holds at most 256 KiB, or 250 MiB across 1,000 attachments. The
+cache decides only whether a query goes upstream. Every cached answer is checked
+against current policy and admitted to the exact tier before the reply, so an
+address that has left the exact tier is admitted again. If admission fails, the
+reply is `SERVFAIL`, the answer leaves the cache, and the next lookup goes
+upstream.
+
+A policy change drops the cached answers for every name it blocks, so a name that
+is allowed again is looked up again. A new mode or upstream list empties the
+cache. Each policy change checks every cached answer: about 30 microseconds for
+512 typical names, or about 1 millisecond if every name has the most labels DNS
+allows. The cost grows with the cache size.
+
+A cached answer keeps the smallest TTL among its records, counts it down, and is
+served until it reaches zero, for at most one hour. Time that the host spends
+suspended counts. An expired answer keeps its memory until its next lookup,
+eviction, or removal by a policy change. Negative answers (NXDOMAIN and NODATA)
+need an SOA record and last for the smaller of its TTL and MINIMUM, up to five
+minutes. Answers with a zero TTL and all other response codes are never cached.
+A/AAAA records rotate on each hit so workloads keep spreading connections across
+a round-robin name.
+
+A name that changes address before its TTL expires keeps its old answer until
+then, and `dns.min_filter_ttl` applies to every admission. An address therefore
+stays open for up to its TTL plus `min_filter_ttl` after the upstream last
+returned it: just under 120 seconds for a 60-second TTL at the default floor,
+against 60 seconds with the cache disabled and an authoritative upstream. A
+caching recursive upstream sets the same bound without this cache, because it
+hands out the remaining TTL. Admission delay, one janitor interval, and time that
+the host spends suspended add to these figures.
+
+Some queries always go upstream: all queries in PROXY and disabled DNS modes, ANY
+and non-recursive queries, and queries that carry an EDNS option such as client
+subnet or a cookie (`dig` sends a cookie unless given `+nocookie`). Netfence
+sends upstream queries under its own random ID, so a workload cannot choose the
+ID that an off-path spoofer must guess.
+
+CPU, rather than upstream latency, limits how fast a workload can repeat cached
+lookups. A flood of them delays policy changes for that attachment and competes
+with other attachments for CPU. `max_cached_answers: -1` makes every resolved
+query wait for the upstream.
 
 In filtering modes, Netfence strips `ipv4hint` and `ipv6hint` parameters from
 HTTPS/SVCB answers, including their corresponding `mandatory` references,
