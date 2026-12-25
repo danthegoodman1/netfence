@@ -234,6 +234,7 @@ type modelQuery struct {
 func (r *modelRun) ask(name string, address string) modelQuery {
 	snapshot, _, err := r.resolver.snapshotQuery(name)
 	require.NoError(r.t, err)
+	r.resolver.trackInFlight(snapshot.inFlight)
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		snapshot.shouldAdmit = true // the control plane allows it with add_to_filter
 	}
@@ -321,7 +322,7 @@ func TestDNSInFlightAnswersMatchPolicyModel(t *testing.T) {
 			}
 		}
 		for _, query := range queries {
-			r.resolver.finishQuery(query.snapshot)
+			r.resolver.finishInFlight(query.snapshot.inFlight)
 		}
 		require.Empty(t, r.resolver.inFlight)
 	}

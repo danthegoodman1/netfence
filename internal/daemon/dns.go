@@ -857,14 +857,25 @@ func (s *DNSServer) queryDecisionLocked(domain string) (dnsPolicyDecision, error
 	return decision, nil
 }
 
-func (s *DNSServer) finishQuery(snapshot dnsQuerySnapshot) {
+// trackInFlight lets edits of the domain rules renew query until finishInFlight.
+// Only a name the local rules allow can be renewed, so any edit rejects blocked
+// names and every query in DISABLED or PROXY mode. An edit that lands between
+// the snapshot and this call also rejects the query.
+func (s *DNSServer) trackInFlight(query *dnsInFlightQuery) {
+	if !query.decision.shouldAdmit {
+		return
+	}
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
-	delete(s.inFlight, snapshot.inFlight)
+	s.inFlight[query] = struct{}{}
 }
 
-// snapshotQuery captures the policy that decides domain. The caller releases a
-// successful snapshot with finishQuery.
+func (s *DNSServer) finishInFlight(query *dnsInFlightQuery) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	delete(s.inFlight, query)
+}
+
 func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error) {
 	normalized, err := validateAndNormalizeDomain(domain)
 	if err != nil {
@@ -885,13 +896,6 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		shouldAdmit: decision.shouldAdmit,
 		proxyFunc:   s.proxyFunc,
 		blocked:     decision.blocked,
-	}
-	// Only a name the local rules allow can be renewed. Blocked names, DISABLED
-	// and PROXY mode stay out of the set, so any edit rejects their answers.
-	if decision.shouldAdmit {
-		s.inFlightMu.Lock()
-		s.inFlight[snapshot.inFlight] = struct{}{}
-		s.inFlightMu.Unlock()
 	}
 	return snapshot, decision.shouldResolve, nil
 }
@@ -927,7 +931,8 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		s.writeOutcome(w, req, servFailResponse(req), dnsOutcomeError)
 		return
 	}
-	defer s.finishQuery(snapshot)
+	s.trackInFlight(snapshot.inFlight)
+	defer s.finishInFlight(snapshot.inFlight)
 
 	if snapshot.mode == apiv1.DnsMode_DNS_MODE_PROXY {
 		if snapshot.proxyFunc == nil {

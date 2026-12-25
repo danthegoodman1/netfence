@@ -299,6 +299,22 @@ func TestDNSInFlightProxyDecisionRejectedByAnyEdit(t *testing.T) {
 	}
 }
 
+func TestDNSInFlightQueryTrackedAfterAnEditStaysRejected(t *testing.T) {
+	server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
+	require.NoError(t, server.ReplaceRules(allowlist, []*apiv1.DomainEntry{{Domain: "race.example"}}, nil))
+	snapshot, _, err := server.snapshotQuery("race.example")
+	require.NoError(t, err)
+	// These edits land before the query is tracked, so nothing checked them.
+	require.NoError(t, server.DenyDomain("race.example", false))
+	require.NoError(t, server.ReplaceRules(allowlist, []*apiv1.DomainEntry{{Domain: "race.example"}}, nil))
+	server.trackInFlight(snapshot.inFlight)
+	defer server.finishInFlight(snapshot.inFlight)
+	require.NoError(t, server.AllowDomain("new.example", false))
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+	assert.False(t, server.queryStillCurrentLocked(snapshot))
+}
+
 // epochSink fails the test when an answer fetched in one allow epoch is
 // admitted in another. The admission holds the policy read lease, so the epoch
 // is stable for the duration of the check.
