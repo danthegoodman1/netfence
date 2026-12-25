@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/danthegoodman1/netfence/pkg/filter"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
@@ -264,6 +265,24 @@ func TestDomainEditReconcilesDuringRestore(t *testing.T) {
 	require.Zero(t, f.sink.reconciles)
 }
 
+// An ambiguous exact-map write closes the attachment to every later edit,
+// including one that would change the rule maps alone.
+func TestDomainEditRefusedInQuarantine(t *testing.T) {
+	f := newDomainEditFixture(t, newFakeClock())
+	require.NoError(t, f.configure(&apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_ALLOWLIST,
+		AllowDomains: []*apiv1.DomainEntry{{Domain: "a.example"}}}))
+	require.NoError(t, f.server.AllowDomain(f.id, "b.example", false))
+	require.NoError(t, f.admit("a.example", time.Minute, "192.0.2.1"))
+	f.filter.dnsRemoveErr = errors.Join(errors.New("ambiguous exact remove"), filter.ErrDNSAllowRollback)
+	require.ErrorIs(t, f.server.RemoveDomain(f.id, "a.example"), filter.ErrDNSAllowRollback)
+	f.filter.dnsRemoveErr = nil
+	before, _ := f.snapshot(t, nil)
+	require.ErrorContains(t, f.server.RemoveDomain(f.id, "b.example"), "not accepting mutations")
+	after, config := f.snapshot(t, nil)
+	require.Equal(t, before, after)
+	require.Len(t, config.AllowDomains, 2)
+}
+
 // Edits in PROXY and DISABLED mode always reconcile.
 func TestDomainEditReconcilesOutsideRuleModes(t *testing.T) {
 	for _, mode := range []apiv1.DnsMode{apiv1.DnsMode_DNS_MODE_PROXY, apiv1.DnsMode_DNS_MODE_DISABLED} {
@@ -329,6 +348,7 @@ type domainEditState struct {
 	policy     map[string]struct{}
 	limits     dnsAdmissionLimits
 	churn      dnsChurnLimits
+	spent      [2]uint64 // churn and work units in the current window
 	stats      dnsOwnershipStats
 }
 
@@ -340,6 +360,7 @@ func (f *domainEditFixture) snapshot(t *testing.T, queries []string) (domainEdit
 	defer f.dns.mu.RUnlock()
 	state := domainEditState{generation: f.dns.generation, decisions: make(map[string]dnsPolicyDecision),
 		policy: f.sink.manager.policyDomains, limits: f.sink.manager.limits, churn: f.sink.manager.churnLimits, stats: f.sink.manager.stats()}
+	state.spent = [2]uint64{f.sink.manager.churnBudget.activeUnits, f.sink.manager.workBudget.activeUnits}
 	state.exact, _ = f.filter.dnsSnapshot()
 	sort.Strings(state.exact)
 	for _, query := range queries {
@@ -349,7 +370,7 @@ func (f *domainEditFixture) snapshot(t *testing.T, queries []string) (domainEdit
 	}
 	for addr, entry := range f.sink.manager.entries {
 		entry.owners.eachObserved(func(edge dnsOwnershipKey, deadline, observed time.Time) {
-			state.owned = append(state.owned, fmt.Sprint(addr, edge, deadline.UnixNano(), observed.UnixNano()))
+			state.owned = append(state.owned, fmt.Sprint(addr, edge, deadline.UnixNano(), observed.UnixNano(), entry.lastObserved.UnixNano()))
 		})
 	}
 	sort.Strings(state.owned)
@@ -372,6 +393,7 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 	spellings := append([]string{"Example.COM.", "a.example.com.", `\097.test`, "", "bad..name", "."}, raw...)
 	modes := []apiv1.DnsMode{apiv1.DnsMode_DNS_MODE_ALLOWLIST, apiv1.DnsMode_DNS_MODE_DENYLIST,
 		apiv1.DnsMode_DNS_MODE_ALLOWLIST, apiv1.DnsMode_DNS_MODE_DENYLIST, apiv1.DnsMode_DNS_MODE_PROXY, apiv1.DnsMode_DNS_MODE_DISABLED}
+	upstreams := [][]string{nil, {" 192.0.2.53:053"}, {"[2001:DB8::53]:53", "192.0.2.53:53", "192.0.2.53:53"}}
 	ips := []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5", "192.0.2.6", "2001:db8::1", "2001:db8::2", "2001:db8::3"}
 
 	var inPlace, reconciled, rejected int
@@ -385,6 +407,7 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 				for _, f := range both {
 					f.filter.dnsAllowed = []string{"198.51.100.1", "2001:db8::1"}
 					require.NoError(t, f.sink.SeedPinned())
+					f.dns.setModeForRestore(apiv1.DnsMode_DNS_MODE_ALLOWLIST)
 				}
 			}
 			domains := func() (entries []*apiv1.DomainEntry) {
@@ -428,7 +451,7 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 						errs[i] = f.admit(query, ttl, answer...)
 					}
 				case roll < 94:
-					clock.Advance(time.Duration(rng.Intn(25)) * time.Second)
+					clock.Advance(time.Duration(rng.Intn(27)-2) * time.Second)
 					action = "advance"
 					if rng.Intn(2) == 0 {
 						action = "advance and expire"
@@ -438,7 +461,8 @@ func TestDomainEditMatchesFullReconciliation(t *testing.T) {
 					}
 				case roll < 98:
 					cfg := &apiv1.DnsConfig{Mode: modes[rng.Intn(len(modes))], AllowDomains: domains(), DenyDomains: domains(),
-						MaxTrackedDomains: uint32(6 + rng.Intn(12)), MaxIpsPerPolicyDomain: uint32(3 + rng.Intn(8))}
+						MaxTrackedDomains: uint32(6 + rng.Intn(12)), MaxIpsPerPolicyDomain: uint32(3 + rng.Intn(8)),
+						MaxChurnUnits: uint32(rng.Intn(2)) << 30, UpstreamServers: upstreams[rng.Intn(len(upstreams))]}
 					action = fmt.Sprintf("configure(%v)", cfg)
 					for i, f := range both {
 						errs[i] = f.configure(cfg)
