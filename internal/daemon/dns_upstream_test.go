@@ -333,6 +333,7 @@ func TestDNSSharedLimitBoundsAllAttachments(t *testing.T) {
 	}
 	assert.Equal(t, dnsSharedResends, resendAll())
 	assert.Zero(t, resendAll())
+	assert.WithinDuration(t, time.Now().Add(dnsSharedResends*dnsSharedResendRefill), limit.fullAt, time.Second)
 	spent, full := attachments[0], attachments[dnsSharedResends]
 	assert.Len(t, spent.tokens, 3)
 	assert.Len(t, full.tokens, 4, "a denied resend keeps its attachment's token")
