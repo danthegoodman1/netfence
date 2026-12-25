@@ -371,3 +371,32 @@ func TestRegistryLockForgetsExpiryBound(t *testing.T) {
 	require.Len(t, reg.expire(ff, now.Add(time.Second)), 1)
 	assert.Empty(t, allowedRules(ff))
 }
+
+// A replacement graph may hold deadlines below the TTL floor.
+func TestDNSGraphReplacementForgetsExpiryBound(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	ff := &fakeFilter{}
+	m, err := newDNSOwnershipManager(ff, dnsAdmissionLimits{4096, 64, 4096, 64, 4096}, time.Minute, func() time.Time { return now })
+	require.NoError(t, err)
+	owner := dnsPolicyOwner{kind: dnsOwnerRule, domain: "a.example"}
+	require.NoError(t, m.admit(dnsAdmissionRequest{
+		queryDomain: "a.example", owner: owner,
+		records: []dnsAdmissionRecord{{ip: net.ParseIP("192.0.2.1"), ttl: time.Hour}},
+	}))
+	require.NoError(t, m.expire(now))
+	m.expiry.next = now.Add(expiryRescanInterval)
+
+	for addr, entry := range m.entries {
+		entry.owners.inlineDeadline = now.Add(time.Second)
+		m.entries[addr] = entry
+	}
+	require.NoError(t, m.reconcile(m.limits, map[string]struct{}{"a.example": {}},
+		func(string) (dnsPolicyOwner, bool) { return owner, true }, true))
+	require.Len(t, m.entries, 1)
+
+	now = now.Add(time.Second)
+	require.NoError(t, m.expire(now))
+	assert.Empty(t, m.entries)
+	open, _ := ff.dnsSnapshot()
+	assert.Empty(t, open)
+}

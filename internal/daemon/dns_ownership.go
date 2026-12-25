@@ -1890,7 +1890,8 @@ func (m *dnsOwnershipManager) projectReconcile(limits dnsAdmissionLimits, policy
 //
 // The scan limit is at most minTTL. Every edge admitted after a scan lives for
 // at least minTTL, so it expires no earlier than the next scan and admissions
-// leave the bound alone.
+// leave the bound alone. Code that replaces the graph rebuilds its indexes, which
+// forgets the bound, so a replacement may hold any deadline.
 func (m *dnsOwnershipManager) expire(now time.Time) error {
 	m.lateEdges = 0
 	if !m.expiry.due(now) {
@@ -1992,6 +1993,7 @@ func (m *dnsOwnershipManager) rebuildOwnershipIndexes() {
 	m.normalIPv4, m.normalIPv6, m.physicalIPv4, m.physicalIPv6, m.edgeCount = 0, 0, 0, 0, 0
 	m.queryRefs = make(map[string]uint64)
 	m.ownerIPRefs = make(map[dnsPolicyOwner]dnsOwnerIPRefSet)
+	m.expiry = expiryBound{}
 	var physical4, physical6 uint64
 	for addr, entry := range m.entries {
 		if addr.Is4() {
