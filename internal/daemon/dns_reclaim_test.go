@@ -458,6 +458,31 @@ func TestDNSReclaimMatchesFullPlanWhenTheClockStandsStill(t *testing.T) {
 	require.NotContains(t, h.indexed.queryRefs, "wide.example")
 }
 
+// TestDNSReclaimKeepsTheExpiredEdgeOfItsOwnResponse resolves a host again after
+// its edge expired, while the graph holds its limit of edges. The response renews
+// that edge. A plan which counted it as gone would leave one edge too many.
+func TestDNSReclaimKeepsTheExpiredEdgeOfItsOwnResponse(t *testing.T) {
+	h := &dnsReclaimHistory{reached: map[string]int{}, limits: dnsAdmissionLimits{16, 8, 4, 16, 5}}
+	require.NoError(t, h.start(16, 1<<20, nil))
+	admit := func(query string, ttl time.Duration, hosts ...byte) {
+		t.Helper()
+		req := dnsAdmissionRequest{queryDomain: query, owner: dnsPolicyOwner{kind: dnsOwnerRule, domain: "wild.example"}}
+		for _, host := range hosts {
+			req.records = append(req.records, dnsAdmissionRecord{ip: net.IPv4(192, 0, 2, host).To4(), ttl: ttl})
+		}
+		require.NoError(t, h.request(req, nil))
+		require.NoError(t, h.compare())
+		h.now = h.now.Add(time.Second)
+	}
+	admit("a.example", time.Hour, 1)
+	admit("b.example", time.Hour, 2)
+	admit("c.example", time.Hour, 3)
+	admit("d.example", time.Hour, 3)
+	admit("again.example", 2*time.Second, 4)
+	h.now = h.now.Add(2 * time.Second)
+	admit("again.example", time.Hour, 4, 3, 5)
+}
+
 func FuzzDNSReclaimMatchesFullPlan(f *testing.F) {
 	for seed := range int64(8) {
 		f.Add(dnsReclaimSeed(1000 + seed))
@@ -544,9 +569,17 @@ func TestDNSReclaimAuditStopsAWrongIndex(t *testing.T) {
 	shape.admit(t, m, &now, shape.fill+1)
 	require.True(t, m.reclaimOff)
 	require.NotContains(t, m.queryRefs, dnsPressureHost(1))
-	shape.admit(t, m, &now, shape.fill+2)
-	require.Nil(t, m.reclaim)
-	require.NotContains(t, m.queryRefs, dnsPressureHost(2))
+	plans := m.reclaimPlans
+	for i := 2; i < 6; i++ {
+		if i == 4 {
+			m.rebuildOwnershipIndexes() // as a policy change does
+		}
+		shape.admit(t, m, &now, shape.fill+i)
+		require.Nil(t, m.reclaim, "the index stays off")
+		require.NotContains(t, m.queryRefs, dnsPressureHost(i))
+	}
+	require.Equal(t, plans, m.reclaimPlans)
+	require.True(t, m.reclaimOff)
 }
 
 // TestDNSReclaimPlanCostIsIndependentOfGraphSize pins the cost of steady
