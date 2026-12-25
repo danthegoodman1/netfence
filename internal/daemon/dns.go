@@ -65,14 +65,14 @@ type DNSServer struct {
 	allowedDomains map[string]bool // domain -> includeSubdomains
 	deniedDomains  map[string]bool // domain -> includeSubdomains
 	upstreams      []string
-	generation     uint64 // advancing it rejects every in-flight answer
+	generation     uint64
 	limits         dnsAdmissionLimits
 	limitCeilings  dnsAdmissionLimits
 	churnLimits    dnsChurnLimits
 	churnCeiling   dnsChurnLimits
 
-	inFlightMu sync.Mutex // leaf lock; acquired after mu
-	inFlight   map[*dnsInFlightQuery]struct{}
+	inFlightMu sync.Mutex                     // leaf lock; acquired after mu
+	inFlight   map[*dnsInFlightQuery]struct{} // queries renewInFlightLocked may renew
 
 	serverMu        sync.Mutex
 	udp             *dns.Server
@@ -582,14 +582,17 @@ func (s *DNSServer) applyPreparedRules(prepared *preparedDNSRules) error {
 			return errors.Join(err, s.sink.FailClosedIfAmbiguous(err))
 		}
 	}
-	rulesOnly := s.changesOnlyRulesLocked(prepared)
+	domainRulesOnly := s.changesOnlyDomainRulesLocked(prepared)
 	s.mode = prepared.mode
 	s.allowedDomains = cloneDomainRules(prepared.allowedDomains)
 	s.deniedDomains = cloneDomainRules(prepared.deniedDomains)
 	s.upstreams = append([]string(nil), prepared.upstreams...)
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
-	s.revokeInFlightLocked(rulesOnly)
+	s.generation++
+	if domainRulesOnly {
+		s.renewInFlightLocked()
+	}
 	s.logger.Debug().Str("mode", prepared.mode.String()).Uint64("generation", s.generation).Msg("DNS rules replaced")
 	return nil
 }
@@ -654,44 +657,37 @@ func (s *DNSServer) mutateConfig(mut func(*apiv1.DnsConfig) error) error {
 			return errors.Join(err, s.sink.FailClosedIfAmbiguous(err))
 		}
 	}
-	rulesOnly := s.changesOnlyRulesLocked(prepared)
+	domainRulesOnly := s.changesOnlyDomainRulesLocked(prepared)
 	s.mode = prepared.mode
 	s.allowedDomains = prepared.allowedDomains
 	s.deniedDomains = prepared.deniedDomains
 	s.upstreams = prepared.upstreams
 	s.limits = prepared.limits
 	s.churnLimits = prepared.churn
-	s.revokeInFlightLocked(rulesOnly)
+	s.generation++
+	if domainRulesOnly {
+		s.renewInFlightLocked()
+	}
 	return nil
 }
 
-// changesOnlyRulesLocked reports whether prepared differs from the current
-// policy in domain rules alone, so that each in-flight answer stands or falls
-// with its own decision.
-func (s *DNSServer) changesOnlyRulesLocked(prepared *preparedDNSRules) bool {
+func (s *DNSServer) changesOnlyDomainRulesLocked(prepared *preparedDNSRules) bool {
 	return prepared.mode == s.mode && slices.Equal(prepared.upstreams, s.upstreams) &&
 		prepared.limits == s.limits && prepared.churn == s.churnLimits
 }
 
-// revokeInFlightLocked runs after a new policy is installed and rejects the
-// pending answers it invalidates: every query when more than the domain rules
-// changed, otherwise each query whose decision or owner changed. Every PROXY
-// edit rejects all queries because the control plane owns those decisions and
-// the local rules cannot re-derive them.
-//
-// Revocation is final. Denying a domain drops the addresses already admitted
-// for it, so allowing it again must not revive an answer requested before the
-// denial.
-func (s *DNSServer) revokeInFlightLocked(rulesOnly bool) {
-	if !rulesOnly || s.mode == apiv1.DnsMode_DNS_MODE_PROXY {
-		s.generation++
-		return
-	}
+// renewInFlightLocked runs after an edit of the domain rules alone has advanced
+// the generation, which rejects every in-flight answer. It renews each query
+// that was current until this edit and keeps its decision and owner. A query it
+// passes over stays rejected: denying a domain drops its admitted addresses, so
+// allowing it again must not revive an answer requested before the denial.
+func (s *DNSServer) renewInFlightLocked() {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
 	for query := range s.inFlight {
-		if decision, err := s.queryDecisionLocked(query.domain); err != nil || decision != query.decision {
-			query.revoked = true
+		decision, err := s.queryDecisionLocked(query.domain)
+		if query.generation == s.generation-1 && err == nil && decision == query.decision {
+			query.generation = s.generation
 		}
 	}
 }
@@ -788,17 +784,14 @@ func (s *DNSServer) Stats() (allowed, blocked, queryErrors uint64) {
 	return s.queriesAllowed.Load(), s.queriesBlocked.Load(), s.queriesErrors.Load()
 }
 
-// dnsInFlightQuery registers the decision a query started under, so rule edits
-// can revoke exactly the queries they affect.
 type dnsInFlightQuery struct {
-	domain   string
-	decision dnsPolicyDecision
-	revoked  bool // guarded by DNSServer.mu
+	domain     string
+	decision   dnsPolicyDecision
+	generation uint64 // guarded by DNSServer.mu
 }
 
 type dnsQuerySnapshot struct {
 	inFlight    *dnsInFlightQuery
-	generation  uint64
 	mode        apiv1.DnsMode
 	queryDomain string
 	owner       dnsPolicyOwner
@@ -864,8 +857,8 @@ func (s *DNSServer) queryDecisionLocked(domain string) (dnsPolicyDecision, error
 	return decision, nil
 }
 
-// snapshotQuery registers the query as in flight under the policy it captures.
-// The caller releases a successful snapshot with finishQuery.
+// snapshotQuery captures the policy that decides domain. The caller releases a
+// successful snapshot with finishQuery.
 func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error) {
 	normalized, err := validateAndNormalizeDomain(domain)
 	if err != nil {
@@ -878,8 +871,7 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		return dnsQuerySnapshot{}, false, err
 	}
 	snapshot := dnsQuerySnapshot{
-		inFlight:    &dnsInFlightQuery{domain: normalized, decision: decision},
-		generation:  s.generation,
+		inFlight:    &dnsInFlightQuery{domain: normalized, decision: decision, generation: s.generation},
 		mode:        decision.mode,
 		queryDomain: normalized,
 		owner:       decision.owner,
@@ -888,9 +880,13 @@ func (s *DNSServer) snapshotQuery(domain string) (dnsQuerySnapshot, bool, error)
 		proxyFunc:   s.proxyFunc,
 		blocked:     decision.blocked,
 	}
-	s.inFlightMu.Lock()
-	s.inFlight[snapshot.inFlight] = struct{}{}
-	s.inFlightMu.Unlock()
+	// Only a name the local rules allow can be renewed. Blocked names, DISABLED
+	// and PROXY mode stay out of the set, so any edit rejects their answers.
+	if decision.shouldAdmit {
+		s.inFlightMu.Lock()
+		s.inFlight[snapshot.inFlight] = struct{}{}
+		s.inFlightMu.Unlock()
+	}
 	return snapshot, decision.shouldResolve, nil
 }
 
@@ -1001,7 +997,7 @@ func (s *DNSServer) writeIfCurrent(w dns.ResponseWriter, req, resp *dns.Msg, sna
 }
 
 func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
-	if s.generation != snapshot.generation || snapshot.inFlight.revoked || s.mode != snapshot.mode {
+	if s.generation != snapshot.inFlight.generation || s.mode != snapshot.mode {
 		return false
 	}
 	decision, err := s.queryDecisionLocked(snapshot.queryDomain)
@@ -1018,11 +1014,11 @@ func (s *DNSServer) queryStillCurrentLocked(snapshot dnsQuerySnapshot) bool {
 }
 
 // admitAndWrite is the linearization point for a filtered DNS response. The
-// attachment barrier is acquired before the DNS policy read lease; generation,
-// revocation, and winning owner are revalidated; the entire response address
-// set is one exact-tier transaction; and the lease remains held through the
-// bounded WriteMsg. ReplaceRules therefore cannot remove admission before the
-// workload receives the answer.
+// attachment barrier is acquired before the DNS policy read lease; generation
+// and winning owner are revalidated; the entire response address set is one
+// exact-tier transaction; and the lease remains held through the bounded
+// WriteMsg. ReplaceRules therefore cannot remove admission before the workload
+// receives the answer.
 func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {
 	records, err := dnsAdmissionRecords(resp)
 	if err != nil {

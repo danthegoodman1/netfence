@@ -149,19 +149,15 @@ func TestDNSInFlightAnswerSurvivesEditsThatKeepItsDecision(t *testing.T) {
 			require.NoError(t, f.server.SetDnsMode(f.id, allowlist))
 		}},
 		{"deny another domain in denylist mode", denylist, func(t *testing.T, f *inFlightFixture) { f.deny(t, "new.example") }},
-		{"edit unused rules in disabled mode", passAll, func(t *testing.T, f *inFlightFixture) { f.deny(t, "www.example.com") }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newInFlightFixture(t, tt.mode)
 			resp := f.lookup(t, "www.example.com", func() { tt.edit(t, f) })
-			assert.Equal(t, dns.RcodeSuccess, resp.Rcode)
+			assert.Equal(t, dns.RcodeSuccess, resp.Rcode,
+				"an edit of other domain rules must call renewInFlightLocked after it advances the generation")
 			require.Len(t, resp.Answer, 1)
 			admitted, _ := f.filter.dnsSnapshot()
-			if tt.mode == passAll {
-				assert.Empty(t, admitted)
-			} else {
-				assert.Equal(t, []string{inFlightAnswer}, admitted)
-			}
+			assert.Equal(t, []string{inFlightAnswer}, admitted)
 		})
 	}
 }
@@ -216,6 +212,7 @@ func TestDNSInFlightAnswerRejectedWhenItsPolicyChanges(t *testing.T) {
 		{"change mode", allowlist, setMode(denylist)},
 		{"disable filtering", allowlist, setMode(passAll)},
 		{"enable filtering", passAll, setMode(allowlist)},
+		{"edit unused rules in disabled mode", passAll, func(t *testing.T, f *inFlightFixture) { f.deny(t, "other.example") }},
 		{"change mode and back", allowlist, setMode(denylist, allowlist)},
 		{"change to proxy mode and back", allowlist, setMode(apiv1.DnsMode_DNS_MODE_PROXY, allowlist)},
 		{"distrust the upstream", allowlist, replayed(func(c *apiv1.DnsConfig) { c.UpstreamServers = []string{"192.0.2.53:53"} })},
@@ -299,33 +296,6 @@ func TestDNSInFlightProxyDecisionRejectedByAnyEdit(t *testing.T) {
 				assert.Empty(t, server.inFlight)
 			})
 		}
-	}
-}
-
-func TestDNSInFlightDenialFollowsItsDecision(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		edit  func(*DNSServer) error
-		rcode int
-	}{
-		{"deny another domain", func(s *DNSServer) error { return s.DenyDomain("new.example", false) }, dns.RcodeRefused},
-		{"allow the name", func(s *DNSServer) error { return s.AllowDomain("race.example", false) }, dns.RcodeServerFailure},
-		{"allow then deny the name", func(s *DNSServer) error {
-			return errors.Join(s.AllowDomain("race.example", false), s.RemoveDomain("race.example"))
-		}, dns.RcodeServerFailure},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			server := NewDNSServer("att-1", "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), &recordingSink{}, nil)
-			require.NoError(t, server.SetMode(allowlist))
-			snapshot, _, err := server.snapshotQuery("race.example")
-			require.NoError(t, err)
-			defer server.finishQuery(snapshot)
-			require.True(t, snapshot.blocked)
-			require.NoError(t, tt.edit(server))
-			writer, req := &captureDNSWriter{}, dnsQuery("race.example", dns.TypeA)
-			server.writeIfCurrent(writer, req, refusedResponse(req), snapshot, dnsOutcomeBlocked)
-			assert.Equal(t, tt.rcode, writer.msg.Rcode)
-		})
 	}
 }
 
