@@ -212,9 +212,11 @@ Two budgets limit resends. An attachment starts with one resend for every 32
 `max_concurrent_queries`, and all attachments share a limit of eight, because they
 may share an upstream. A resend that is answered within 250 ms returns two to both.
 A run of eight answers that each arrive within 250 ms returns one that the
-attachment has spent, and the shared limit also regains one every five seconds. While either budget is empty,
-queries wait as if resends were off, so an attachment that spends the shared limit
-on names that never answer can leave the others without resends for a time.
+attachment has spent, and the shared limit also regains one every five seconds.
+
+While either budget is empty, queries wait as if resends were off. One attachment
+can spend its own budget on names that never answer. A few such attachments can
+spend the shared limit and leave the others without resends for some minutes.
 
 A silent or overloaded upstream uses up the budgets and then receives few
 duplicates. An upstream that drops queries above a rate limit answers enough
