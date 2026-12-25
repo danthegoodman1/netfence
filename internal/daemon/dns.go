@@ -980,7 +980,8 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 func (s *DNSServer) writeIfCurrent(w dns.ResponseWriter, req, resp *dns.Msg, snapshot dnsQuerySnapshot, outcome dnsOutcome) {
 	s.mu.RLock()
 	if !s.queryStillCurrentLocked(snapshot) {
-		resp, outcome = servFailResponse(req), dnsOutcomeError
+		s.writeUnderLease(w, req, servFailResponse(req), dnsOutcomeError, s.mu.RUnlock)
+		return
 	}
 	s.writeUnderLease(w, req, resp, outcome, s.mu.RUnlock)
 }
@@ -1053,7 +1054,8 @@ func (s *DNSServer) admitAndWrite(w dns.ResponseWriter, req, resp *dns.Msg, snap
 		// mode must prove address-bearing answers admitted; in particular a
 		// PROXY decision with add_to_filter=false is not such proof.
 		if len(records) != 0 && snapshot.mode != apiv1.DnsMode_DNS_MODE_DISABLED && !snapshot.shouldAdmit {
-			resp, outcome = servFailResponse(req), dnsOutcomeError
+			s.writeUnderLease(w, req, servFailResponse(req), dnsOutcomeError, s.mu.RUnlock)
+			return
 		}
 		s.writeUnderLease(w, req, resp, outcome, s.mu.RUnlock)
 		return
