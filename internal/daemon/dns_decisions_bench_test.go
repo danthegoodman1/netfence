@@ -26,15 +26,16 @@ func BenchmarkDNSProxyDecision(b *testing.B) {
 				if kind != "ask" {
 					cp.response.DecisionTtlSeconds = 300
 				}
-				_, connect := connectDecidingControlPlane(b, server, a, cp)
+				client, connect := connectDecidingControlPlane(b, server, a, cp)
+				client.probeInterval = dnsProbeInterval
 				connect()
 				if err := a.dns.Serve(); err != nil {
 					b.Fatal(err)
 				}
-				client := &dns.Client{Timeout: 5 * time.Second}
+				resolver := &dns.Client{Timeout: 5 * time.Second}
 				addr := a.dns.udpConn.LocalAddr().String()
 				lookup := func(name string) {
-					resp, _, err := client.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), addr)
+					resp, _, err := resolver.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), addr)
 					if err != nil || resp.Rcode != dns.RcodeSuccess {
 						b.Fatalf("lookup: %v %v", resp, err)
 					}
