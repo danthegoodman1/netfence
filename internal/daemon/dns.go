@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -1365,9 +1366,10 @@ func exchangeUpstreams(ctx context.Context, req *dns.Msg, upstreams []string) (*
 // until the read deadline that ExchangeWithConnContext set. Over TCP it fails the
 // exchange.
 //
-// Some servers leave the question out of a reply that only turns the query away.
-// Over UDP such a reply ends the wait: an error fails the exchange, and a
-// truncated reply yields an empty truncated message that asks for a TCP retry.
+// Over UDP, a reply that only turns the query away or cannot be read also ends
+// the wait. It fails the exchange, unless it is truncated or longer than the
+// query allows: then it yields an empty truncated message that asks for a TCP
+// retry.
 //
 // This also augments miekg/dns's deadline support with immediate cancellation.
 // ExchangeWithConnContext applies context deadlines, but a context cancelled
@@ -1377,6 +1379,9 @@ func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, u
 	conn, err := client.DialContext(ctx, upstream)
 	if err != nil {
 		return nil, err
+	}
+	if socket, ok := conn.Conn.(*net.UDPConn); ok {
+		conn.Conn = upstreamUDPConn{socket}
 	}
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -1392,34 +1397,46 @@ func exchangeDNSContext(ctx context.Context, client *dns.Client, req *dns.Msg, u
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
+	if client.Net == "udp" && resp != nil && resp.Truncated {
+		resp = new(dns.Msg).SetReply(req)
+		resp.Truncated = true
+		return resp, nil
+	}
 	if exchangeErr != nil {
 		return nil, exchangeErr
 	}
 	if !answersQuery(&query, resp) {
-		if client.Net == "udp" && resp.Truncated {
-			resp = new(dns.Msg).SetReply(req)
-			resp.Truncated = true
-			return resp, nil
-		}
 		return nil, fmt.Errorf("reply does not answer the query: %s with %d questions", dns.RcodeToString[resp.Rcode], len(resp.Question))
 	}
 	resp.Id = req.Id
 	return resp, nil
 }
 
+// upstreamUDPConn sets the TC flag on a message longer than the read buffer,
+// which has the size that the query allows. Some servers ignore that size. The
+// kernel then drops the rest of the message, and the part that fits can parse as
+// a complete reply with fewer records.
+type upstreamUDPConn struct{ *net.UDPConn }
+
+func (c upstreamUDPConn) Read(p []byte) (int, error) {
+	n, _, flags, _, err := c.ReadMsgUDPAddrPort(p, nil)
+	if flags&syscall.MSG_TRUNC != 0 && n > 2 {
+		p[2] |= 1 << 1
+	}
+	return n, err
+}
+
 // isStrayPacket reports whether a UDP read, with the results of dns.Conn.ReadMsg,
 // received something that neither answers query nor turns it away. ReadMsg
 // returns a message with its error when a packet does not parse or its TSIG does
 // not verify, and no message when the packet is shorter than a header or the
-// socket failed.
+// socket failed. A reply with an error is no stray if it has the query's ID and,
+// as far as it parsed, no other question.
 func isStrayPacket(query, resp *dns.Msg, err error) bool {
 	if resp == nil {
 		return errors.Is(err, dns.ErrShortRead)
 	}
-	if err != nil && resp.IsTsig() == nil {
-		return true
-	}
-	return !answersQuery(query, resp) && !turnsQueryAway(query, resp)
+	return !answersQuery(query, resp) && !turnsQueryAway(query, resp, err)
 }
 
 // answersQuery reports whether resp is a response with the query's ID and its one
@@ -1433,12 +1450,15 @@ func answersQuery(query, resp *dns.Msg) bool {
 }
 
 // turnsQueryAway reports whether resp is a response with the query's ID and no
-// question that is truncated or carries an error. The random ID ties it to the
-// query, and none of its data is used, so a forged one can at worst fail the
-// exchange.
-func turnsQueryAway(query, resp *dns.Msg) bool {
+// question that is truncated, carries an error or failed to parse with err. The
+// random ID ties it to the query, and none of its data is used, so a forged one
+// can at worst fail the exchange.
+func turnsQueryAway(query, resp *dns.Msg, err error) bool {
 	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 0 {
 		return false
+	}
+	if err != nil {
+		return true
 	}
 	switch resp.Rcode {
 	case dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused:
