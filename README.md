@@ -211,11 +211,17 @@ The daemon sends each upstream query with its own random ID and accepts a reply
 only if it is a response that repeats that ID and the question. Over UDP it drops
 any other packet and keeps waiting. Over TCP such a reply is a transport failure.
 
-Some servers leave the question out of a reply that turns a query away. If such a
-UDP reply has the right ID, the daemon ignores its contents but ends the wait.
-`FORMERR`, `SERVFAIL`, `NOTIMP`, and `REFUSED` count as a transport failure, and
-truncation starts the TCP retry. A server that leaves the question out of any
-other reply counts as silent.
+Some UDP replies with the right ID end the wait although the daemon uses none of
+their contents:
+
+- A reply that is truncated, or longer than the query allows (512 bytes without
+  EDNS), starts the TCP retry.
+- A reply that does not parse is a transport failure.
+- `FORMERR`, `SERVFAIL`, `NOTIMP`, or `REFUSED` without a question is a transport
+  failure. Some servers leave the question out when they turn a query away.
+
+The daemon still drops such a reply if it names a different question. A server
+that leaves the question out of any other reply counts as silent.
 
 Resolver resources are bounded independently of DNS map ownership:
 
@@ -641,16 +647,23 @@ filter:
 ```
 
 An explicit `Detach` (RPC/CLI), or removal of a live coherently-owned target,
-destroys the pinned state along with the attachment. On restart, target
-absence does not authorize guessing: future, uncommitted, mixed, or otherwise
-unverifiable persisted pins are preserved and startup aborts for inspection.
+destroys the pinned state along with the attachment. If a cgroup or interface is
+deleted while the daemon is stopped, the kernel detaches its links. The next
+start verifies that every link of the pin set is detached and removes the
+attachment. If a new cgroup or interface has the same path or name, the start
+replaces the pins with a new filter on it. The old rules are gone, so until a
+complete policy arrives, a saved allowlist, denylist or block-all policy blocks
+everything outside the carve-outs. A saved disabled mode stays open. In every
+other case target absence does not authorize guessing: future, uncommitted,
+mixed, or otherwise unverifiable persisted pins are preserved and startup aborts
+for inspection.
 
 A live TC attachment follows the interface index across a rename. Its original
 name stays reserved. Restore that name before restarting the daemon. If startup
-finds the name missing or reused while its TCX link is still pinned, it preserves
-the pins and database row and stops. Check the logged ifindex and link identity
-before restoring the name. An unavailable kernel identity also requires
-inspection. Explicit detach by attachment ID remains available while running.
+finds the name missing or reused while its TCX link is still attached to an
+interface, it preserves the pins and database row and stops. Check the logged
+ifindex and link identity before restoring the name. Explicit detach by
+attachment ID remains available while running.
 
 Pin directories are a versioned persistence format. The schema marker is
 pinned last, only after every required map and link exists. Upgrading a

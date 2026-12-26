@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -90,6 +92,17 @@ func replyWith(query *dns.Msg, address string, change func(*dns.Msg)) []byte {
 
 func truncated(resp *dns.Msg) { resp.Answer, resp.Truncated = nil, true }
 
+// padTo adds a record that ends at byte size, and then a copy of the address.
+func padTo(size int) func(*dns.Msg) {
+	return func(resp *dns.Msg) {
+		pad := &dns.NULL{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeNULL, Class: dns.ClassINET}}
+		address := resp.Answer[0]
+		resp.Answer = append(resp.Answer, pad)
+		pad.Data = strings.Repeat("x", size-resp.Len())
+		resp.Answer = append(resp.Answer, address)
+	}
+}
+
 // strayPackets fail to answer the query. Those that parse carry strayAddress.
 var strayPackets = []struct {
 	name   string
@@ -115,9 +128,6 @@ var strayPackets = []struct {
 		resp.SetEdns0(dns.DefaultMsgSize, false)
 		resp.Question, resp.Rcode = nil, 1<<4|dns.RcodeRefused
 	}},
-	{name: "error without a question that does not parse", change: func(resp *dns.Msg) {
-		resp.Question, resp.Rcode = nil, dns.RcodeRefused
-	}, size: func(whole int) int { return whole - 2 }},
 	{name: "error with two questions", change: func(resp *dns.Msg) {
 		resp.Question, resp.Rcode = append(resp.Question, resp.Question[0]), dns.RcodeRefused
 	}},
@@ -141,7 +151,17 @@ var strayPackets = []struct {
 		resp.Question[0].Name = "attacker.test."
 		resp.SetTsig("key.test.", dns.HmacSHA256, 300, time.Now().Unix())
 	}},
-	{name: "garbage after the header", size: func(whole int) int { return whole - 2 }},
+	{name: "unreadable, wrong ID", change: func(resp *dns.Msg) { resp.Id++ }, size: func(whole int) int { return whole - 2 }},
+	{name: "unreadable, query instead of response", change: func(resp *dns.Msg) { resp.Response = false }, size: func(whole int) int { return whole - 2 }},
+	{name: "unreadable, other name", change: func(resp *dns.Msg) { resp.Question[0].Name = "attacker.test." }, size: func(whole int) int { return whole - 2 }},
+	{name: "too long, wrong ID", change: func(resp *dns.Msg) {
+		padTo(dns.MinMsgSize)(resp)
+		resp.Id++
+	}},
+	{name: "too long, other name", change: func(resp *dns.Msg) {
+		resp.Question[0].Name = "attacker.test."
+		padTo(dns.MinMsgSize)(resp)
+	}},
 	{name: "shorter than a header", size: func(int) int { return 5 }},
 	{name: "empty", size: func(int) int { return 0 }},
 }
@@ -283,21 +303,137 @@ func TestDNSTruncationWithoutQuestionRetriesOverTCP(t *testing.T) {
 	}
 }
 
-func TestDNSTruncationWithoutQuestionSuppliesNoData(t *testing.T) {
+func TestDNSTruncationSuppliesNoData(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*dns.Msg)
+	}{
+		{"with the question", func(resp *dns.Msg) { resp.Truncated = true }},
+		{"without a question", func(resp *dns.Msg) { resp.Question, resp.Truncated = nil, true }},
+		{"too long", padTo(dns.MinMsgSize)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+				send(replyWith(query, strayAddress, test.change))
+			})
+			query := dnsQuery("app.example", dns.TypeA)
+			retryOverTCP := new(dns.Msg).SetReply(query)
+			retryOverTCP.Truncated = true
+			resp, err := exchangeDNSContext(context.Background(), &dns.Client{Net: "udp", Timeout: dnsExchangeTimeout}, query, upstream)
+			require.NoError(t, err)
+			assert.Equal(t, retryOverTCP.String(), resp.String())
+		})
+	}
+}
+
+func TestDNSTruncationWithoutQuestionFailsOverTCP(t *testing.T) {
 	upstream := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
 		send(replyWith(query, strayAddress, func(resp *dns.Msg) { resp.Question, resp.Truncated = nil, true }))
 	})
-	query := dnsQuery("app.example", dns.TypeA)
-	retryOverTCP := new(dns.Msg).SetReply(query)
-	retryOverTCP.Truncated = true
-
-	resp, err := exchangeDNSContext(context.Background(), &dns.Client{Net: "udp", Timeout: dnsExchangeTimeout}, query, upstream)
-	require.NoError(t, err)
-	assert.Equal(t, retryOverTCP.String(), resp.String())
-
-	resp, err = exchangeDNSContext(context.Background(), &dns.Client{Net: "tcp", Timeout: dnsExchangeTimeout}, query, upstream)
+	client := &dns.Client{Net: "tcp", Timeout: dnsExchangeTimeout}
+	resp, err := exchangeDNSContext(context.Background(), client, dnsQuery("app.example", dns.TypeA), upstream)
 	require.Error(t, err)
 	assert.Nil(t, resp)
+}
+
+// Some servers ignore the size that a query allows. The part that fits ends at
+// any byte, and if that is the end of a record it parses as a complete reply.
+func TestDNSOversizedReplyRetriesOverTCP(t *testing.T) {
+	for _, edns := range []uint16{0, dns.MinMsgSize, 1232, 4096} {
+		for _, cut := range []struct {
+			name     string
+			overhang int
+		}{{"between records", 0}, {"inside a record", 5}} {
+			t.Run(fmt.Sprintf("EDNS size %d, cut %s", edns, cut.name), func(t *testing.T) {
+				query := dnsQuery("app.example", dns.TypeA)
+				if edns != 0 {
+					query.SetEdns0(edns, false)
+				}
+				tooLong := func(query *dns.Msg) []byte {
+					return replyWith(query, strayAddress, padTo(max(int(edns), dns.MinMsgSize)+cut.overhang))
+				}
+				ask := func(upstreams ...string) (*dns.Msg, *fakeFilter) {
+					server, filter := strictServer(t, upstreams...)
+					writer := &captureDNSWriter{}
+					server.handleDNS(writer, query)
+					return writer.msg, filter
+				}
+				withTCP := startPacketUpstream(t, func(query *dns.Msg, tcp bool, send func([]byte)) {
+					if tcp {
+						send(replyWith(query, rightAddress, nil))
+					} else {
+						send(tooLong(query))
+					}
+				})
+				resp, filter := ask(withTCP)
+				requireRightAnswer(t, resp, query.Id, filter)
+
+				withoutTCP := startPacketUpstream(t, func(query *dns.Msg, tcp bool, send func([]byte)) {
+					if !tcp {
+						send(tooLong(query))
+					}
+				})
+				resp, filter = ask(withoutTCP, withTCP)
+				requireRightAnswer(t, resp, query.Id, filter)
+				resp, filter = ask(withoutTCP)
+				requireNoAnswer(t, resp, query.Id, filter)
+			})
+		}
+	}
+}
+
+func TestDNSAcceptsReplyOfTheAllowedSize(t *testing.T) {
+	upstream := startPacketUpstream(t, func(query *dns.Msg, tcp bool, send func([]byte)) {
+		if tcp {
+			return
+		}
+		packet := replyWith(query, rightAddress, func(resp *dns.Msg) {
+			padTo(dns.MinMsgSize)(resp)
+			resp.Answer = resp.Answer[:2]
+		})
+		assert.Len(t, packet, dns.MinMsgSize)
+		send(packet)
+	})
+	server, filter := strictServer(t, upstream)
+	resp := askWithID(server, 4242, "app.example")
+	require.Equal(t, dns.RcodeSuccess, resp.Rcode)
+	assert.Len(t, resp.Answer, 2)
+	admitted, _ := filter.dnsSnapshot()
+	assert.Equal(t, []string{rightAddress}, admitted)
+}
+
+// A reply that does not parse ends the exchange, so the reply that follows it
+// goes unread and the next upstream is asked. It does not start the TCP retry.
+func TestDNSUnreadableReplyMovesToNextUpstream(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*dns.Msg)
+		size   func(whole int) int
+	}{
+		{"cut in the answer", nil, func(whole int) int { return whole - 2 }},
+		{"cut in the question", nil, func(int) int { return 15 }},
+		{"NXDOMAIN without a question", func(resp *dns.Msg) {
+			resp.Question, resp.Rcode = nil, dns.RcodeNameError
+		}, func(whole int) int { return whole - 2 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first := startPacketUpstream(t, func(query *dns.Msg, tcp bool, send func([]byte)) {
+				if !tcp {
+					packet := replyWith(query, strayAddress, test.change)
+					send(packet[:test.size(len(packet))])
+				}
+				send(replyWith(query, strayAddress, nil))
+			})
+			second := startPacketUpstream(t, func(query *dns.Msg, _ bool, send func([]byte)) {
+				send(replyWith(query, rightAddress, nil))
+			})
+			server, filter := strictServer(t, first, second)
+			requireRightAnswer(t, askWithID(server, 4242, "app.example"), 4242, filter)
+
+			server, filter = strictServer(t, first)
+			requireNoAnswer(t, askWithID(server, 4242, "app.example"), 4242, filter)
+		})
+	}
 }
 
 func TestDNSAcceptsQuestionInAnotherCase(t *testing.T) {

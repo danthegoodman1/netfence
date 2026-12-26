@@ -546,10 +546,9 @@ func TestCgroupDetachOnStopStopsEnforcing(t *testing.T) {
 	}), "traffic must be unfiltered after detach_on_stop stop")
 }
 
-// A deleted cgroup can lose its link target ID asynchronously. Once identity
-// is gone, startup must preserve the pins and fail instead of reporting that
-// the new object at the same path is filtered. Proven nonzero mismatches are
-// covered by the filter adapter and the daemon's recreation tests.
+// A new cgroup at a deleted cgroup's path has no filter. Startup must attach a
+// new one instead of adopting the old links, which the kernel has detached.
+// Until the control plane answers, the saved mode applies with empty rules.
 func TestCgroupKill9RecreatedTargetNotAdopted(t *testing.T) {
 	env := setupKill9Env(t, "reincarnate", true, false, 23500)
 	env.daemon.kill9(t)
@@ -563,18 +562,19 @@ func TestCgroupKill9RecreatedTargetNotAdopted(t *testing.T) {
 		info, err := pinned.Info()
 		return err == nil && info.Cgroup() != nil && info.Cgroup().CgroupId == 0
 	}), "fixture requires the kernel to finish releasing the deleted cgroup identity")
-	before, err := os.ReadDir(env.pinDir())
-	require.NoError(t, err)
+	require.Zero(t, connect4ProgCount(t, env.cgroup), "the old link does not filter the new cgroup")
+
+	d := startDaemon(t, env.bin, env.cfgPath, env.socket, env.logPath)
+	defer d.term(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, env.bin, "start", "--config", env.cfgPath).CombinedOutput()
-	require.Error(t, err)
-	require.NoError(t, ctx.Err(), "identity ambiguity must fail promptly")
-	require.Contains(t, string(out), "exposes no cgroup target identity")
-	after, err := os.ReadDir(env.pinDir())
+	list, err := d.client.List(ctx, &apiv1.ListRequest{})
 	require.NoError(t, err)
-	require.Len(t, after, len(before), "unknown pins must be preserved")
-	assert.Zero(t, connect4ProgCount(t, env.cgroup), "startup must not claim that the defunct link protects this new cgroup")
+	require.Len(t, list.Attachments, 1)
+	require.Equal(t, env.attachID, list.Attachments[0].Id)
+	require.Equal(t, 1, connect4ProgCount(t, env.cgroup), "a reported attachment must filter the new cgroup")
+	require.False(t, runInCgroup(env.cgroup, kill9BlockedIP+" 53"))
+	require.False(t, runInCgroup(env.cgroup, kill9AllowedIP+" 53"), "the new filter starts with empty rules")
 }
 
 // TestCgroupPinnedRestoreSubscribedAckReconciles: after a kill-9 restart the
