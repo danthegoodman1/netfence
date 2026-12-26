@@ -340,6 +340,11 @@ setting is `1m`. These evictions spend churn units as usual and read only the
 index, which they may rebuild eight times per churn window. The default, zero,
 turns them off.
 
+The setting can evict hosts which the default would keep. This happens when an
+attachment stays close to its limit and a client looks its hosts up often but
+sends to them rarely. If your set of hosts is steady, raise `max_tracked_domains`
+first.
+
 The attachment type decides what counts as use:
 
 - TC: every packet which the workload sends to the address, including
