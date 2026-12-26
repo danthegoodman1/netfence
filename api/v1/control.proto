@@ -484,7 +484,9 @@ message DnsQueryResponse {
   // Every valid policy command for the attachment ends its lifetimes, even one
   // that changes nothing or fails to apply; so does the first message on a new
   // stream. To revoke without changing policy, resend SetMode with the current
-  // mode. Addresses already admitted stay open until their filter deadline.
+  // mode. Send a revocation once every node that answers QueryDns has the change. A
+  // node that lags can grant the old decision a new lifetime. Addresses already
+  // admitted stay open until their filter deadline.
   //
   // Reuse also needs a control plane that can still revoke. The daemon reuses the
   // decision only within 10 seconds of asking for it or of sending a StreamProbe

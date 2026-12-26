@@ -362,8 +362,10 @@ asking again. Zero or unset means the daemon asks for every lookup.
   lifetimes, even one that changes nothing. To revoke without changing policy,
   resend `SetMode` with the current mode and a `command_id`; lookups that arrive
   after the `CommandResult` ask again. If the result is missing, resend the
-  command. Admitted addresses stay open until their filter deadline. Resend
-  `SetDnsMode` with `DNS_MODE_PROXY` to remove those too.
+  command. Send a revocation once every node that answers `QueryDns` has the
+  change. A node that lags can grant the old decision a new lifetime. Admitted
+  addresses stay open until their filter deadline. Resend `SetDnsMode` with
+  `DNS_MODE_PROXY` to remove those too.
 - **Overlapping lookups:** The answer to the newest question ends the lifetime of
   an older answer, even if it grants none. An older answer that arrives after a
   newer one without a lifetime still starts its own. To end that one, revoke it
@@ -375,12 +377,12 @@ asking again. Zero or unset means the daemon asks for every lookup.
   ends within 10 seconds of losing the control plane, whether the stream closes or
   the network falls silent. Lookups then return `SERVFAIL` until the control plane
   is back.
-- **Probes:** While it holds a reusable decision, the daemon sends about one
-  `StreamProbe` a second and waits for each answer. Answer with a `StreamProbeAck`
-  that repeats the `id`, on the same stream and after every command due to the
-  daemon. If one node of your control plane can lose touch with policy changes,
-  that node should withhold its answers. Without answers, each question buys at
-  most 10 seconds of reuse.
+- **Probes:** While it holds a reusable decision, used or not, the daemon sends
+  about one `StreamProbe` a second and waits for each answer. Answer with a
+  `StreamProbeAck` that repeats the `id`, on the same stream and after every
+  command due to the daemon. If one node of your control plane can lose touch with
+  policy changes, that node should withhold its answers. Without answers, each
+  question buys at most 10 seconds of reuse, or `outage_ttl_seconds` if set.
 - **Long outages:** `outage_ttl_seconds` replaces those 10 seconds for one
   decision, up to 120 seconds. The control plane cannot revoke the decision during
   an outage, so grant only what is safe that long. The decision still ends with
