@@ -596,10 +596,12 @@ destroys the pinned state along with the attachment. If a cgroup or interface is
 deleted while the daemon is stopped, the kernel detaches its links. The next
 start verifies that every link of the pin set is detached and removes the
 attachment. If a new cgroup or interface has the same path or name, the start
-replaces the pins with a new filter on it, in the saved mode and with empty
-rules until the control plane replies. In every other case target absence does
-not authorize guessing: future, uncommitted, mixed, or otherwise unverifiable
-persisted pins are preserved and startup aborts for inspection.
+replaces the pins with a new filter on it. The old rules are gone, so until a
+complete policy arrives, a saved allowlist, denylist or block-all policy blocks
+everything outside the carve-outs. A saved disabled mode stays open. In every
+other case target absence does not authorize guessing: future, uncommitted,
+mixed, or otherwise unverifiable persisted pins are preserved and startup aborts
+for inspection.
 
 A live TC attachment follows the interface index across a rename. Its original
 name stays reserved. Restore that name before restarting the daemon. If startup
