@@ -125,9 +125,10 @@ unproven rollback invalidates accounting and triggers existing quarantine.
 
 The simplification pass (`83e7fbb`) consolidated transaction normalization and
 sorting, removed redundant inventory state and obsolete orphan classification,
-and collapsed duplicate apply branches. Resource admission uses nonblocking
-channel slots. Existing ownership, mutation, and recovery machinery remains
-in use. The pass also closed ambiguous VLAN parsing under an active guard.
+and collapsed duplicate apply branches. Resource admission uses channel slots
+and a bounded, short-lived waiting room for DNS query bursts. Existing
+ownership, mutation, and recovery machinery remains in use. The pass also closed
+ambiguous VLAN parsing under an active guard.
 
 Pin schema 2 requires controlled recreation of schema-1 attachments; old pins
 are preserved rather than silently detached. See the [README](README.md) for

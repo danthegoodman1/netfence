@@ -14,7 +14,7 @@ import (
 )
 
 func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) {
-	global := &dnsResources{queries: make(chan struct{}, 2), connections: make(chan struct{}, 4)}
+	global := &dnsResources{queries: make(chan struct{}, 2), connections: make(chan struct{}, 4), turnQueue: new(dnsTurnQueue)}
 	started := make(chan string, 4)
 	makeServer := func(id string) *DNSServer {
 		s := NewDNSServer(id, "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil,
@@ -25,6 +25,7 @@ func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) 
 			})
 		s.globalResources = *global
 		s.resources.queries = make(chan struct{}, 1)
+		s.resources.waiting = make(chan struct{}, 1)
 		require.NoError(t, s.SetMode(apiv1.DnsMode_DNS_MODE_PROXY))
 		require.NoError(t, s.Start())
 		t.Cleanup(func() { s.Stop() })
@@ -45,6 +46,8 @@ func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) 
 	send(a)
 	require.Equal(t, "a", <-started)
 	send(a)
+	require.Eventually(t, func() bool { return len(a.resources.waiting) == 1 }, time.Second, time.Millisecond)
+	send(a)
 	require.Eventually(t, func() bool { return a.queriesErrors.Load() == 1 }, time.Second, time.Millisecond)
 	send(b)
 	require.Equal(t, "b", <-started)
@@ -60,10 +63,11 @@ func TestDNSQueryLimitsBoundWorkAcrossAttachmentsAndReleaseOnStop(t *testing.T) 
 	require.NoError(t, c.Stop())
 	require.Empty(t, global.queries)
 	require.Empty(t, a.resources.queries)
+	require.Empty(t, a.resources.waiting)
 }
 
 func TestDNSTCPConnectionLimitsIncludeIdleConnections(t *testing.T) {
-	global := &dnsResources{queries: make(chan struct{}, 8), connections: make(chan struct{}, 2)}
+	global := &dnsResources{queries: make(chan struct{}, 8), connections: make(chan struct{}, 2), turnQueue: new(dnsTurnQueue)}
 	makeServer := func(id string) *DNSServer {
 		s := NewDNSServer(id, "127.0.0.1:0", "127.0.0.1:1", zerolog.Nop(), nil, nil)
 		s.globalResources = *global
