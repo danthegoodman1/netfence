@@ -84,6 +84,7 @@ const (
 	linkSilent                // the network holds back both directions
 	linkHung                  // the control plane answers questions and ignores the stream
 	linkClosed
+	linkOpened // a redial opened a stream, and the control plane has yet to speak on it
 )
 
 type modelAnswer struct {
@@ -199,6 +200,9 @@ func (w *decisionWorld) model(a *proxyAttachment) *decisionModel {
 		if w.link.state == linkSilent || w.link.state == linkClosed {
 			return grant.decision, errors.New("control plane unreachable")
 		}
+		if w.link.state == linkOpened {
+			grant.decision.LifetimeSeconds = 0 // there is no SyncAck yet
+		}
 		w.advance(w.roundTrip())
 		if w.r.IntN(6) == 0 {
 			w.disturb(m) // the world moves while the answer is on its way
@@ -294,7 +298,7 @@ func (w *decisionWorld) probe() {
 	}
 	answer := modelAnswer{id: id, sent: w.now, arrives: w.now.mono + w.roundTrip()}
 	w.link.asking = &answer
-	if w.link.state == linkHung {
+	if w.link.state == linkHung || w.link.state == linkOpened {
 		return
 	}
 	if last := len(w.link.answers) - 1; last >= 0 {
@@ -314,6 +318,8 @@ func (w *decisionWorld) changeLink() {
 		}
 	case state == linkSilent && w.r.IntN(3) != 0:
 		w.endSilence()
+	case state == linkClosed && w.r.IntN(2) == 0:
+		w.link.state = linkOpened
 	case state != linkClosed && w.r.IntN(2) == 0:
 		w.link.state, w.link.answers = linkClosed, nil
 	default:
@@ -426,6 +432,12 @@ func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 	started, edits, before := w.now, m.edits, m.asked.Load()
 	previous := m.grants[key]
 	inProxy := m.mode == apiv1.DnsMode_DNS_MODE_PROXY
+	if inProxy && !m.live(previous, w.now) {
+		// Once a lookup finds a lifetime over, a clock that steps back cannot
+		// revive it.
+		delete(m.grants, key)
+		previous = nil
+	}
 	mayReuse := inProxy && m.live(previous, w.now) && w.inTouch(previous)
 	if inProxy && m.live(previous, w.now) {
 		previous.paused = previous.paused || !mayReuse
@@ -437,9 +449,10 @@ func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 		case w.link.state != linkWorks:
 			w.outlasted++
 		}
-		if mayReuse && w.link.state != linkWorks && w.now.since(previous.asked) >= w.now.since(w.link.lost) {
-			// Whatever the probes did, the loss of the stream bounds reuse.
-			require.Less(w.t, w.now.since(w.link.lost), previous.outage())
+		if mayReuse && w.link.state != linkWorks && previous.asked.mono <= w.link.lost.mono {
+			// Whatever the probes did, the loss of the stream bounds reuse. The
+			// wall clock may have stepped since, so measure without it.
+			require.Less(w.t, w.now.mono-w.link.lost.mono, previous.outage())
 		}
 	}
 	w.mu.Lock()
@@ -518,8 +531,9 @@ func (w *decisionWorld) lookup(m *decisionModel, name string, qtype uint16) {
 		if _, open := m.open[ip]; !asked && !open {
 			w.readmitted++
 		}
-		if until := now.mono - spent + max(modelTTL(decision), time.Minute); until > now.mono {
-			m.keepOpen(ip, until)
+		// A reused answer's TTL counts down in whole seconds.
+		if left := max(time.Duration(ttl)*time.Second, time.Minute-spent); left > 0 {
+			m.keepOpen(ip, now.mono+left)
 		}
 	}
 }
