@@ -286,14 +286,14 @@ func TestStaleRecordingPinsOfDeletedTarget(t *testing.T) {
 	pinTestIPCommand(t, "link", "add", iface, "type", "dummy")
 	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", iface).Run() })
 	for _, target := range []struct {
-		name, link string
-		create     func(Options) (Filter, error)
-		remove     func()
+		name, path, link string
+		create           func(Options) (Filter, error)
+		remove           func()
 	}{
-		{"cgroup", pinLinkConnect4, func(opts Options) (Filter, error) {
+		{"cgroup", cgroup, pinLinkConnect4, func(opts Options) (Filter, error) {
 			return NewCgroupFilterWithOptions(cgroup, ModeAllowlist, DefaultCarveouts(), opts)
 		}, func() { require.NoError(t, os.Remove(cgroup)) }},
-		{"tc", pinLinkTCX, func(opts Options) (Filter, error) {
+		{"tc", iface, pinLinkTCX, func(opts Options) (Filter, error) {
 			return NewTCFilterWithOptions(iface, ModeAllowlist, DirectionEgress, DefaultCarveouts(), opts)
 		}, func() { pinTestIPCommand(t, "link", "del", iface) }},
 	} {
@@ -302,11 +302,11 @@ func TestStaleRecordingPinsOfDeletedTarget(t *testing.T) {
 			f, err := target.create(Options{RecordDNSUse: true, PinDir: dir})
 			require.NoError(t, err)
 			require.NoError(t, f.Close())
-			state, _ := InspectStalePins(dir)
+			state, _ := InspectStalePins(dir, target.path)
 			require.Equal(t, PinnedSchemaCurrent, state)
 			target.remove()
 			waitForDetach(t, dir, target.link)
-			state, err = InspectStalePins(dir)
+			state, err = InspectStalePins(dir, target.path)
 			require.NoError(t, err)
 			require.Equal(t, PinnedSchemaDetached, state)
 		})

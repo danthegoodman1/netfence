@@ -5,6 +5,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/danthegoodman1/netfence/pkg/filter"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
@@ -79,6 +81,7 @@ type TargetWatcher struct {
 	listLinks         func() ([]netlink.Link, error)
 	interfaceIdentity func(name string) (uint64, error)
 	cgroupIdentity    func(path string) (uint64, error)
+	findCgroup        func(id uint64, near string) (string, error)
 }
 
 func NewTargetWatcher(logger zerolog.Logger, onRemoved func(watchToken)) *TargetWatcher {
@@ -102,6 +105,7 @@ func NewTargetWatcher(logger zerolog.Logger, onRemoved func(watchToken)) *Target
 	w.listLinks = netlink.LinkList
 	w.interfaceIdentity = currentInterfaceIdentity
 	w.cgroupIdentity = currentCgroupIdentity
+	w.findCgroup = filter.FindCgroup
 	return w
 }
 
@@ -111,6 +115,22 @@ func (w *TargetWatcher) setTargetIdentityResolver(resolve func(apiv1.AttachmentT
 	}
 	w.cgroupIdentity = func(path string) (uint64, error) {
 		return resolve(apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP, path)
+	}
+	w.findCgroup = findCgroupAtPath(w.cgroupIdentity)
+}
+
+// findCgroupAtPath stands in for the kernel lookup when identities come from a
+// test. A cgroup then exists only while its path leads to it.
+func findCgroupAtPath(identity func(string) (uint64, error)) func(uint64, string) (string, error) {
+	return func(id uint64, path string) (string, error) {
+		current, err := identity(path)
+		if err == nil && current == id {
+			return path, nil
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		return "", filter.ErrCgroupGone
 	}
 }
 
@@ -468,9 +488,8 @@ func (w *TargetWatcher) watchCgroups(watcher *fsnotify.Watcher) {
 			// consumed after the replacement already exists. Compare the kernel
 			// object identity, not mere path existence, so the watch for the old
 			// cgroup is still removed.
-			currentIdentity, err := w.cgroupIdentity(path)
-			if err != nil || currentIdentity != token.identity {
-				w.dispatchCgroupRemoved(token)
+			if err := w.checkCgroup(token); err != nil {
+				w.logger.Warn().Err(err).Str("cgroup", path).Msg("cgroup path is gone, but its cgroup may still exist; keeping the attachment")
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -479,6 +498,25 @@ func (w *TargetWatcher) watchCgroups(watcher *fsnotify.Watcher) {
 			w.logger.Warn().Err(err).Msg("cgroup watcher error")
 		}
 	}
+}
+
+// checkCgroup dispatches the removal of a watched cgroup if the kernel confirms
+// that it is gone. An error means that the path no longer leads to the cgroup,
+// which may still exist.
+func (w *TargetWatcher) checkCgroup(token watchToken) error {
+	current, err := w.cgroupIdentity(token.target)
+	if err == nil && current == token.identity {
+		return nil
+	}
+	path, err := w.findCgroup(token.identity, token.target)
+	if errors.Is(err, filter.ErrCgroupGone) {
+		w.dispatchCgroupRemoved(token)
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("cgroup %d still exists at %q", token.identity, path)
+	}
+	return err
 }
 
 // dispatchInterfaceRemoved hands a removed interface to the dispatch workers.

@@ -713,13 +713,33 @@ An explicit `Detach` (RPC/CLI), or removal of a live coherently-owned target,
 destroys the pinned state along with the attachment. If a cgroup or interface is
 deleted while the daemon is stopped, the kernel detaches its links. The next
 start verifies that every link of the pin set is detached and removes the
-attachment. If a new cgroup or interface has the same path or name, the start
-replaces the pins with a new filter on it. The old rules are gone, so until a
-complete policy arrives, a saved allowlist, denylist or block-all policy blocks
-everything outside the carve-outs. A saved disabled mode stays open. In every
-other case target absence does not authorize guessing: future, uncommitted,
-mixed, or otherwise unverifiable persisted pins are preserved and startup aborts
-for inspection.
+attachment. If a new cgroup has the same real path, or a new interface the same
+name, the start replaces the pins with a new filter on it. The old rules are
+gone, so until a complete policy arrives, a saved allowlist, denylist or
+block-all policy blocks everything outside the carve-outs. A saved disabled mode
+stays open.
+
+A cgroup attachment belongs to the cgroup it was attached to, whatever happens to
+the path. The daemon follows symlinks once, at attach. It stores the cgroup's real
+path and shows it in `List` and to the control plane. If you later point the
+symlink at a new cgroup, attach that cgroup too: neither the running daemon nor a
+restart follows the symlink.
+
+The running daemon removes the attachment only when the kernel confirms by ID that
+the cgroup is gone. At startup, the ID in the pinned links decides which cgroup the
+attachment belongs to. If that cgroup exists but no path leads to it, or only the
+path of another attachment, startup aborts and the filter keeps working. Without
+pins, the stored path decides.
+
+The ID lookup needs a cgroup v2 directory and `CAP_DAC_READ_SEARCH`, which Docker
+withholds by default. Without them, the daemon logs a warning at attach. The
+attachment of a deleted cgroup then stays until you detach it or restart the
+daemon, and a new cgroup at the same path is refused as already attached. Startup
+aborts if pinned links may still filter a live cgroup and the daemon cannot check.
+
+In every other case target absence does not authorize guessing: future,
+uncommitted, mixed, or otherwise unverifiable persisted pins are preserved and
+startup aborts for inspection.
 
 A live TC attachment follows the interface index across a rename. Its original
 name stays reserved. Restore that name before restarting the daemon. If startup

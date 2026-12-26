@@ -13,8 +13,10 @@ var (
 	ErrPinnedStateInvalid = errors.New("pinned filter state is structurally invalid")
 	// ErrPinnedTargetMismatch marks a successfully inspected pinned link whose
 	// kernel target identity differs from the live object currently at the
-	// persisted name/path. The old link is defunct and may be discarded.
+	// persisted name/path. InspectStalePins decides whether the pins can go.
 	ErrPinnedTargetMismatch = errors.New("pinned filter target identity changed")
+	// ErrCgroupGone marks the kernel's confirmation that a cgroup was deleted.
+	ErrCgroupGone = errors.New("cgroup no longer exists")
 	// ErrPinnedStateCloseFailed marks an ambiguous attempt to close handles
 	// opened during a failed pinned-state load. Even if the primary load error
 	// is otherwise discardable, callers must preserve pins when this marker is

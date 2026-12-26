@@ -87,7 +87,7 @@ func newRestoreEnv(t *testing.T, port int, storeMode apiv1.PolicyMode) *restoreE
 	// exists, and both construction paths are observable.
 	server.ensurePinRoot = func(string) error { return nil }
 	server.validatePinRoot = func(string) error { return nil }
-	server.inspectPinSchema = func(string) (filter.PinnedSchemaState, error) { return filter.PinnedSchemaCurrent, nil }
+	server.inspectPinSchema = func(string, string) (filter.PinnedSchemaState, error) { return filter.PinnedSchemaCurrent, nil }
 	server.targetPresence = func(apiv1.AttachmentType, string) (bool, error) { return true, nil }
 	server.loadPinnedFilter = func(pinDir, target string, attachType apiv1.AttachmentType, direction apiv1.TcDirection) (filter.Filter, error) {
 		env.mu.Lock()
@@ -1106,18 +1106,18 @@ func TestRestoreTargetGoneUsesOldPersistedPinRootAndAbortsOnRemovalFailure(t *te
 func TestRestoreMissingTargetPreservesUncommittedAndFuturePins(t *testing.T) {
 	tests := []struct {
 		name      string
-		inspect   func(string) (filter.PinnedSchemaState, error)
+		inspect   func(string, string) (filter.PinnedSchemaState, error)
 		wantCause error
 	}{
 		{
 			name: "uncommitted",
-			inspect: func(string) (filter.PinnedSchemaState, error) {
+			inspect: func(string, string) (filter.PinnedSchemaState, error) {
 				return filter.PinnedSchemaUncommitted, nil
 			},
 		},
 		{
 			name: "future",
-			inspect: func(string) (filter.PinnedSchemaState, error) {
+			inspect: func(string, string) (filter.PinnedSchemaState, error) {
 				return filter.PinnedSchemaUncommitted, fmt.Errorf("%w: future marker", filter.ErrPinnedSchemaIncompatible)
 			},
 			wantCause: filter.ErrPinnedSchemaIncompatible,
@@ -1164,7 +1164,7 @@ func TestRestoreMissingTargetRemovesDetachedPins(t *testing.T) {
 	env.server.setTargetIdentityResolver(func(apiv1.AttachmentType, string) (uint64, error) {
 		return 0, os.ErrNotExist
 	})
-	env.server.inspectPinSchema = func(string) (filter.PinnedSchemaState, error) { return filter.PinnedSchemaDetached, nil }
+	env.server.inspectPinSchema = func(string, string) (filter.PinnedSchemaState, error) { return filter.PinnedSchemaDetached, nil }
 
 	require.NoError(t, env.server.Start())
 	t.Cleanup(env.server.Stop)
@@ -1204,7 +1204,7 @@ func TestRestoreReplacesOnlyDetachedPins(t *testing.T) {
 			env.server.loadPinnedFilter = func(string, string, apiv1.AttachmentType, apiv1.TcDirection) (filter.Filter, error) {
 				return nil, tt.loadErr
 			}
-			env.server.inspectPinSchema = func(string) (filter.PinnedSchemaState, error) { return tt.state, tt.inspectErr }
+			env.server.inspectPinSchema = func(string, string) (filter.PinnedSchemaState, error) { return tt.state, tt.inspectErr }
 
 			err = env.server.Start()
 			_, newFilterCalls := env.counts()
@@ -1405,6 +1405,110 @@ func TestRestoreInvalidPinsRecreateButTCMismatchPreserves(t *testing.T) {
 	}
 }
 
+// While the pinned cgroup exists, its ID decides which cgroup a row belongs to.
+// Afterwards the saved path does.
+func TestRestoredCgroupPath(t *testing.T) {
+	const saved, realPath, other = "/saved", "/real", "/other"
+	missing := errors.New("no such path")
+	for _, tt := range []struct {
+		name      string
+		pinnedID  uint64
+		pinnedErr error
+		findErr   error
+		realID    uint64 // the cgroup that realPath leads to
+		leadsTo   string // where saved leads, to cgroup 9
+		hidden    bool   // leadsTo leads to another cgroup in the daemon's mounts
+		noPins    bool
+		want      string
+	}{
+		{name: "found_by_id", pinnedID: 7, realID: 7, leadsTo: other, want: realPath},
+		{name: "found_but_unreachable", pinnedID: 7, realID: 8, leadsTo: other, want: saved},
+		{name: "lookup_fails", pinnedID: 7, findErr: syscall.EPERM, leadsTo: other, want: saved},
+		{name: "links_unreadable", pinnedErr: syscall.EIO, leadsTo: other, want: saved},
+		{name: "deleted_and_path_missing", pinnedID: 7, findErr: filter.ErrCgroupGone, want: saved},
+		{name: "deleted_and_created_again", pinnedID: 7, findErr: filter.ErrCgroupGone, leadsTo: saved, want: saved},
+		{name: "deleted_and_path_leads_elsewhere", pinnedID: 7, findErr: filter.ErrCgroupGone, leadsTo: other, want: other},
+		{name: "detached_and_path_leads_elsewhere", leadsTo: other, want: other},
+		{name: "no_pins", noPins: true, leadsTo: other, want: other},
+		{name: "path_of_another_mount_namespace", noPins: true, leadsTo: other, hidden: true, want: saved},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pinDir := "/pins"
+			if tt.noPins {
+				pinDir = ""
+			}
+			s := &Server{
+				pinnedCgroupID: func(string) (uint64, error) { return tt.pinnedID, tt.pinnedErr },
+				findCgroup:     func(uint64, string) (string, error) { return realPath, tt.findErr },
+				targetIdentity: func(_ apiv1.AttachmentType, path string) (uint64, error) {
+					switch {
+					case path == realPath:
+						return tt.realID, nil
+					case path == tt.leadsTo && !tt.hidden:
+						return 9, nil
+					}
+					return 8, nil
+				},
+				openCgroup: func(string) (*os.File, string, uint64, error) {
+					if tt.leadsTo == "" {
+						return nil, "", 0, missing
+					}
+					return nil, tt.leadsTo, 9, nil
+				},
+			}
+			assert.Equal(t, tt.want, s.restoredCgroupPath(pinDir, saved))
+		})
+	}
+}
+
+// Another cgroup is at the target path. The old pins may go only when the
+// inspection finds that the original cgroup is gone.
+func TestRestoreReplacedCgroupKeepsPinsOfLiveOriginal(t *testing.T) {
+	alive := errors.New("cgroup 7 still exists")
+	for i, tt := range []struct {
+		name       string
+		inspectErr error
+	}{{name: "original_gone"}, {name: "original_alive", inspectErr: alive}} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newRestoreEnv(t, 12390+i, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+			stubRestoreWatcher(env.server)
+			env.mkPinDir(t)
+			pinDir := filepath.Join(env.pinRoot, env.id)
+			env.server.mu.Lock()
+			info := env.server.attachments[env.id].info
+			info.Type, info.PinDir, info.PinPathKnown = apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP.String(), pinDir, true
+			env.server.mu.Unlock()
+			require.NoError(t, env.st.SaveAttachment(info))
+			before, err := env.st.GetAttachment(env.id)
+			require.NoError(t, err)
+			mismatch := fmt.Errorf("%w: another cgroup", filter.ErrPinnedTargetMismatch)
+			env.server.loadPinnedFilter = func(string, string, apiv1.AttachmentType, apiv1.TcDirection) (filter.Filter, error) {
+				return nil, mismatch
+			}
+			env.server.inspectPinSchema = func(dir, target string) (filter.PinnedSchemaState, error) {
+				assert.Equal(t, pinDir, dir)
+				assert.Equal(t, before.Target, target)
+				return filter.PinnedSchemaCurrent, tt.inspectErr
+			}
+
+			err = env.server.Start()
+			_, newFilterCalls := env.counts()
+			if tt.inspectErr != nil {
+				require.ErrorIs(t, err, alive)
+				require.ErrorIs(t, err, filter.ErrPinnedTargetMismatch)
+				assert.Zero(t, newFilterCalls)
+				assert.DirExists(t, pinDir)
+				assertRestoreDurableOwnershipRetained(t, env, before)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(env.server.Stop)
+			assert.Equal(t, 1, newFilterCalls)
+			assert.NoDirExists(t, pinDir)
+		})
+	}
+}
+
 func TestRestoreAmbiguousTargetStateNeverCleansOrRecreates(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1466,7 +1570,7 @@ func TestRestorePreservesUncommittedCrashPartialOrphan(t *testing.T) {
 	env.persistPinIdentity(t, filepath.Join(env.pinRoot, env.id), false)
 	orphan := filepath.Join(env.pinRoot, "crash-partial")
 	require.NoError(t, os.MkdirAll(orphan, 0o700))
-	env.server.inspectPinSchema = func(path string) (filter.PinnedSchemaState, error) {
+	env.server.inspectPinSchema = func(path, _ string) (filter.PinnedSchemaState, error) {
 		if path == orphan {
 			return filter.PinnedSchemaUncommitted, nil
 		}

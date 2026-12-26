@@ -136,7 +136,10 @@ type Server struct {
 	removePinDir     func(string) error
 	readPinRoot      func(string) ([]os.DirEntry, error)
 	validatePinRoot  func(string) error
-	inspectPinSchema func(string) (filter.PinnedSchemaState, error)
+	inspectPinSchema func(pinDir, target string) (filter.PinnedSchemaState, error)
+	openCgroup       func(path string) (dir *os.File, realPath string, identity uint64, err error)
+	pinnedCgroupID   func(pinDir string) (uint64, error)
+	findCgroup       func(id uint64, near string) (string, error)
 	// mutationAdmissionHook is a test-only seam invoked after the drain RLock
 	// is held but before the serialized mutation section is acquired.
 	mutationAdmissionHook func(string, *attachmentState)
@@ -356,6 +359,7 @@ type restoreStartResource struct {
 	canonicalDNSAddress  string
 	addressPersisted     bool
 	pinIdentityChanged   bool
+	targetChanged        bool
 }
 
 // rollbackRestoreStart unwinds every userspace resource acquired by this
@@ -557,6 +561,9 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		readPinRoot:        os.ReadDir,
 		validatePinRoot:    validateExistingBPFPinRoot,
 		inspectPinSchema:   filter.InspectStalePins,
+		openCgroup:         openCgroup,
+		pinnedCgroupID:     filter.PinnedCgroupID,
+		findCgroup:         filter.FindCgroup,
 	}
 
 	s.watcher = NewTargetWatcher(logger, s.handleTargetRemoved)
@@ -667,6 +674,10 @@ func (s *Server) enterTerminal(cause error) {
 func (s *Server) setTargetIdentityResolver(resolve func(apiv1.AttachmentType, string) (uint64, error)) {
 	s.targetIdentity = resolve
 	s.watcher.setTargetIdentityResolver(resolve)
+	s.openCgroup = func(path string) (*os.File, string, uint64, error) {
+		identity, err := resolve(apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP, path)
+		return nil, path, identity, err
+	}
 }
 
 func (s *Server) Start() error {
@@ -730,6 +741,18 @@ func (s *Server) Start() error {
 		}
 		attachType := parseAttachmentType(state.info.Type)
 		direction := parseTcDirection(state.info.Direction)
+		targetChanged := false
+		if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP {
+			path := s.restoredCgroupPath(pinDir, state.info.Target)
+			if _, taken := s.targetIndex[path]; !taken {
+				s.logger.Info().Str("id", id).Str("target", state.info.Target).Str("cgroup", path).
+					Msg("storing the real path of the attached cgroup")
+				delete(s.targetIndex, state.info.Target)
+				s.targetIndex[path] = id
+				state.info.Target = path
+				targetChanged = true
+			}
+		}
 		expectedIdentity, err := s.targetIdentity(attachType, state.info.Target)
 		if err != nil {
 			if !isExplicitTargetNotFound(err) {
@@ -739,7 +762,7 @@ func (s *Server) Start() error {
 				Str("id", id).
 				Str("target", state.info.Target).
 				Msg("failed to resolve target identity on restore")
-			if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir); schemaErr != nil {
+			if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir, state.info.Target); schemaErr != nil {
 				return abortStart(fmt.Errorf("preserving pinned state for missing attachment target %q (id %s): %w", state.info.Target, id, schemaErr))
 			}
 			toRemove = append(toRemove, id)
@@ -771,6 +794,7 @@ func (s *Server) Start() error {
 			originalPinDir:       originalPinDir,
 			originalPinPathKnown: originalPinPathKnown,
 			pinIdentityChanged:   pinIdentityChanged,
+			targetChanged:        targetChanged,
 		}
 		resources = append(resources, resource)
 		// An empty recreated denylist cannot enforce the saved policy.
@@ -863,7 +887,7 @@ func (s *Server) Start() error {
 			// A name can disappear during watch setup while the original
 			// pinned TCX link is still enforcing on the renamed device.
 			if adopted {
-				if err := s.provePinnedStateSafeForStaleCleanup(pinDir); err != nil {
+				if err := s.provePinnedStateSafeForStaleCleanup(pinDir, state.info.Target); err != nil {
 					return abortStart(errors.Join(triggerErr, err))
 				}
 			}
@@ -884,7 +908,7 @@ func (s *Server) Start() error {
 	// target has an exact watch, and every canonical endpoint is known before
 	// the first adopted map is changed. Store changes are reversible here.
 	for _, resource := range resources {
-		if resource.canonicalDNSAddress == resource.originalDNSAddress && !resource.pinIdentityChanged {
+		if resource.canonicalDNSAddress == resource.originalDNSAddress && !resource.pinIdentityChanged && !resource.targetChanged {
 			continue
 		}
 		resource.state.info.DnsAddress = resource.canonicalDNSAddress
@@ -1102,12 +1126,54 @@ type restoreAbortError struct{ err error }
 func (e *restoreAbortError) Error() string { return e.err.Error() }
 func (e *restoreAbortError) Unwrap() error { return e.err }
 
+// restoredCgroupPath returns the real path of the cgroup that a saved attachment
+// belongs to. While the cgroup in the pinned links exists, its ID decides, because
+// target may lead elsewhere by now. Once that cgroup is gone, the attachment
+// belongs to the one that target leads to, so a replacement gets a filter. If the
+// real path does not lead to that cgroup, as with a path from another mount
+// namespace, it returns target, and the checks that follow decide.
+func (s *Server) restoredCgroupPath(pinDir, target string) string {
+	if pinDir != "" {
+		id, err := s.pinnedCgroupID(pinDir)
+		if err != nil {
+			return target
+		}
+		if id != 0 {
+			path, err := s.findCgroup(id, target)
+			if err == nil {
+				return s.pathOrTarget(path, id, target)
+			}
+			if !errors.Is(err, filter.ErrCgroupGone) {
+				s.logger.Warn().Err(err).Str("cgroup", target).Msg(cgroupLookupFailed)
+				return target
+			}
+		}
+	}
+	dir, path, id, err := s.openCgroup(target)
+	if err != nil {
+		return target
+	}
+	_ = dir.Close()
+	return s.pathOrTarget(path, id, target)
+}
+
+// pathOrTarget returns path if it leads to the cgroup with this ID, and target
+// otherwise.
+func (s *Server) pathOrTarget(path string, id uint64, target string) string {
+	if current, err := s.targetIdentity(apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP, path); err != nil || current != id {
+		return target
+	}
+	return path
+}
+
+const cgroupLookupFailed = "cannot look up the cgroup by ID; once it is deleted, its attachment stays until you detach it or restart the daemon"
+
 // provePinnedStateSafeForStaleCleanup is the destructive-cleanup gate for a
 // missing target. Target absence alone says nothing about whether a pin
 // directory is a future schema, a crash-partial migration, or a mixed live
 // set. Only a complete current schema whose maps/links and target identities
 // are coherent may be removed automatically.
-func (s *Server) provePinnedStateSafeForStaleCleanup(pinDir string) error {
+func (s *Server) provePinnedStateSafeForStaleCleanup(pinDir, target string) error {
 	if pinDir == "" {
 		return nil
 	}
@@ -1117,7 +1183,7 @@ func (s *Server) provePinnedStateSafeForStaleCleanup(pinDir string) error {
 		}
 		return fmt.Errorf("checking pin dir %s before stale cleanup: %w", pinDir, err)
 	}
-	state, err := s.inspectPinSchema(pinDir)
+	state, err := s.inspectPinSchema(pinDir, target)
 	if err != nil {
 		return fmt.Errorf("inspecting pin dir %s before stale cleanup: %w", pinDir, err)
 	}
@@ -1155,7 +1221,7 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 				// Target absence never outranks schema safety. A future,
 				// uncommitted, or incoherent pin set is preserved even when the
 				// persisted target name no longer resolves.
-				if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir); schemaErr != nil {
+				if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir, target); schemaErr != nil {
 					return nil, false, &restoreAbortError{err: schemaErr}
 				}
 				s.logger.Warn().Str("id", id).Str("target", target).
@@ -1188,7 +1254,7 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 					// The target vanished during adoption. Let Start route the row
 					// through stale-target cleanup only after independently proving
 					// the complete current pin schema is coherent.
-					if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir); schemaErr != nil {
+					if schemaErr := s.provePinnedStateSafeForStaleCleanup(pinDir, target); schemaErr != nil {
 						return nil, false, &restoreAbortError{err: errors.Join(lerr, schemaErr)}
 					}
 					return nil, false, lerr
@@ -1198,7 +1264,7 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 				// its name, so the old pins can go like those of any replaced target.
 				detached := false
 				if errors.Is(lerr, filter.ErrPinnedSchemaIncompatible) {
-					state, inspectErr := s.inspectPinSchema(pinDir)
+					state, inspectErr := s.inspectPinSchema(pinDir, target)
 					detached = inspectErr == nil && state == filter.PinnedSchemaDetached
 				}
 				if !detached &&
@@ -1212,6 +1278,13 @@ func (s *Server) restoreFilter(id, pinDir, target string, attachType apiv1.Attac
 					// A second interface can take the old name while the
 					// original link remains live. Never transfer its policy.
 					return nil, false, &restoreAbortError{err: fmt.Errorf("preserving TC pins for %q, restore the original interface name before restarting: %w", target, lerr)}
+				}
+				if errors.Is(lerr, filter.ErrPinnedTargetMismatch) {
+					// The path leads to another cgroup. The pins may still
+					// filter the original one.
+					if err := s.provePinnedStateSafeForStaleCleanup(pinDir, target); err != nil {
+						return nil, false, &restoreAbortError{err: fmt.Errorf("preserving pins of %q: %w", target, errors.Join(lerr, err))}
+					}
 				}
 				s.logger.Warn().Err(lerr).Str("id", id).Str("pin_dir", pinDir).
 					Msg("pinned BPF state is explicitly invalid or targets a replaced object; discarding pins and recreating empty filter")
@@ -1346,6 +1419,10 @@ var errTargetIdentityChanged = errors.New("target identity changed")
 // ambiguous and must retain the durable attachment for a later retry.
 func isExplicitTargetStale(err error) bool {
 	return isExplicitTargetNotFound(err) || errors.Is(err, errTargetIdentityChanged)
+}
+
+func fdPath(f *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d", f.Fd())
 }
 
 func (s *Server) validateTargetIdentity(attachType apiv1.AttachmentType, target string, expected uint64) error {
@@ -1617,6 +1694,26 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 		direction = req.TcDirection
 		if direction == apiv1.TcDirection_TC_DIRECTION_UNSPECIFIED {
 			direction = apiv1.TcDirection_TC_DIRECTION_EGRESS
+		}
+	}
+
+	// A cgroup is opened once. Its real path identifies the attachment, and the
+	// filter attaches through the open directory, so a path that changes in the
+	// meantime cannot lead them to different cgroups.
+	attachPath := target
+	var expectedIdentity uint64
+	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_CGROUP {
+		dir, realPath, identity, err := s.openCgroup(target)
+		if err != nil {
+			return nil, fmt.Errorf("resolving target identity before filter attachment: %w", err)
+		}
+		defer dir.Close()
+		if dir != nil {
+			attachPath = fdPath(dir)
+		}
+		target, expectedIdentity = realPath, identity
+		if _, err := s.findCgroup(identity, realPath); err != nil {
+			s.logger.Warn().Err(err).Str("cgroup", realPath).Msg(cgroupLookupFailed)
 		}
 	}
 
@@ -1897,20 +1994,21 @@ func (s *Server) Attach(ctx context.Context, req *apiv1.AttachRequest) (resp *ap
 		retErr = errors.Join(retErr, errors.Join(cleanupErrs...))
 	}()
 
-	expectedIdentity, err := s.targetIdentity(attachType, target)
-	if err != nil {
-		return nil, fmt.Errorf("resolving target identity before filter attachment: %w", err)
-	}
-
-	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC && s.watcher.watchingInterface(expectedIdentity) {
-		return nil, fmt.Errorf("interface %s (ifindex %d) already attached", target, expectedIdentity)
+	if attachType == apiv1.AttachmentType_ATTACHMENT_TYPE_TC {
+		expectedIdentity, err = s.targetIdentity(attachType, target)
+		if err != nil {
+			return nil, fmt.Errorf("resolving target identity before filter attachment: %w", err)
+		}
+		if s.watcher.watchingInterface(expectedIdentity) {
+			return nil, fmt.Errorf("interface %s (ifindex %d) already attached", target, expectedIdentity)
+		}
 	}
 
 	// Every staged fresh filter begins fail-closed. It is transitioned to the
 	// no-CP initial mode only at the final commit; a CP ack applies its desired
 	// mode itself. Thus even combined SetMode+Detach rollback failures cannot
 	// leave newly-created enforcement effective DISABLED.
-	ebpfFilter, err = s.newFilter(s.pinDirFor(id), target, attachType, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, direction, s.maxRuleEntries)
+	ebpfFilter, err = s.newFilter(s.pinDirFor(id), attachPath, attachType, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL, direction, s.maxRuleEntries)
 	if err != nil {
 		return nil, fmt.Errorf("creating eBPF filter: %w", err)
 	}

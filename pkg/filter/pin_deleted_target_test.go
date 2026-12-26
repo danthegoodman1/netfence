@@ -14,6 +14,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func pinnedTestCgroup(t *testing.T, pinDir string) string {
@@ -45,9 +46,9 @@ func waitForDetach(t *testing.T, pinDir, name string) {
 	}, 5*time.Second, 5*time.Millisecond)
 }
 
-func requirePinsRefused(t *testing.T, pinDir string, before []string) {
+func requirePinsRefused(t *testing.T, pinDir, target string, before []string) {
 	t.Helper()
-	state, err := InspectStalePins(pinDir)
+	state, err := InspectStalePins(pinDir, target)
 	require.Error(t, err)
 	require.NotEqual(t, PinnedSchemaDetached, state)
 	require.Equal(t, before, pinDirectoryNames(t, pinDir))
@@ -56,13 +57,9 @@ func requirePinsRefused(t *testing.T, pinDir string, before []string) {
 func TestStalePinsOfDeletedCgroup(t *testing.T) {
 	pinDir := filepath.Join(pinTestRoot(t), "att")
 	cgroup := pinnedTestCgroup(t, pinDir)
-	state, err := InspectStalePins(pinDir)
-	require.NoError(t, err)
-	require.Equal(t, PinnedSchemaCurrent, state)
-
 	require.NoError(t, os.Remove(cgroup))
 	waitForDetach(t, pinDir, pinLinkConnect4)
-	state, err = InspectStalePins(pinDir)
+	state, err := InspectStalePins(pinDir, cgroup)
 	require.NoError(t, err)
 	require.Equal(t, PinnedSchemaDetached, state)
 	_, err = InspectPinnedSchema(pinDir)
@@ -134,7 +131,7 @@ func TestStalePinsOfDeletedCgroupKeepOtherChecks(t *testing.T) {
 			check := damage(t, pinDir)
 			require.NoError(t, os.Remove(cgroup))
 			waitForDetach(t, pinDir, pinLinkConnect6)
-			requirePinsRefused(t, pinDir, pinDirectoryNames(t, pinDir))
+			requirePinsRefused(t, pinDir, cgroup, pinDirectoryNames(t, pinDir))
 			check()
 		})
 	}
@@ -149,11 +146,82 @@ func TestStalePinsWhileKernelReleasesCgroup(t *testing.T) {
 		cgroup := pinnedTestCgroup(t, pinDir)
 		require.NoError(t, os.Remove(cgroup))
 		require.Eventually(t, func() bool {
-			state, err := InspectStalePins(pinDir)
+			state, err := InspectStalePins(pinDir, cgroup)
 			require.NoError(t, err)
 			return state == PinnedSchemaDetached
 		}, 5*time.Second, time.Microsecond)
 		require.NoError(t, os.RemoveAll(pinDir))
+	}
+}
+
+// The cgroup is alive although the target path does not lead to it. Its filter
+// still works, so the pins must stay.
+func TestStalePinsOfLiveCgroup(t *testing.T) {
+	pinDir := filepath.Join(pinTestRoot(t), "att")
+	cgroup := pinnedTestCgroup(t, pinDir)
+	other, err := os.MkdirTemp("/sys/fs/cgroup", "netfence-other-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(other) })
+	before := pinDirectoryNames(t, pinDir)
+	for name, target := range map[string]string{
+		"path resolves":                     cgroup,
+		"path is missing":                   filepath.Join(other, "missing", "child"),
+		"path leads to another cgroup":      other,
+		"path is outside the cgroup system": filepath.Join(t.TempDir(), "missing"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			requirePinsRefused(t, pinDir, target, before)
+			require.Equal(t, 1, queryCgroupProgCount(t, cgroup, ebpf.AttachCGroupInet4Connect))
+		})
+	}
+}
+
+// The kernel knows a cgroup by its ID until rmdir, whatever path is given.
+func TestFindCgroup(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("test requires root")
+	}
+	outside := filepath.Join(t.TempDir(), "missing")
+	for range 200 {
+		cgroup, err := os.MkdirTemp("/sys/fs/cgroup", "netfence-find-")
+		require.NoError(t, err)
+		id, err := currentCgroupID(cgroup)
+		require.NoError(t, err)
+		for _, near := range []string{cgroup, outside} {
+			path, err := FindCgroup(id, near)
+			require.NoError(t, err)
+			require.Equal(t, cgroup, path)
+		}
+		require.NoError(t, os.Remove(cgroup))
+		for _, near := range []string{cgroup, outside} {
+			_, err := FindCgroup(id, near)
+			require.ErrorIs(t, err, ErrCgroupGone, "right after rmdir")
+		}
+	}
+}
+
+// An open directory keeps a deleted cgroup reachable, as an ID does on kernels
+// before 6.1.
+func TestCgroupDeleted(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("test requires root")
+	}
+	cgroup, err := os.MkdirTemp("/sys/fs/cgroup", "netfence-deleted-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(cgroup) })
+	for _, path := range []string{"/sys/fs/cgroup", cgroup} {
+		dir, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer unix.Close(dir)
+		deleted, err := cgroupDeleted(dir)
+		require.NoError(t, err)
+		require.False(t, deleted, path)
+		if path == cgroup {
+			require.NoError(t, os.Remove(cgroup))
+			deleted, err = cgroupDeleted(dir)
+			require.NoError(t, err)
+			require.True(t, deleted)
+		}
 	}
 }
 
@@ -187,16 +255,16 @@ func TestStalePinsOfDeletedInterface(t *testing.T) {
 		require.NoError(t, clone.Close())
 
 		before := pinDirectoryNames(t, pinDir)
-		requirePinsRefused(t, pinDir, before) // the interface is still there
+		requirePinsRefused(t, pinDir, iface, before) // the interface is still there
 		ip("del", iface)
 		waitForDetach(t, pinDir, pinLinkTCX)
-		state, err := InspectStalePins(pinDir)
+		state, err := InspectStalePins(pinDir, iface)
 		require.NoError(t, err)
 		require.Equal(t, PinnedSchemaDetached, state)
 		_, err = InspectPinnedSchema(pinDir)
 		require.ErrorIs(t, err, ErrPinnedSchemaIncompatible)
 		waitForDetach(t, damaged, pinLinkTCX)
-		requirePinsRefused(t, damaged, pinDirectoryNames(t, damaged))
+		requirePinsRefused(t, damaged, iface, pinDirectoryNames(t, damaged))
 
 		// A new interface with the name has no filter, so adoption must fail.
 		ip("add", iface, "type", "dummy")
