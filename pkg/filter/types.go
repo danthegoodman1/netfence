@@ -224,6 +224,10 @@ type PinnedSchemaState uint8
 const (
 	PinnedSchemaUncommitted PinnedSchemaState = iota
 	PinnedSchemaCurrent
+	// PinnedSchemaDetached is a complete current pin set that filters nothing:
+	// the kernel detached every link when their cgroup or interface was
+	// deleted. Only InspectStalePins reports it.
+	PinnedSchemaDetached
 )
 
 // ParseCIDR is a helper that parses a CIDR string (or single IP)
