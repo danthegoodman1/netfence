@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -272,5 +273,42 @@ func TestRecordingFilterPins(t *testing.T) {
 				require.NoError(t, f.Detach())
 			})
 		}
+	}
+}
+
+// TestStaleRecordingPinsOfDeletedTarget deletes the target of a recording filter.
+// Its pins may go only after the kernel has detached every link.
+func TestStaleRecordingPinsOfDeletedTarget(t *testing.T) {
+	root, iface := pinTestRoot(t), fmt.Sprintf("nfused%d", os.Getpid()%1_000_000)
+	cgroup, err := os.MkdirTemp("/sys/fs/cgroup", "netfence-use-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(cgroup) })
+	pinTestIPCommand(t, "link", "add", iface, "type", "dummy")
+	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", iface).Run() })
+	for _, target := range []struct {
+		name, link string
+		create     func(Options) (Filter, error)
+		remove     func()
+	}{
+		{"cgroup", pinLinkConnect4, func(opts Options) (Filter, error) {
+			return NewCgroupFilterWithOptions(cgroup, ModeAllowlist, DefaultCarveouts(), opts)
+		}, func() { require.NoError(t, os.Remove(cgroup)) }},
+		{"tc", pinLinkTCX, func(opts Options) (Filter, error) {
+			return NewTCFilterWithOptions(iface, ModeAllowlist, DirectionEgress, DefaultCarveouts(), opts)
+		}, func() { pinTestIPCommand(t, "link", "del", iface) }},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			dir := filepath.Join(root, target.name)
+			f, err := target.create(Options{RecordDNSUse: true, PinDir: dir})
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			state, _ := InspectStalePins(dir)
+			require.Equal(t, PinnedSchemaCurrent, state)
+			target.remove()
+			waitForDetach(t, dir, target.link)
+			state, err = InspectStalePins(dir)
+			require.NoError(t, err)
+			require.Equal(t, PinnedSchemaDetached, state)
+		})
 	}
 }
