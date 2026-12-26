@@ -221,7 +221,7 @@ func TestCgroupProtectedLPMPressureFailsClosedAndRecoversTraffic(t *testing.T) {
 	unrelatedPort, closeUnrelated := listenTCP(t, unrelatedIP)
 	defer closeUnrelated()
 
-	cgroupPath, cleanupCgroup := setupTestCgroup(t, "netfence-protected-pressure")
+	cgroupPath, cleanupCgroup := setupTestCgroup(t, fmt.Sprintf("netfence-protected-pressure-%d", time.Now().UnixNano()))
 	defer cleanupCgroup()
 	for ip, port := range map[string]string{oldIP: oldPort, newIP: newPort, unrelatedIP: unrelatedPort} {
 		require.True(t, runInCgroup(cgroupPath, ip+" "+port), "cgroup pressure topology is broken for %s", ip)
