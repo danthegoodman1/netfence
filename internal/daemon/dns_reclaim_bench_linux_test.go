@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -42,15 +43,23 @@ func startDNSHostUpstream(tb testing.TB, addresses int) string {
 	return conn.LocalAddr().String()
 }
 
+// dnsSilentWorkload reads the recorded uses of a filter which has no workload.
+type dnsSilentWorkload struct{ dnsUseRecorder }
+
+func (w dnsSilentWorkload) DNSUnusedFor(addr netip.Addr) (time.Duration, error) {
+	_, err := w.dnsUseRecorder.DNSUnusedFor(addr)
+	return time.Hour, err
+}
+
 // newDNSHostResolver serves an attachment at the stock ownership limits from
 // real BPF exact maps. resolve asks for host i over UDP, step after the previous
-// question, and times the answer.
-func newDNSHostResolver(tb testing.TB, addresses int, step time.Duration, churn dnsChurnLimits) (m *dnsOwnershipManager, resolve func(i int) (rcode int, elapsed time.Duration)) {
+// question, and times the answer. Hosts give way after idleAfter if that is set.
+func newDNSHostResolver(tb testing.TB, addresses int, step time.Duration, churn dnsChurnLimits, idleAfter time.Duration) (m *dnsOwnershipManager, resolve func(i int) (rcode int, elapsed time.Duration)) {
 	tb.Helper()
 	daemonServer, _, id, _, dnsServer := newTestServerWithAttachment(tb)
 	clock := newFakeClock()
 	daemonServer.now = clock.Now
-	f, err := filter.NewTCFilter("lo", filter.ModeDisabled, filter.DirectionEgress, filter.DefaultCarveouts())
+	f, err := filter.NewTCFilterWithOptions("lo", filter.ModeDisabled, filter.DirectionEgress, filter.DefaultCarveouts(), filter.Options{RecordDNSUse: idleAfter != 0})
 	if err != nil {
 		tb.Skipf("loading TC BPF objects: %v", err)
 	}
@@ -59,6 +68,7 @@ func newDNSHostResolver(tb testing.TB, addresses int, step time.Duration, churn 
 	if err != nil {
 		tb.Fatal(err)
 	}
+	m.evictIdleAfter, m.dnsUse = idleAfter, dnsSilentWorkload{f}
 	sink := dnsServer.sink.(*dnsFilterSink)
 	sink.filter, sink.manager = f, m
 	daemonServer.attachments[id].filter = f
@@ -90,7 +100,7 @@ func newDNSHostResolver(tb testing.TB, addresses int, step time.Duration, churn 
 func BenchmarkDNSKernelQueryEvicting(b *testing.B) {
 	for _, addresses := range []int{1, 4} {
 		b.Run(fmt.Sprintf("keys%d", 1024*addresses), func(b *testing.B) {
-			m, resolve := newDNSHostResolver(b, addresses, time.Millisecond, dnsChurnLimits{maxUnits: math.MaxUint32, window: time.Minute})
+			m, resolve := newDNSHostResolver(b, addresses, time.Millisecond, dnsChurnLimits{maxUnits: math.MaxUint32, window: time.Minute}, 0)
 			for host := range 1024 {
 				resolve(host)
 			}
@@ -107,6 +117,25 @@ func BenchmarkDNSKernelQueryEvicting(b *testing.B) {
 			slices.Sort(samples)
 			for _, p := range []int{50, 99} {
 				b.ReportMetric(float64(samples[(len(samples)-1)*p/100]), fmt.Sprintf("p%d-ns/query", p))
+			}
+		})
+	}
+}
+
+// TestDNSResolverEvictsIdleHosts resolves 20 new hosts a second over UDP, with
+// two addresses each, and counts the answers of the third minute.
+func TestDNSResolverEvictsIdleHosts(t *testing.T) {
+	for idleAfter, want := range map[time.Duration]int{0: 27, time.Minute: 1024} {
+		t.Run(idleAfter.String(), func(t *testing.T) {
+			_, resolve := newDNSHostResolver(t, 2, 50*time.Millisecond, dnsChurnLimits{maxUnits: 8192, window: time.Minute}, idleAfter)
+			answered := 0
+			for host := range 3 * 1200 {
+				if rcode, _ := resolve(host); host >= 2*1200 && rcode == dns.RcodeSuccess {
+					answered++
+				}
+			}
+			if answered < want-3 || answered > want+3 {
+				t.Fatalf("answered %d new hosts in the third minute, want %d", answered, want)
 			}
 		})
 	}

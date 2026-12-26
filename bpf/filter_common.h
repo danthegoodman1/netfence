@@ -38,12 +38,21 @@ LPM_MAP(denied_ipv6, struct ipv6_lpm_key);
 
 // DNS-derived hosts live in separate HASH maps. Userspace owns deterministic
 // TTL/LRU reclamation; the kernel never evicts protected LPM entries.
+//
+// A RECORD_DNS_USE build keeps the CLOCK_MONOTONIC_COARSE time of each host's
+// last use in its value. Other builds ignore the value.
+#ifdef RECORD_DNS_USE
+#define DNS_VALUE __u64
+#else
+#define DNS_VALUE __u8
+#endif
+
 #define EXACT_MAP(name, size)                      \
 struct {                                           \
     __uint(type, BPF_MAP_TYPE_HASH);               \
     __uint(max_entries, 4096);                     \
     __type(key, __u8[size]);                       \
-    __type(value, __u8);                           \
+    __type(value, DNS_VALUE);                      \
 } name SEC(".maps")
 
 EXACT_MAP(dns_allowed_ipv4, 4);
@@ -173,6 +182,21 @@ static __always_inline int is_carved_out_v6(const __u8 *addr)
            ((carveout_flags & CARVEOUT_MULTICAST_V6) && is_link_local_multicast_v6(addr));
 }
 
+// A use this soon after the recorded one leaves the value alone, so CPUs which
+// send to one host share its cache line.
+#define DNS_USE_STEP_NS 1000000000ULL
+
+static __always_inline int dns_allowed(void *exact, const __u8 *addr)
+{
+    DNS_VALUE *used = bpf_map_lookup_elem(exact, addr);
+    if (!used) return 0;
+#ifdef RECORD_DNS_USE
+    __u64 now = bpf_ktime_get_coarse_ns();
+    if (now - *used >= DNS_USE_STEP_NS) *used = now;
+#endif
+    return 1;
+}
+
 // Hook-independent destination verdict. Returns one to allow and zero to
 // block; hook glue converts that result to its native return code.
 static __always_inline int filter_ipv4_address(const __u8 *addr, __u8 mode)
@@ -194,7 +218,7 @@ static __always_inline int filter_ipv4_address(const __u8 *addr, __u8 mode)
     if (mode == 1) {
         // Either tier allows. The constant-time hash lookup spares
         // DNS-resolved destinations the longer trie walk.
-        if (bpf_map_lookup_elem(&dns_allowed_ipv4, addr) ||
+        if (dns_allowed(&dns_allowed_ipv4, addr) ||
             bpf_map_lookup_elem(&allowed_ipv4, &key)) {
             increment_stat(0);
             return 1;
@@ -229,7 +253,7 @@ static __always_inline int filter_ipv6_address(const __u8 *addr, __u8 mode)
     struct ipv6_lpm_key key = {.prefixlen = 128};
     __builtin_memcpy(key.addr, addr, sizeof(key.addr));
     if (mode == 1) {
-        if (bpf_map_lookup_elem(&dns_allowed_ipv6, addr) ||
+        if (dns_allowed(&dns_allowed_ipv6, addr) ||
             bpf_map_lookup_elem(&allowed_ipv6, &key)) {
             increment_stat(0);
             return 1;

@@ -38,7 +38,21 @@ const (
 	pinLinkTCX      = "link_tcx"
 )
 
-const currentPinSchemaVersion uint32 = 2
+// Every committed pin set has one of these versions. In the recording one, each
+// value of the two exact maps holds the time of the last use.
+const (
+	currentPinSchemaVersion   uint32 = 2
+	recordingPinSchemaVersion uint32 = 3
+)
+
+// pinSchemaOf returns the version of the pins which a filter built from spec
+// makes.
+func pinSchemaOf(spec *ebpf.CollectionSpec) uint32 {
+	if exact := spec.Maps[pinDNSAllowedIPv4]; exact != nil && exact.ValueSize == 8 {
+		return recordingPinSchemaVersion
+	}
+	return currentPinSchemaVersion
+}
 
 // InspectPinnedSchema checks the structure and coherence of a pin set.
 func InspectPinnedSchema(pinDir string) (PinnedSchemaState, error) {
@@ -73,17 +87,17 @@ func inspectPinnedSchema(pinDir string, staleCleanup bool) (_ PinnedSchemaState,
 			}
 		}()
 	}
-	committed, err := classifyPinnedSchema(marker, present)
+	committed, recording, err := classifyPinnedSchema(marker, present)
 	if err != nil {
 		return PinnedSchemaUncommitted, err
 	}
 	if !committed {
 		return PinnedSchemaUncommitted, nil
 	}
-	return inspectCompleteCommittedPinSet(pinDir, marker, staleCleanup)
+	return inspectCompleteCommittedPinSet(pinDir, marker, recording, staleCleanup)
 }
 
-func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
+func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, recording, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	maps := map[string]*ebpf.Map{pinSchemaVersion: marker}
 	defer func() {
 		for name, m := range maps {
@@ -164,9 +178,9 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, staleCleanu
 	var spec *ebpf.CollectionSpec
 	err = nil
 	if hasTC {
-		spec, err = loadTc()
+		spec, err = tcSpec(recording)
 	} else {
-		spec, err = loadCgroup()
+		spec, err = cgroupSpec(recording)
 	}
 	if err != nil {
 		return PinnedSchemaUncommitted, fmt.Errorf("loading current BPF spec for pin inspection: %w", err)
@@ -360,29 +374,29 @@ func loadOptionalPinnedLink(dir, name string) (link.Link, bool, error) {
 // marker makes every required-object failure non-discardable at its call
 // site. Future/unknown versions abort immediately, before this binary tries
 // names that the newer schema may have renamed or removed.
-func classifyPinnedSchema(marker *ebpf.Map, markerPresent bool) (committed bool, err error) {
+func classifyPinnedSchema(marker *ebpf.Map, markerPresent bool) (committed, recording bool, err error) {
 	if !markerPresent {
-		return false, nil
+		return false, false, nil
 	}
 	version, err := readPinSchemaVersion(marker)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	switch version {
 	case 0:
-		return false, nil
+		return false, false, nil
 	case 1:
-		return false, fmt.Errorf("%w: schema 1 has no resolver isolation; preserve enforcement and explicitly recreate attachments during a controlled upgrade", ErrPinnedSchemaUpgradeRequired)
-	case currentPinSchemaVersion:
-		return true, nil
+		return false, false, fmt.Errorf("%w: schema 1 has no resolver isolation; preserve enforcement and explicitly recreate attachments during a controlled upgrade", ErrPinnedSchemaUpgradeRequired)
+	case currentPinSchemaVersion, recordingPinSchemaVersion:
+		return true, version == recordingPinSchemaVersion, nil
 	default:
-		return false, fmt.Errorf("%w: found version %d, current binary supports %d", ErrPinnedSchemaIncompatible, version, currentPinSchemaVersion)
+		return false, false, fmt.Errorf("%w: found version %d, current binary supports %d and %d", ErrPinnedSchemaIncompatible, version, currentPinSchemaVersion, recordingPinSchemaVersion)
 	}
 }
 
 func pinnedCommittedObjectLoadError(kind, name string, err error) error {
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: committed schema %d is missing pinned %s %s: %w", ErrPinnedSchemaIncompatible, currentPinSchemaVersion, kind, name, err)
+		return fmt.Errorf("%w: committed pin set is missing pinned %s %s: %w", ErrPinnedSchemaIncompatible, kind, name, err)
 	}
 	return fmt.Errorf("loading committed-schema pinned %s %s: %w", kind, name, err)
 }

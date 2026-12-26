@@ -383,6 +383,21 @@ func checkDNSReclaimIndex(m *dnsOwnershipManager) error {
 	}
 	if idx.domains != nil {
 		errs = append(errs, checkDNSReclaimQueue("domains", idx.domains, fresh.domainQueue(graph(dnsPolicyOwner{}))))
+		var active map[string]time.Time
+		if len(idx.aged) != 0 {
+			active = latestDNSActivity(m)
+		}
+		for owner, queue := range idx.aged {
+			var queries []string
+			for query, edges := range fresh.queries {
+				if dnsEdgesOf(edges, owner) {
+					queries = append(queries, query)
+				}
+			}
+			errs = append(errs, checkDNSReclaimQueue("idle "+owner.domain, queue, newDNSReclaimQueue(queries, func(query string) (dnsReclaimRank, bool) {
+				return dnsReclaimRank{stamp: active[query], query: query}, true
+			})))
+		}
 		if !reflect.DeepEqual(idx.queries, fresh.queries) {
 			errs = append(errs, fmt.Errorf("query edges: got %v, want %v", idx.queries, fresh.queries))
 		}

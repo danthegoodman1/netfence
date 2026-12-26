@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -143,6 +144,7 @@ type dnsReclaimIndex struct {
 	queries map[string]map[dnsQueryEdge]struct{}
 	domains *dnsReclaimQueue[string]
 	owners  map[dnsPolicyOwner]*dnsReclaimQueue[netip.Addr]
+	aged    dnsIdleQueues
 }
 
 func newDNSReclaimIndex(m *dnsOwnershipManager) *dnsReclaimIndex {
@@ -233,6 +235,7 @@ func (idx *dnsReclaimIndex) inserted(addr netip.Addr, first, key dnsOwnershipKey
 				idx.domains.touch(query)
 			}
 		}
+		idx.aged.inserted(idx.queries, key)
 	}
 	idx.owners[first.owner].touch(addr)
 	idx.owners[key.owner].touch(addr)
@@ -251,6 +254,7 @@ func (idx *dnsReclaimIndex) released(addr netip.Addr, key dnsOwnershipKey, owned
 			delete(idx.queries, key.query)
 			idx.domains.remove(key.query)
 		}
+		idx.aged.released(edges, key.query)
 	}
 	if owned {
 		idx.owners[key.owner].touch(addr)
@@ -283,7 +287,7 @@ type dnsReclaimPlan struct {
 	now      time.Time
 	edge     dnsOwnershipKey
 	incoming map[netip.Addr]time.Time
-	victim   string // the query which loses every edge
+	victims  []string // the queries which lose every edge
 
 	keys                     [2]uint64 // per family
 	edges, domains, ownerIPs uint64
@@ -332,8 +336,11 @@ func (m *dnsOwnershipManager) planIndexed(edge dnsOwnershipKey, deadlines map[ne
 	}
 	p.idx = m.reclaim
 	p.idx.used = now
-	if !p.reclaim() {
-		m.reclaim, m.reclaimRest = nil, dnsReclaimRestPlans
+	// The full plan of an audit knows nothing of idle hosts.
+	if !p.reclaim(m.evictIdleAfter != 0 && (m.reclaimPlans+1)%dnsReclaimAuditPeriod != 0) {
+		if m.reclaim = nil; m.evictIdleAfter == 0 { // only the index can spare hosts in use
+			m.reclaimRest = dnsReclaimRestPlans
+		}
 		return nil
 	}
 	m.reclaimPlans++
@@ -370,11 +377,15 @@ func (p *dnsReclaimPlan) fits() bool {
 }
 
 // reclaim selects the expired edges and the victims, and reports whether the
-// result meets every limit.
-func (p *dnsReclaimPlan) reclaim() bool {
+// result meets every limit. If idleFirst, hosts which have been idle for
+// dnsIdleLeast make as much room as they can.
+func (p *dnsReclaimPlan) reclaim(idleFirst bool) bool {
 	m := p.m
 	if !p.now.Before(p.idx.due) && !p.scan() {
 		return false
+	}
+	if idleFirst {
+		p.evictIdle(p.now, dnsIdleLeast)
 	}
 	if p.overDomains() {
 		q := p.idx.domainQueue(p)
@@ -411,7 +422,7 @@ func (p *dnsReclaimPlan) evictQuery(query string) {
 	if _, configured := p.m.policyDomains[query]; configured {
 		return
 	}
-	p.victim = query
+	p.victims = append(p.victims, query)
 	for edge := range p.idx.queries[query] {
 		key := dnsOwnershipKey{query: query, owner: edge.owner}
 		if deadline, _ := p.m.entries[edge.addr].owners.get(key); !dnsDeadlineExpired(deadline, p.now) {
@@ -536,9 +547,9 @@ func (p *dnsReclaimPlan) evict(addr netip.Addr, key dnsOwnershipKey) {
 	}
 }
 
-// keeps reports whether an edge outlives the expiry and the victim so far.
+// keeps reports whether an edge outlives the expiry and the victims so far.
 func (p *dnsReclaimPlan) keeps(key dnsOwnershipKey, deadline time.Time) bool {
-	return !dnsDeadlineExpired(deadline, p.now) && (p.victim == "" || key.query != p.victim)
+	return !dnsDeadlineExpired(deadline, p.now) && !slices.Contains(p.victims, key.query)
 }
 
 // rankQuery ranks a query by its newest edge. This avoids partially destroying

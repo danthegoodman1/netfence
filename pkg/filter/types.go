@@ -171,6 +171,13 @@ type Options struct {
 	// userspace LRU policy, while authoritative CIDRs and denies are protected.
 	MaxDNSRuleEntries uint32
 
+	// RecordDNSUse makes the program record when the workload last used each
+	// DNS-allowed address, for DNSUnusedFor. That costs a clock read per packet
+	// or socket call to such an address, and one write a second. The choice lasts
+	// as long as the attachment. Pins of a recording filter have a schema version
+	// of their own, which releases without this option refuse to adopt.
+	RecordDNSUse bool
+
 	// PinDir, when non-empty, pins the filter's links and maps to this
 	// directory (which must live on a bpffs mount). Pinned state is held by
 	// the kernel independent of the creating process: enforcement survives

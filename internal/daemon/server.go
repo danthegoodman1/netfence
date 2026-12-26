@@ -56,6 +56,8 @@ type Server struct {
 	janitorStopOnce    sync.Once
 	janitorWG          sync.WaitGroup
 
+	// dnsEvictIdleAfter is dns.evict_idle_after; zero turns idle eviction off.
+	dnsEvictIdleAfter time.Duration
 	// dnsMinFilterTTL floors the lifetime of DNS-resolved IPs in the filter
 	// (see config dns.min_filter_ttl).
 	dnsMinFilterTTL time.Duration
@@ -527,6 +529,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		ttlJanitorInterval:   janitorInterval,
 		janitorStop:          make(chan struct{}),
 		dnsMinFilterTTL:      dnsMinFilterTTL,
+		dnsEvictIdleAfter:    cfg.DNS.EvictIdleAfter,
 		dnsListenIP:          dnsListenIP,
 		defaultDNSUpstream:   defaultUpstreams[0],
 		maxRuleEntries:       maxRuleEntries,
@@ -537,7 +540,7 @@ func NewServer(cfg *config.Config, st *store.Store, logger zerolog.Logger, versi
 		pinRoot:              pinRoot,
 		detachOnStop:         cfg.Filter.DetachOnStop,
 		newFilter: func(pinDir, target string, attachType apiv1.AttachmentType, mode apiv1.PolicyMode, direction apiv1.TcDirection, maxRules uint32) (filter.Filter, error) {
-			return createFilter(pinDir, target, attachType, mode, direction, maxRules, maxDNSRuleEntries)
+			return createFilter(pinDir, target, attachType, mode, direction, maxRules, maxDNSRuleEntries, cfg.DNS.EvictIdleAfter != 0)
 		},
 		loadPinnedFilter: func(pinDir, target string, attachType apiv1.AttachmentType, direction apiv1.TcDirection) (filter.Filter, error) {
 			return loadPinnedFilterWithOptions(pinDir, target, attachType, direction, maxDNSRuleEntries)

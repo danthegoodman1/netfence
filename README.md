@@ -176,6 +176,10 @@ dns:
   # DnsConfig.max_churn_units may only lower the daemon ceiling.
   max_churn_units: 8192
   churn_window: 1m
+  # Once the planning allowance is spent, let new hosts replace hosts which
+  # had neither a lookup nor traffic for this long, at least 1s. Zero, the
+  # default, returns SERVFAIL. It applies to attachments created while it is set.
+  evict_idle_after: 0s
 ```
 
 Attach returns the concrete `dns_address`; configure that exact address as the
@@ -325,6 +329,56 @@ transactional physical-churn accounting above. At the default ceilings, the
 allowance admits eight maximum-equivalent graph passes per window; lowering
 `DnsConfig.max_churn_units` retains at least one. Lowering and later raising the
 limit never rescales or forgets active work history.
+
+`dns.evict_idle_after` keeps new hosts resolving after that allowance is spent.
+An admission which meets the tracked-domain or per-policy-domain limit may then
+evict idle hosts, the longest idle first. A host is idle when, for at least the
+setting, nobody has looked it up and the workload has used none of its addresses.
+An attachment at its tracked-domain limit admits about `max_tracked_domains` new
+hosts per `evict_idle_after` while its old ones are idle: 1,024 a minute when the
+setting is `1m`. These evictions spend churn units as usual and read only the
+index, which they may rebuild eight times per churn window. The default, zero,
+turns them off.
+
+The setting can evict hosts which the default would keep. This happens when an
+attachment stays close to its limit and a client looks its hosts up often but
+sends to them rarely. If your set of hosts is steady, raise `max_tracked_domains`
+first.
+
+The attachment type decides what counts as use:
+
+- TC: every packet which the workload sends to the address, including
+  acknowledgements and keepalives.
+- Cgroup: every connect and every send from an unconnected UDP socket. A connected
+  socket keeps working after an eviction. Its host needs a new lookup before the
+  next connect.
+
+An address which another host keeps allowed for at least as long does not count as
+use, because it stays open. Netfence records uses in allowlist mode, the only mode
+which checks DNS addresses. A restart or a change to that mode starts the idle time
+of every address again.
+
+With the setting on, the planning allowance spares hosts in use too. An admission
+which it pays for evicts the longest idle hosts, provided that each has been idle
+for a second. These cases still close an address while a client relies on it:
+
+- An open TC connection sends nothing for longer than the setting, or for longer
+  than every other host while the allowance makes room. Netfence cannot see the
+  socket, which may live in another network namespace or a virtual machine. Choose
+  a time longer than your clients' keepalive interval.
+- A client reuses a cached answer after such a silence. It has to look the host up
+  again, even before the TTL ends.
+- The workload used too many hosts within the last second. The allowance then
+  chooses as it does without the setting.
+- The full plan decides, for one of the reasons above. The setting has no effect
+  there. Hosts with more than four addresses on average meet the per-family limit
+  before the tracked-domain limit.
+- The TTL ends, or the policy changes. Traffic extends neither.
+
+Netfence chooses the recording program when it creates an attachment. An
+attachment created while the setting was zero keeps its program and evicts as if
+the setting were zero. The daemon logs a warning when it restores one with the
+setting on; detach and attach it again to apply the setting.
 
 When no eligible DNS state can satisfy a bound, or either rolling allowance is
 exhausted, Netfence preserves the admitted working set and returns `SERVFAIL`
@@ -694,6 +748,12 @@ or claim they provide resolver isolation. The listener IP, assigned port, and
 reserved port range are immutable for an attachment; changing them likewise
 requires controlled recreation. Compatible schema-2 restart verifies and reuses
 the guard without rewriting it.
+
+Schema 3 marks an attachment created with `dns.evict_idle_after` set. Its two
+DNS exact maps hold the time of each address's last use. The daemon adopts both
+schemas whatever the setting is now. A daemon which supports only schema 2
+preserves schema-3 pins, which keep enforcing, and stops at startup. Detach those
+attachments before you downgrade to one.
 
 Notes on re-adopted state:
 - Every successfully restored attachment is marked for authoritative

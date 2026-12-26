@@ -2,6 +2,8 @@
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror" cgroup ../../bpf/filter_cgroup.c -- -I/usr/include/bpf -I/usr/include
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror" tc ../../bpf/filter_tc.c -- -I/usr/include/bpf -I/usr/include
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -DRECORD_DNS_USE" cgroupRecording ../../bpf/filter_cgroup.c -- -I/usr/include/bpf -I/usr/include
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -DRECORD_DNS_USE" tcRecording ../../bpf/filter_tc.c -- -I/usr/include/bpf -I/usr/include
 
 package filter
 
@@ -12,6 +14,7 @@ import (
 	"net"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // IPv4LPMKey is the key structure for IPv4 LPM trie lookups
@@ -80,6 +83,29 @@ func applyOptions(spec *ebpf.CollectionSpec, opts Options) error {
 type bpfExactDNSBackend struct {
 	ipv4 *ebpf.Map
 	ipv6 *ebpf.Map
+}
+
+// recordsDNSUse reports whether the program of an exact map records each host's
+// last use in it.
+func recordsDNSUse(exact *ebpf.Map) bool {
+	return exact != nil && exact.ValueSize() == 8
+}
+
+// newRuleValue returns room for one value of a rule map.
+func newRuleValue(rules *ebpf.Map) any {
+	if recordsDNSUse(rules) {
+		return new(uint64)
+	}
+	return new(uint8)
+}
+
+// dnsUseClock reads the clock with which the program records uses, in nanoseconds.
+func dnsUseClock() (uint64, error) {
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC_COARSE, &now); err != nil {
+		return 0, fmt.Errorf("reading the monotonic clock: %w", err)
+	}
+	return uint64(now.Nano()), nil
 }
 
 type bpfProtectedRuleBackend struct {
@@ -267,12 +293,12 @@ func (b bpfExactDNSBackend) keys(family exactIPFamily) ([]exactIPKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	var value uint8
+	value := newRuleValue(m)
 	var out []exactIPKey
 	if family == exactIPv4 {
 		var raw [4]byte
 		iter := m.Iterate()
-		for iter.Next(&raw, &value) {
+		for iter.Next(&raw, value) {
 			var key exactIPKey
 			key.family = exactIPv4
 			copy(key.addr[:4], raw[:])
@@ -284,7 +310,7 @@ func (b bpfExactDNSBackend) keys(family exactIPFamily) ([]exactIPKey, error) {
 	} else {
 		var raw [16]byte
 		iter := m.Iterate()
-		for iter.Next(&raw, &value) {
+		for iter.Next(&raw, value) {
 			var key exactIPKey
 			key.family = exactIPv6
 			copy(key.addr[:], raw[:])
@@ -334,7 +360,14 @@ func (b bpfExactDNSBackend) put(key exactIPKey) error {
 	if err != nil {
 		return err
 	}
-	return m.Put(raw, uint8(1))
+	if !recordsDNSUse(m) {
+		return m.Put(raw, uint8(1))
+	}
+	now, err := dnsUseClock() // a new host counts as used
+	if err != nil {
+		return err
+	}
+	return m.Put(raw, now)
 }
 
 func (b bpfExactDNSBackend) delete(key exactIPKey) error {
@@ -369,11 +402,11 @@ func (b bpfExactDNSBackend) contains(key exactIPKey) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	var value uint8
+	value := newRuleValue(m)
 	if key.family == exactIPv4 {
-		err = m.Lookup([4]byte(key.addr[:4]), &value)
+		err = m.Lookup([4]byte(key.addr[:4]), value)
 	} else {
-		err = m.Lookup(key.addr, &value)
+		err = m.Lookup(key.addr, value)
 	}
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return false, nil

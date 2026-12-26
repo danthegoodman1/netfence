@@ -607,7 +607,11 @@ type dnsOwnershipManager struct {
 	reclaim             *dnsReclaimIndex // nil until an admission needs it
 	reclaimRest         int              // plans which must leave the index alone
 	reclaimPlans        uint64
-	reclaimOff          bool // an audit found the index wrong
+	reclaimOff          bool          // an audit found the index wrong
+	evictIdleAfter      time.Duration // zero disables idle eviction
+	dnsUse              dnsUseRecorder
+	idleFilled          time.Time // when idle eviction last filled a queue
+	idleRest            time.Time // idle eviction plans nothing before then
 	workScale           uint32
 	workMaxItems        uint64
 	lastClock           time.Time
@@ -963,6 +967,9 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	workCost := m.slowPlanWorkCost(len(deadlines))
 	workReservation, err := m.workBudget.reserveWork(observedAt, m.currentWorkLimit(), workCost)
 	if err != nil {
+		if idle := m.planIdle(edge, deadlines, observedAt); idle != nil {
+			return m.commitIndexed(idle, observedAt)
+		}
 		return dnsAdmissionOutcome{}, err
 	}
 	m.workBudget.commit(workReservation)
@@ -995,6 +1002,11 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 	evicted, err := selectDNSLRUEvictions(projected, incoming, edge, m.limits, m.policyDomains, m.capacity)
 	if audit {
 		m.reclaim, m.reclaimOff = nil, err != nil || !indexed.matches(projected)
+		if m.evictIdleAfter != 0 { // now let idle hosts make room
+			if indexed = m.planIndexed(edge, deadlines, now); indexed != nil {
+				return m.commitIndexed(indexed, observedAt)
+			}
+		}
 	}
 	if err != nil {
 		return dnsAdmissionOutcome{}, err

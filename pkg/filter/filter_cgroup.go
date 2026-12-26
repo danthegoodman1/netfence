@@ -48,6 +48,15 @@ func (f *CgroupFilter) syncRuleMaps() {
 	})
 }
 
+// cgroupSpec returns the cgroup programs, optionally built to record the use of
+// DNS-allowed hosts.
+func cgroupSpec(recording bool) (*ebpf.CollectionSpec, error) {
+	if recording {
+		return loadCgroupRecording()
+	}
+	return loadCgroup()
+}
+
 // NewCgroupFilter creates a new cgroup-based filter attached to the specified
 // cgroup path. The carve-outs are baked into the program as a load-time
 // constant (see Carveouts / DefaultCarveouts).
@@ -84,7 +93,7 @@ func NewCgroupFilterWithOptions(cgroupPath string, mode PolicyMode, carveouts Ca
 	// Load the eBPF spec and bake the carve-out flags in before load: the
 	// JIT folds the constant, so the per-packet cost is zero, and the value
 	// is per-attachment because each filter loads its own program instance.
-	spec, err := loadCgroup()
+	spec, err := cgroupSpec(opts.RecordDNSUse)
 	if err != nil {
 		return nil, fmt.Errorf("loading cgroup BPF spec: %w", err)
 	}
@@ -178,7 +187,7 @@ func NewCgroupFilterWithOptions(cgroupPath string, mode PolicyMode, carveouts Ca
 		removePinDir: os.RemoveAll,
 	}
 	f.syncRuleMaps()
-	if err := writePinSchemaVersion(f.objs.PinSchemaVersion, currentPinSchemaVersion); err != nil {
+	if err := writePinSchemaVersion(f.objs.PinSchemaVersion, pinSchemaOf(spec)); err != nil {
 		return fail(fmt.Errorf("initializing cgroup pin schema: %w", err), f)
 	}
 
@@ -233,7 +242,7 @@ func loadPinnedCgroupFilter(cgroupPath, pinDir string, originalCarveouts *Carveo
 		return nil, err
 	}
 	f.objs.PinSchemaVersion = marker
-	committed, err := classifyPinnedSchema(marker, markerPresent)
+	committed, recording, err := classifyPinnedSchema(marker, markerPresent)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +298,7 @@ func loadPinnedCgroupFilter(cgroupPath, pinDir string, originalCarveouts *Carveo
 		}
 	}
 	if committed {
-		spec, err := loadCgroup()
+		spec, err := cgroupSpec(recording)
 		if err != nil {
 			return nil, fmt.Errorf("loading current cgroup spec to validate committed pins: %w", err)
 		}
@@ -400,7 +409,7 @@ func loadPinnedCgroupFilter(cgroupPath, pinDir string, originalCarveouts *Carveo
 
 func (f *CgroupFilter) migratePinnedSchema(carveouts Carveouts, opts Options, markerPresent, exact4Present, exact6Present bool, migrationOps pinMigrationOps) (retErr error) {
 	ops := migrationOps.withDefaults()
-	spec, err := loadCgroup()
+	spec, err := cgroupSpec(recordsDNSUse(f.objs.DnsAllowedIpv4) || recordsDNSUse(f.objs.DnsAllowedIpv6))
 	if err != nil {
 		return fmt.Errorf("loading current cgroup BPF spec for pinned migration: %w", err)
 	}
@@ -489,7 +498,7 @@ func (f *CgroupFilter) migratePinnedSchema(carveouts Carveouts, opts Options, ma
 			return fmt.Errorf("verifying pinned cgroup link %s before schema commit: %w", update.name, err)
 		}
 	}
-	if err := ops.writeSchema(upgraded.PinSchemaVersion, currentPinSchemaVersion); err != nil {
+	if err := ops.writeSchema(upgraded.PinSchemaVersion, pinSchemaOf(spec)); err != nil {
 		return fmt.Errorf("committing migrated cgroup pin schema: %w", err)
 	}
 

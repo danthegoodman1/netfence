@@ -9,7 +9,7 @@ import (
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
 
-func createFilter(_, _ string, _ apiv1.AttachmentType, _ apiv1.PolicyMode, _ apiv1.TcDirection, _, _ uint32) (filter.Filter, error) {
+func createFilter(_, _ string, _ apiv1.AttachmentType, _ apiv1.PolicyMode, _ apiv1.TcDirection, _, _ uint32, _ bool) (filter.Filter, error) {
 	return nil, nil
 }
 

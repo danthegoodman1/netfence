@@ -16,9 +16,15 @@ import (
 // Every program must reach an allow trie only after the exact map of the same
 // family. The order is invisible in verdicts, so this walks the bytecode.
 func TestAllowPathsLookUpExactMapBeforeTrie(t *testing.T) {
-	tc, err := loadTc()
+	for _, recording := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recording=%t", recording), func(t *testing.T) { checkAllowPathOrder(t, recording) })
+	}
+}
+
+func checkAllowPathOrder(t *testing.T, recording bool) {
+	tc, err := tcSpec(recording)
 	require.NoError(t, err)
-	cgroup, err := loadCgroup()
+	cgroup, err := cgroupSpec(recording)
 	require.NoError(t, err)
 	for name, check := range map[string]struct {
 		insns    asm.Instructions
@@ -82,10 +88,13 @@ func mapReachable(t *testing.T, insns asm.Instructions, target, barrier string) 
 // Compares kernel verdicts and counters with the policy stated directly, over
 // overlapping random rules in every tier.
 func TestTCVerdictMatchesPolicyModel(t *testing.T) {
-	for _, v6 := range []bool{false, true} {
-		t.Run(fmt.Sprintf("v6=%t", v6), func(t *testing.T) {
+	for _, build := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+		v6, recording := build[0], build[1]
+		t.Run(fmt.Sprintf("v6=%t/recording=%t", v6, recording), func(t *testing.T) {
+			spec, err := tcSpec(recording)
+			require.NoError(t, err)
 			objs := &tcObjects{}
-			require.NoError(t, loadTcObjects(objs, nil))
+			require.NoError(t, spec.LoadAndAssign(objs, nil))
 			t.Cleanup(func() { objs.Close() })
 			f := &TCFilter{objs: objs}
 			f.syncRuleMaps()
