@@ -21,7 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/danthegoodman1/netfence/internal/store"
 	apiv1 "github.com/danthegoodman1/netfence/v1"
@@ -657,9 +659,15 @@ type decidingControlPlane struct {
 	register chan struct{}       // when set, each stream waits here before it starts
 	network  *pausableNetwork    // when set, connections pass through it
 	deciding func(domain string) // when set, runs while the daemon waits for an answer
+
+	// While set, the control plane is down and this serves each stream in its place.
+	front atomic.Pointer[func(grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]) error]
 }
 
 func (cp *decidingControlPlane) Connect(stream grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]) error {
+	if front := cp.front.Load(); front != nil {
+		return (*front)(stream)
+	}
 	if cp.register != nil {
 		<-cp.register
 	}
@@ -667,6 +675,9 @@ func (cp *decidingControlPlane) Connect(stream grpc.BidiStreamingServer[apiv1.Da
 }
 
 func (cp *decidingControlPlane) QueryDns(_ context.Context, req *apiv1.DnsQueryRequest) (*apiv1.DnsQueryResponse, error) {
+	if cp.front.Load() != nil {
+		return nil, status.Error(codes.Unavailable, "no healthy upstream")
+	}
 	cp.asked.Add(1)
 	time.Sleep(cp.delay)
 	if cp.deciding != nil {
@@ -706,10 +717,7 @@ func connectDecidingControlPlane(t testing.TB, server *Server, a *proxyAttachmen
 		t.Cleanup(func() { cancel(); <-done })
 		require.Eventually(t, func() bool {
 			// The last stream's SyncAck counts until the new stream connects.
-			if client.State() != apiv1.ConnectionState_CONNECTION_STATE_CONNECTED {
-				return false
-			}
-			return client.isSynced() || cp.register != nil && server.heldDNSDecisionBytes() == 0
+			return client.State() == apiv1.ConnectionState_CONNECTION_STATE_CONNECTED && (cp.register != nil || client.isSynced())
 		}, 5*time.Second, time.Millisecond)
 		return done
 	}
@@ -725,7 +733,7 @@ func TestDNSDecisionNeedsAcknowledgedStream(t *testing.T) {
 		response: &apiv1.DnsQueryResponse{Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 300, DecisionTtlSeconds: 300},
 		register: make(chan struct{}),
 		deciding: func(domain string) {
-			if domain == "slow.example." && hold.CompareAndSwap(true, false) {
+			if strings.HasPrefix(domain, "slow") && hold.CompareAndSwap(true, false) {
 				asked <- struct{}{}
 				<-answer
 			}
@@ -740,22 +748,27 @@ func TestDNSDecisionNeedsAcknowledgedStream(t *testing.T) {
 	}
 	for stream := range 2 {
 		done := connect()
-		require.EqualValues(t, 1, questions("slow.example"), "stream %d", stream)
-		require.EqualValues(t, 1, questions("early.example"))
-		require.EqualValues(t, 1, questions("early.example"))
+		slow, early := fmt.Sprintf("slow-%d.example", stream), fmt.Sprintf("early-%d.example", stream)
+		if stream != 0 {
+			require.Zero(t, questions("early-0.example"), "the new stream is still silent")
+		}
+		require.EqualValues(t, 1, questions(slow), "stream %d", stream)
+		require.EqualValues(t, 1, questions(early))
+		require.EqualValues(t, 1, questions(early))
 
 		hold.Store(true)
 		answered := make(chan int, 1)
-		go func() { answered <- a.query("slow.example", dns.TypeA).Rcode }()
+		go func() { answered <- a.query(slow, dns.TypeA).Rcode }()
 		<-asked
 		cp.register <- struct{}{}
 		require.Eventually(t, client.isSynced, 5*time.Second, time.Millisecond)
 		answer <- struct{}{}
 		require.Equal(t, dns.RcodeSuccess, <-answered)
-		require.EqualValues(t, 1, questions("early.example"))
-		require.Zero(t, questions("early.example"))
-		require.EqualValues(t, 1, questions("slow.example"))
-		require.Zero(t, questions("slow.example"))
+		require.EqualValues(t, 1, questions("early-0.example"), "the new stream's first message ends earlier lifetimes")
+		require.EqualValues(t, stream, questions(early))
+		require.Zero(t, questions(early))
+		require.EqualValues(t, 1, questions(slow))
+		require.Zero(t, questions(slow))
 
 		cp.conn(stream).killConn()
 		waitDone(t, done, "the stream did not end")
@@ -763,7 +776,7 @@ func TestDNSDecisionNeedsAcknowledgedStream(t *testing.T) {
 }
 
 // A lifetime outlives the stream that carried it, ends on schedule while the
-// control plane is away, and ends at once when a new stream starts.
+// control plane is away, and ends at once when the control plane is back.
 func TestDNSDecisionsAcrossControlPlaneOutage(t *testing.T) {
 	server, clock, a := newProxyFixture(t)
 	cp := &decidingControlPlane{response: &apiv1.DnsQueryResponse{
@@ -795,7 +808,7 @@ func TestDNSDecisionsAcrossControlPlaneOutage(t *testing.T) {
 
 	drop = outage(2)
 	assert.Equal(t, dns.RcodeSuccess, lookup("later.example"))
-	assert.EqualValues(t, 3, cp.asked.Load(), "a new stream ends earlier lifetimes")
+	assert.EqualValues(t, 3, cp.asked.Load(), "the control plane is back")
 
 	// The documented revocation: resend the current mode and wait for its result.
 	assert.Equal(t, dns.RcodeSuccess, lookup("later.example"))

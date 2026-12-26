@@ -299,9 +299,9 @@ func (s *Server) revokeDNSDecisions(id string) (again func()) {
 	return state.dns.decisions.revoke
 }
 
-// revokeAllDNSDecisions runs when a new control-plane stream starts. Commands
-// sent while the daemon was away are lost, so every lifetime granted before the
-// new stream ends with the old one.
+// revokeAllDNSDecisions runs when the control plane first speaks on a new stream.
+// Commands sent while the daemon was away are lost, so every earlier lifetime
+// ends.
 func (s *Server) revokeAllDNSDecisions() {
 	s.dnsDecisions.forgetStream()
 	s.mu.RLock()

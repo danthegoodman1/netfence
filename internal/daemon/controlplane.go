@@ -363,9 +363,6 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 	}
 
 	c.setState(apiv1.ConnectionState_CONNECTION_STATE_CONNECTED)
-	// Earlier lifetimes last until lookups can ask again, and end before the
-	// daemon reads a command from this stream.
-	c.server.revokeAllDNSDecisions()
 	connectedAt = time.Now()
 	c.logger.Info().Msg("connected to control plane")
 
@@ -768,13 +765,19 @@ func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 }
 
 func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.DaemonEvent, apiv1.ControlCommand], epoch uint64, errCh chan<- error) {
-	for {
+	for first := true; ; first = false {
 		cmd, err := stream.Recv()
 		if err != nil {
 			errCh <- err
 			return
 		}
 
+		if first {
+			// Commands sent during the outage are lost, so earlier lifetimes end
+			// before the first command here. Until one arrives, a proxy may have
+			// accepted this stream while the control plane is still down.
+			c.server.revokeAllDNSDecisions()
+		}
 		c.handleCommandForEpoch(cmd, epoch)
 		// Give sendLoop a turn before a burst of commands fills the queue. A
 		// yield never waits for the peer.

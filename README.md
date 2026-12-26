@@ -379,10 +379,12 @@ asking again. Zero or unset means the daemon asks for every lookup.
   decision, up to 120 seconds. The control plane cannot revoke the decision during
   an outage, so grant only what is safe that long. The decision still ends with
   its lifetime.
-- **New streams:** A new stream ends every lifetime granted before it, because
-  commands sent during the outage are lost. The daemon then asks for every lookup
-  until it receives `SyncAck`, and holds no answer to a question it asked before
-  then. Send `SyncAck` once commands can reach the daemon on that stream.
+- **New streams:** The first message on a new stream ends every lifetime granted
+  before it, because commands sent during the outage are lost. Until that message,
+  reuse continues within the limits above: a proxy may have accepted the stream for
+  a control plane that is still down. The daemon holds no answer to a question that
+  it asked before the stream's `SyncAck`. Send `SyncAck` once commands can reach
+  the daemon on that stream.
 - **Visibility:** The control plane sees only the lookups that the daemon asks
   about. Heartbeat DNS counters include reused decisions.
 - **Memory:** Decisions use at most 256 KiB per attachment and 32 MiB per daemon.

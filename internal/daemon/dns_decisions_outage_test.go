@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"net"
 	"slices"
@@ -11,6 +13,9 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	apiv1 "github.com/danthegoodman1/netfence/v1"
 )
@@ -171,6 +176,61 @@ func TestDNSDecisionReuseEndsAfterControlPlaneLoss(t *testing.T) {
 	}
 }
 
+// While the control plane is down, a proxy or a dying node may still accept
+// streams. Each decision lasts to its limit until a stream delivers a message.
+func TestDNSDecisionSurvivesFailedRedials(t *testing.T) {
+	const name = "api.example.com"
+	type stream = grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]
+	for title, front := range map[string]func(stream) error{
+		"proxy without upstream": func(stream) error { return status.Error(codes.Unavailable, "no healthy upstream") },
+		"node that dies after the sync": func(s stream) error {
+			_, err := s.Recv()
+			return errors.Join(err, status.Error(codes.Unavailable, "shutting down"))
+		},
+	} {
+		for outage, limit := range map[uint32]int{0: 10, 40: 40} {
+			t.Run(fmt.Sprintf("%s/%d s", title, limit), func(t *testing.T) {
+				server, clock, a := newProxyFixture(t)
+				cp := &decidingControlPlane{response: &apiv1.DnsQueryResponse{
+					Allow: true, AddToFilter: true, Ips: []string{"198.51.100.1"}, TtlSeconds: 600,
+					DecisionTtlSeconds: 300, OutageTtlSeconds: outage,
+				}}
+				client, connect := connectDecidingControlPlane(t, server, a, cp)
+				lose := func(stream int, done chan struct{}) {
+					cp.front.Store(&front)
+					cp.conn(stream).killConn()
+					waitDone(t, done, "the stream did not end")
+				}
+				redial := func() {
+					clock.Advance(time.Second)
+					waitDone(t, startConnect(client, t.Context()), "the redial did not fail")
+				}
+				done := connect()
+				require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+				lose(0, done)
+				for range limit - 1 {
+					redial()
+					require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+				}
+				redial()
+				require.Equal(t, dns.RcodeServerFailure, a.query(name, dns.TypeA).Rcode)
+				require.EqualValues(t, 1, cp.asked.Load())
+
+				cp.front.Store(nil)
+				done = connect()
+				require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+				lose(1, done)
+				redial()
+				require.Equal(t, dns.RcodeSuccess, a.query(name, dns.TypeA).Rcode)
+				require.EqualValues(t, 2, cp.asked.Load())
+				cp.front.Store(nil)
+				connect()
+				require.Zero(t, server.heldDNSDecisionBytes(), "the control plane is back")
+			})
+		}
+	}
+}
+
 // waitConfirmed waits until the control plane has answered a probe that the
 // daemon sent at the current time.
 func waitConfirmed(t *testing.T, server *Server) {
@@ -296,7 +356,7 @@ func TestDNSProbes(t *testing.T) {
 
 	require.EqualValues(t, 4, next())
 	server.revokeAllDNSDecisions()
-	require.Zero(t, next(), "a new stream ends every lifetime")
+	require.Zero(t, next(), "the control plane spoke on a new stream")
 	pool.confirm(4)
 	require.Zero(t, pool.confirmed, "an answer from the old stream")
 	a.query("held.example", dns.TypeA)
