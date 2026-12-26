@@ -82,6 +82,7 @@ type Server struct {
 	// budget. Its window is immutable for this daemon generation.
 	dnsChurnCeiling dnsChurnLimits
 	dnsResources    *dnsResources
+	dnsResends      dnsResendLimit
 
 	// pinRoot is the bpffs directory attachment BPF state is pinned under
 	// (config filter.bpf_pin_dir; "" disables pinning). detachOnStop selects
