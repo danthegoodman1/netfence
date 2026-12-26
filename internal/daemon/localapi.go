@@ -159,6 +159,11 @@ func (s *Server) preparePolicyCommand(cmd *apiv1.ControlCommand) (*preparedPolic
 	default:
 		return nil, invalidPolicyCommandf("unsupported command variant %T", value)
 	}
+	apply := prepared.apply
+	prepared.apply = func(server *Server) error {
+		defer server.revokeDNSDecisions(cmd.Id)()
+		return apply(server)
+	}
 	return prepared, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,15 @@ type testCPConn struct {
 
 	killOnce sync.Once
 	kill     chan struct{}
+
+	sendMu sync.Mutex
+	stream grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]
+}
+
+func (c *testCPConn) send(cmd *apiv1.ControlCommand) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	_ = c.stream.Send(cmd)
 }
 
 func (c *testCPConn) snapshot() []*apiv1.DaemonEvent {
@@ -54,6 +64,7 @@ func (c *testCPConn) killConn() { c.killOnce.Do(func() { close(c.kill) }) }
 type testControlPlane struct {
 	apiv1.UnimplementedControlPlaneServer
 	ackSubscribed bool
+	ignoreProbes  atomic.Bool
 
 	mu    sync.Mutex
 	conns []*testCPConn
@@ -72,7 +83,7 @@ func (cp *testControlPlane) conn(i int) *testCPConn {
 }
 
 func (cp *testControlPlane) Connect(stream grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]) error {
-	conn := &testCPConn{kill: make(chan struct{})}
+	conn := &testCPConn{kill: make(chan struct{}), stream: stream}
 	cp.mu.Lock()
 	cp.conns = append(cp.conns, conn)
 	cp.mu.Unlock()
@@ -91,12 +102,18 @@ func (cp *testControlPlane) Connect(stream grpc.BidiStreamingServer[apiv1.Daemon
 
 			switch v := ev.Event.(type) {
 			case *apiv1.DaemonEvent_Sync:
-				_ = stream.Send(&apiv1.ControlCommand{
+				conn.send(&apiv1.ControlCommand{
 					Command: &apiv1.ControlCommand_SyncAck{SyncAck: &apiv1.SyncAck{}},
 				})
+			case *apiv1.DaemonEvent_StreamProbe:
+				if !cp.ignoreProbes.Load() {
+					conn.send(&apiv1.ControlCommand{
+						Command: &apiv1.ControlCommand_StreamProbeAck{StreamProbeAck: &apiv1.StreamProbeAck{Id: v.StreamProbe.Id}},
+					})
+				}
 			case *apiv1.DaemonEvent_Subscribed:
 				if cp.ackSubscribed {
-					_ = stream.Send(&apiv1.ControlCommand{
+					conn.send(&apiv1.ControlCommand{
 						Id: v.Subscribed.Id,
 						Command: &apiv1.ControlCommand_SubscribedAck{
 							SubscribedAck: &apiv1.SubscribedAck{Mode: apiv1.PolicyMode_POLICY_MODE_DISABLED},
@@ -168,6 +185,8 @@ func eventKind(ev *apiv1.DaemonEvent) string {
 		return "unsubscribed:" + v.Unsubscribed.Id
 	case *apiv1.DaemonEvent_Heartbeat:
 		return "heartbeat"
+	case *apiv1.DaemonEvent_StreamProbe:
+		return "stream_probe"
 	case *apiv1.DaemonEvent_CommandResult:
 		return "command_result:" + v.CommandResult.CommandId
 	default:

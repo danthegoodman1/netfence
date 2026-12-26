@@ -122,6 +122,9 @@ type ControlPlaneClient struct {
 	client apiv1.ControlPlaneClient
 	stream grpc.BidiStreamingClient[apiv1.DaemonEvent, apiv1.ControlCommand]
 	cancel context.CancelFunc
+	// synced reports that the control plane has acknowledged the current
+	// stream, so it can send commands on it.
+	synced bool
 
 	// sendCh is created once and PERSISTS across reconnects, so events
 	// queued against a dead connection are still sitting in it when the
@@ -150,6 +153,8 @@ type ControlPlaneClient struct {
 	// daemon Stop flips it before canceling the current stream so Run cannot
 	// reconnect and an already-received ordinary command cannot mutate state.
 	admissionStopped atomic.Bool
+
+	probeInterval time.Duration // see dnsDecisionPool.nextProbe
 }
 
 type outboundEvent struct {
@@ -192,6 +197,7 @@ func NewControlPlaneClient(url string, server *Server, logger zerolog.Logger, me
 		keepaliveTime:       defaultKeepaliveTime,
 		keepaliveTimeout:    defaultKeepaliveTimeout,
 		reconnectBackoffMax: defaultReconnectBackoffMax,
+		probeInterval:       dnsProbeInterval,
 		state:               apiv1.ConnectionState_CONNECTION_STATE_DISCONNECTED,
 		sendCh:              make(chan outboundEvent, outboundQueueSize),
 		pendingAcks:         make(map[string]*pendingSubscription),
@@ -329,6 +335,7 @@ func (c *ControlPlaneClient) connect(ctx context.Context) (connectedAt time.Time
 
 	c.mu.Lock()
 	c.stream = stream
+	c.synced = false
 	c.mu.Unlock()
 
 	// New connection epoch. Bumping BEFORE snapshotting the attachment list
@@ -758,13 +765,19 @@ func (c *ControlPlaneClient) armRestoreTimeout(pending *pendingSubscription) {
 }
 
 func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.DaemonEvent, apiv1.ControlCommand], epoch uint64, errCh chan<- error) {
-	for {
+	for first := true; ; first = false {
 		cmd, err := stream.Recv()
 		if err != nil {
 			errCh <- err
 			return
 		}
 
+		if first {
+			// Commands sent during the outage are lost, so earlier lifetimes end
+			// before the first command here. Until one arrives, a proxy may have
+			// accepted this stream while the control plane is still down.
+			c.server.revokeAllDNSDecisions()
+		}
 		c.handleCommandForEpoch(cmd, epoch)
 		// Give sendLoop a turn before a burst of commands fills the queue. A
 		// yield never waits for the peer.
@@ -777,6 +790,8 @@ func (c *ControlPlaneClient) recvLoop(stream grpc.BidiStreamingClient[apiv1.Daem
 func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	probes := time.NewTicker(c.probeInterval)
+	defer probes.Stop()
 
 	for {
 		select {
@@ -784,6 +799,13 @@ func (c *ControlPlaneClient) heartbeatLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.sendHeartbeat()
+		case <-probes.C:
+			if id, due := c.server.dnsDecisions.nextProbe(c.server.now()); due {
+				// A full queue drops the probe, and a later one replaces it.
+				c.enqueue(outboundEvent{event: &apiv1.DaemonEvent{
+					Event: &apiv1.DaemonEvent_StreamProbe{StreamProbe: &apiv1.StreamProbe{Id: id}},
+				}})
+			}
 		}
 	}
 }
@@ -822,7 +844,7 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 	reportResult := true
 	if c.admissionStopped.Load() {
 		switch cmd.Command.(type) {
-		case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck:
+		case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck, *apiv1.ControlCommand_StreamProbeAck:
 			return
 		default:
 			c.sendCommandResult(cmd.CommandId, cmd.Id, fmt.Errorf("control-plane command admission is stopped"))
@@ -833,7 +855,7 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 		done, ok := c.server.beginControlCommand(cmd.Id)
 		if !ok {
 			switch cmd.Command.(type) {
-			case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck:
+			case *apiv1.ControlCommand_SyncAck, *apiv1.ControlCommand_SubscribedAck, *apiv1.ControlCommand_StreamProbeAck:
 				return
 			default:
 				c.sendCommandResult(cmd.CommandId, cmd.Id, fmt.Errorf("daemon is stopping"))
@@ -847,6 +869,13 @@ func (c *ControlPlaneClient) handleCommandForEpoch(cmd *apiv1.ControlCommand, ep
 	case *apiv1.ControlCommand_SyncAck:
 		c.logger.Debug().Msg("received sync ack")
 		reportResult = false
+		c.mu.Lock()
+		c.synced = true
+		c.mu.Unlock()
+
+	case *apiv1.ControlCommand_StreamProbeAck:
+		reportResult = false
+		c.server.dnsDecisions.confirm(v.StreamProbeAck.GetId())
 
 	case *apiv1.ControlCommand_SubscribedAck:
 		c.logger.Debug().Str("id", cmd.Id).Msg("received subscribed ack")
@@ -994,6 +1023,7 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 		c.mu.RLock()
 		client := c.client
 		state := c.state
+		synced := c.synced
 		c.mu.RUnlock()
 
 		if client == nil || state != apiv1.ConnectionState_CONNECTION_STATE_CONNECTED {
@@ -1012,12 +1042,21 @@ func (c *ControlPlaneClient) MakeProxyFunc(attachmentID string) DnsProxyFunc {
 			return DnsProxyDecision{}, err
 		}
 
-		return DnsProxyDecision{
+		decision := DnsProxyDecision{
 			Allow:       resp.GetAllow(),
 			AddToFilter: resp.GetAddToFilter(),
 			IPs:         resp.GetIps(),
 			TTLSeconds:  resp.GetTtlSeconds(),
-		}, nil
+
+			OutageSeconds: resp.GetOutageTtlSeconds(),
+		}
+		// Until the control plane acknowledges the stream, it may have no way to
+		// revoke a lifetime. Checking before the question also covers an answer
+		// that was decided earlier and arrives after the ack.
+		if synced {
+			decision.LifetimeSeconds = resp.GetDecisionTtlSeconds()
+		}
+		return decision, nil
 	}
 }
 
@@ -1204,6 +1243,7 @@ func (s *Server) applyPreparedRules(id string, prepared *preparedBulkUpdate) err
 		return admissionErr
 	}
 	defer done()
+	defer s.revokeDNSDecisions(id)()
 	if state.dns != nil {
 		if preflightErr := state.dns.preflightPreparedRules(preparedDNS); preflightErr != nil {
 			return fmt.Errorf("preflighting DNS configuration: %w", preflightErr)

@@ -417,6 +417,10 @@ type dnsCanonicalAdmissionRequest struct {
 	queryDomain dnsCanonicalDomain
 	owner       dnsCanonicalPolicyOwner
 	records     []dnsAdmissionRecord
+	// age is how long ago the control plane granted a reused answer. The TTL
+	// floor counts from the grant, so admitting the answer again never keeps its
+	// addresses open longer than the first admission did.
+	age time.Duration
 }
 
 func canonicalizeDNSAdmissionRequest(req dnsAdmissionRequest) (dnsCanonicalAdmissionRequest, error) {
@@ -873,8 +877,8 @@ func (m *dnsOwnershipManager) admitCanonicalDetailed(req dnsCanonicalAdmissionRe
 			return dnsAdmissionOutcome{}, err
 		}
 		ttl := record.ttl
-		if ttl < m.minTTL {
-			ttl = m.minTTL
+		if ttl < m.minTTL-req.age {
+			ttl = m.minTTL - req.age
 		}
 		deadline := now.Add(ttl)
 		m.expiry.include(deadline)

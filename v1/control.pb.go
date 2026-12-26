@@ -88,6 +88,7 @@ type DaemonEvent struct {
 	//	*DaemonEvent_Unsubscribed
 	//	*DaemonEvent_Heartbeat
 	//	*DaemonEvent_CommandResult
+	//	*DaemonEvent_StreamProbe
 	Event         isDaemonEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -175,6 +176,15 @@ func (x *DaemonEvent) GetCommandResult() *CommandResult {
 	return nil
 }
 
+func (x *DaemonEvent) GetStreamProbe() *StreamProbe {
+	if x != nil {
+		if x, ok := x.Event.(*DaemonEvent_StreamProbe); ok {
+			return x.StreamProbe
+		}
+	}
+	return nil
+}
+
 type isDaemonEvent_Event interface {
 	isDaemonEvent_Event()
 }
@@ -205,6 +215,12 @@ type DaemonEvent_CommandResult struct {
 	CommandResult *CommandResult `protobuf:"bytes,5,opt,name=command_result,json=commandResult,proto3,oneof"`
 }
 
+type DaemonEvent_StreamProbe struct {
+	// Asks whether this stream still works. Sent only while the daemon holds a
+	// decision granted with DnsQueryResponse.decision_ttl_seconds.
+	StreamProbe *StreamProbe `protobuf:"bytes,6,opt,name=stream_probe,json=streamProbe,proto3,oneof"`
+}
+
 func (*DaemonEvent_Sync) isDaemonEvent_Event() {}
 
 func (*DaemonEvent_Subscribed) isDaemonEvent_Event() {}
@@ -214,6 +230,8 @@ func (*DaemonEvent_Unsubscribed) isDaemonEvent_Event() {}
 func (*DaemonEvent_Heartbeat) isDaemonEvent_Event() {}
 
 func (*DaemonEvent_CommandResult) isDaemonEvent_Event() {}
+
+func (*DaemonEvent_StreamProbe) isDaemonEvent_Event() {}
 
 // SyncRequest is sent when the daemon connects or reconnects.
 // It lists all current attachments so the control plane can resync.
@@ -981,13 +999,14 @@ type ControlCommand struct {
 	//	*ControlCommand_DenyDomain
 	//	*ControlCommand_RemoveDomain
 	//	*ControlCommand_SubscribedAck
+	//	*ControlCommand_StreamProbeAck
 	Command isControlCommand_Command `protobuf_oneof:"command"`
 	// Optional control-plane-chosen correlation id for this command. When
 	// non-empty, the daemon reports the command's outcome with a
 	// CommandResult DaemonEvent echoing this value; when empty (the
 	// default), no result is emitted — fully backward-compatible opt-in.
 	// SubscribedAck is excluded (it is itself the ack of a daemon event and
-	// is answered by the Subscribed handshake), as is SyncAck.
+	// is answered by the Subscribed handshake), as are SyncAck and StreamProbeAck.
 	CommandId string `protobuf:"bytes,13,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
 	// Optional selector for remove_cidr. UNSPECIFIED preserves the original
 	// wire/API behavior and, like BOTH, removes from both allow and deny lists.
@@ -1140,6 +1159,15 @@ func (x *ControlCommand) GetSubscribedAck() *SubscribedAck {
 	return nil
 }
 
+func (x *ControlCommand) GetStreamProbeAck() *StreamProbeAck {
+	if x != nil {
+		if x, ok := x.Command.(*ControlCommand_StreamProbeAck); ok {
+			return x.StreamProbeAck
+		}
+	}
+	return nil
+}
+
 func (x *ControlCommand) GetCommandId() string {
 	if x != nil {
 		return x.CommandId
@@ -1214,6 +1242,11 @@ type ControlCommand_SubscribedAck struct {
 	SubscribedAck *SubscribedAck `protobuf:"bytes,12,opt,name=subscribed_ack,json=subscribedAck,proto3,oneof"`
 }
 
+type ControlCommand_StreamProbeAck struct {
+	// Answer a StreamProbe
+	StreamProbeAck *StreamProbeAck `protobuf:"bytes,15,opt,name=stream_probe_ack,json=streamProbeAck,proto3,oneof"`
+}
+
 func (*ControlCommand_SyncAck) isControlCommand_Command() {}
 
 func (*ControlCommand_SetMode) isControlCommand_Command() {}
@@ -1235,6 +1268,8 @@ func (*ControlCommand_DenyDomain) isControlCommand_Command() {}
 func (*ControlCommand_RemoveDomain) isControlCommand_Command() {}
 
 func (*ControlCommand_SubscribedAck) isControlCommand_Command() {}
+
+func (*ControlCommand_StreamProbeAck) isControlCommand_Command() {}
 
 // CommandResult reports the outcome of a ControlCommand that carried a
 // non-empty command_id. success is true only when the command fully
@@ -1353,6 +1388,102 @@ func (*SyncAck) Descriptor() ([]byte, []int) {
 	return file_v1_control_proto_rawDescGZIP(), []int{9}
 }
 
+// StreamProbe lets the control plane confirm the decisions that the daemon is
+// reusing (see DnsQueryResponse.decision_ttl_seconds). While it holds any, the
+// daemon sends about one probe a second and waits for each answer before it sends
+// the next.
+type StreamProbe struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamProbe) Reset() {
+	*x = StreamProbe{}
+	mi := &file_v1_control_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamProbe) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamProbe) ProtoMessage() {}
+
+func (x *StreamProbe) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_control_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamProbe.ProtoReflect.Descriptor instead.
+func (*StreamProbe) Descriptor() ([]byte, []int) {
+	return file_v1_control_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *StreamProbe) GetId() uint64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+// StreamProbeAck answers a StreamProbe with its id. Send it on the same stream,
+// after every command that is due to the daemon. It tells the daemon that no
+// revocation from before the probe is still on its way, so withhold it while the
+// answering node cannot learn of revocations.
+type StreamProbeAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamProbeAck) Reset() {
+	*x = StreamProbeAck{}
+	mi := &file_v1_control_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamProbeAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamProbeAck) ProtoMessage() {}
+
+func (x *StreamProbeAck) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_control_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamProbeAck.ProtoReflect.Descriptor instead.
+func (*StreamProbeAck) Descriptor() ([]byte, []int) {
+	return file_v1_control_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *StreamProbeAck) GetId() uint64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
 // SubscribedAck acknowledges a Subscribed event and provides complete,
 // authoritative desired state. It configures a new attachment and reconciles a
 // restored attachment's last-known map contents. The daemon applies it by
@@ -1386,7 +1517,7 @@ type SubscribedAck struct {
 
 func (x *SubscribedAck) Reset() {
 	*x = SubscribedAck{}
-	mi := &file_v1_control_proto_msgTypes[10]
+	mi := &file_v1_control_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1398,7 +1529,7 @@ func (x *SubscribedAck) String() string {
 func (*SubscribedAck) ProtoMessage() {}
 
 func (x *SubscribedAck) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[10]
+	mi := &file_v1_control_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1411,7 +1542,7 @@ func (x *SubscribedAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribedAck.ProtoReflect.Descriptor instead.
 func (*SubscribedAck) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{10}
+	return file_v1_control_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SubscribedAck) GetMode() PolicyMode {
@@ -1452,7 +1583,7 @@ type SetMode struct {
 
 func (x *SetMode) Reset() {
 	*x = SetMode{}
-	mi := &file_v1_control_proto_msgTypes[11]
+	mi := &file_v1_control_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1464,7 +1595,7 @@ func (x *SetMode) String() string {
 func (*SetMode) ProtoMessage() {}
 
 func (x *SetMode) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[11]
+	mi := &file_v1_control_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1477,7 +1608,7 @@ func (x *SetMode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMode.ProtoReflect.Descriptor instead.
 func (*SetMode) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{11}
+	return file_v1_control_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SetMode) GetMode() PolicyMode {
@@ -1509,7 +1640,7 @@ type BulkUpdate struct {
 
 func (x *BulkUpdate) Reset() {
 	*x = BulkUpdate{}
-	mi := &file_v1_control_proto_msgTypes[12]
+	mi := &file_v1_control_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1521,7 +1652,7 @@ func (x *BulkUpdate) String() string {
 func (*BulkUpdate) ProtoMessage() {}
 
 func (x *BulkUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[12]
+	mi := &file_v1_control_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1534,7 +1665,7 @@ func (x *BulkUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BulkUpdate.ProtoReflect.Descriptor instead.
 func (*BulkUpdate) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{12}
+	return file_v1_control_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *BulkUpdate) GetMode() PolicyMode {
@@ -1623,7 +1754,7 @@ type DnsConfig struct {
 
 func (x *DnsConfig) Reset() {
 	*x = DnsConfig{}
-	mi := &file_v1_control_proto_msgTypes[13]
+	mi := &file_v1_control_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1635,7 +1766,7 @@ func (x *DnsConfig) String() string {
 func (*DnsConfig) ProtoMessage() {}
 
 func (x *DnsConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[13]
+	mi := &file_v1_control_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1648,7 +1779,7 @@ func (x *DnsConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DnsConfig.ProtoReflect.Descriptor instead.
 func (*DnsConfig) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{13}
+	return file_v1_control_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DnsConfig) GetMode() DnsMode {
@@ -1735,7 +1866,7 @@ type CIDREntry struct {
 
 func (x *CIDREntry) Reset() {
 	*x = CIDREntry{}
-	mi := &file_v1_control_proto_msgTypes[14]
+	mi := &file_v1_control_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1747,7 +1878,7 @@ func (x *CIDREntry) String() string {
 func (*CIDREntry) ProtoMessage() {}
 
 func (x *CIDREntry) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[14]
+	mi := &file_v1_control_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1760,7 +1891,7 @@ func (x *CIDREntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIDREntry.ProtoReflect.Descriptor instead.
 func (*CIDREntry) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{14}
+	return file_v1_control_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CIDREntry) GetCidr() string {
@@ -1790,7 +1921,7 @@ type DomainEntry struct {
 
 func (x *DomainEntry) Reset() {
 	*x = DomainEntry{}
-	mi := &file_v1_control_proto_msgTypes[15]
+	mi := &file_v1_control_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1802,7 +1933,7 @@ func (x *DomainEntry) String() string {
 func (*DomainEntry) ProtoMessage() {}
 
 func (x *DomainEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[15]
+	mi := &file_v1_control_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1815,7 +1946,7 @@ func (x *DomainEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DomainEntry.ProtoReflect.Descriptor instead.
 func (*DomainEntry) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{15}
+	return file_v1_control_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DomainEntry) GetDomain() string {
@@ -1842,7 +1973,7 @@ type SetDnsMode struct {
 
 func (x *SetDnsMode) Reset() {
 	*x = SetDnsMode{}
-	mi := &file_v1_control_proto_msgTypes[16]
+	mi := &file_v1_control_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1854,7 +1985,7 @@ func (x *SetDnsMode) String() string {
 func (*SetDnsMode) ProtoMessage() {}
 
 func (x *SetDnsMode) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[16]
+	mi := &file_v1_control_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1867,7 +1998,7 @@ func (x *SetDnsMode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDnsMode.ProtoReflect.Descriptor instead.
 func (*SetDnsMode) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{16}
+	return file_v1_control_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SetDnsMode) GetMode() DnsMode {
@@ -1894,7 +2025,7 @@ type DnsQueryRequest struct {
 
 func (x *DnsQueryRequest) Reset() {
 	*x = DnsQueryRequest{}
-	mi := &file_v1_control_proto_msgTypes[17]
+	mi := &file_v1_control_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1906,7 +2037,7 @@ func (x *DnsQueryRequest) String() string {
 func (*DnsQueryRequest) ProtoMessage() {}
 
 func (x *DnsQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[17]
+	mi := &file_v1_control_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1919,7 +2050,7 @@ func (x *DnsQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DnsQueryRequest.ProtoReflect.Descriptor instead.
 func (*DnsQueryRequest) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{17}
+	return file_v1_control_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DnsQueryRequest) GetId() string {
@@ -1957,14 +2088,45 @@ type DnsQueryResponse struct {
 	// Optional: override IPs to return (if empty, daemon queries upstream)
 	Ips []string `protobuf:"bytes,3,rep,name=ips,proto3" json:"ips,omitempty"`
 	// Optional: TTL for the response and filter entries
-	TtlSeconds    uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TtlSeconds uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	// Optional: how long the daemon may reuse this decision, allow or deny, for
+	// the same attachment, domain, and query type without asking again. Zero or
+	// unset means the daemon asks for every query. The daemon caps the value at
+	// 300 seconds.
+	//
+	// With override ips, the daemon also stops reusing the decision when
+	// ttl_seconds run out. It counts the reply's TTL down and leaves the original
+	// filter deadline in place. Without override ips, every query still resolves
+	// upstream.
+	//
+	// Every valid policy command for the attachment ends its lifetimes, even one
+	// that changes nothing or fails to apply; so does the first message on a new
+	// stream. To revoke without changing policy, resend SetMode with the current
+	// mode. Send a revocation once every node that answers QueryDns has the change. A
+	// node that lags can grant the old decision a new lifetime. Addresses already
+	// admitted stay open until their filter deadline.
+	//
+	// Reuse also needs a control plane that can still revoke. The daemon reuses the
+	// decision only within 10 seconds of asking for it or of sending a StreamProbe
+	// that the control plane has since answered. So reuse ends within 10 seconds of
+	// losing the control plane, whether the stream closes or the network falls
+	// silent. Answer each StreamProbe to keep reuse going.
+	//
+	// The daemon ignores a lifetime on a query that it sent before the stream's
+	// SyncAck. Send SyncAck once commands can reach the daemon on that stream.
+	DecisionTtlSeconds uint32 `protobuf:"varint,5,opt,name=decision_ttl_seconds,json=decisionTtlSeconds,proto3" json:"decision_ttl_seconds,omitempty"`
+	// Optional: replaces the 10 seconds above for this decision, so that reuse can
+	// outlast a longer outage. During that time the control plane cannot revoke the
+	// decision. The daemon caps the value at 120 seconds, and the decision still
+	// ends with decision_ttl_seconds.
+	OutageTtlSeconds uint32 `protobuf:"varint,6,opt,name=outage_ttl_seconds,json=outageTtlSeconds,proto3" json:"outage_ttl_seconds,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DnsQueryResponse) Reset() {
 	*x = DnsQueryResponse{}
-	mi := &file_v1_control_proto_msgTypes[18]
+	mi := &file_v1_control_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1976,7 +2138,7 @@ func (x *DnsQueryResponse) String() string {
 func (*DnsQueryResponse) ProtoMessage() {}
 
 func (x *DnsQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_control_proto_msgTypes[18]
+	mi := &file_v1_control_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1989,7 +2151,7 @@ func (x *DnsQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DnsQueryResponse.ProtoReflect.Descriptor instead.
 func (*DnsQueryResponse) Descriptor() ([]byte, []int) {
-	return file_v1_control_proto_rawDescGZIP(), []int{18}
+	return file_v1_control_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *DnsQueryResponse) GetAllow() bool {
@@ -2020,11 +2182,25 @@ func (x *DnsQueryResponse) GetTtlSeconds() uint32 {
 	return 0
 }
 
+func (x *DnsQueryResponse) GetDecisionTtlSeconds() uint32 {
+	if x != nil {
+		return x.DecisionTtlSeconds
+	}
+	return 0
+}
+
+func (x *DnsQueryResponse) GetOutageTtlSeconds() uint32 {
+	if x != nil {
+		return x.OutageTtlSeconds
+	}
+	return 0
+}
+
 var File_v1_control_proto protoreflect.FileDescriptor
 
 const file_v1_control_proto_rawDesc = "" +
 	"\n" +
-	"\x10v1/control.proto\x12\vnetfence.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x0ev1/types.proto\"\xbf\x02\n" +
+	"\x10v1/control.proto\x12\vnetfence.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x0ev1/types.proto\"\xfe\x02\n" +
 	"\vDaemonEvent\x12.\n" +
 	"\x04sync\x18\x01 \x01(\v2\x18.netfence.v1.SyncRequestH\x00R\x04sync\x129\n" +
 	"\n" +
@@ -2032,7 +2208,8 @@ const file_v1_control_proto_rawDesc = "" +
 	"subscribed\x12?\n" +
 	"\funsubscribed\x18\x03 \x01(\v2\x19.netfence.v1.UnsubscribedH\x00R\funsubscribed\x126\n" +
 	"\theartbeat\x18\x04 \x01(\v2\x16.netfence.v1.HeartbeatH\x00R\theartbeat\x12C\n" +
-	"\x0ecommand_result\x18\x05 \x01(\v2\x1a.netfence.v1.CommandResultH\x00R\rcommandResultB\a\n" +
+	"\x0ecommand_result\x18\x05 \x01(\v2\x1a.netfence.v1.CommandResultH\x00R\rcommandResult\x12=\n" +
+	"\fstream_probe\x18\x06 \x01(\v2\x18.netfence.v1.StreamProbeH\x00R\vstreamProbeB\a\n" +
 	"\x05event\"\x82\x02\n" +
 	"\vSyncRequest\x12\x1b\n" +
 	"\tdaemon_id\x18\x01 \x01(\tR\bdaemonId\x12\x1a\n" +
@@ -2105,7 +2282,7 @@ const file_v1_control_proto_rawDesc = "" +
 	"\x1cprotected_deny_ipv6_capacity\x18\x1b \x01(\rR\x19protectedDenyIpv6Capacity\x12B\n" +
 	"\x1eprotected_deny_ipv6_high_water\x18\x1c \x01(\rR\x1aprotectedDenyIpv6HighWater\x12'\n" +
 	"\x0fpolicy_degraded\x18\x1d \x01(\bR\x0epolicyDegraded\x124\n" +
-	"\x16policy_degraded_reason\x18\x1e \x01(\tR\x14policyDegradedReason\"\xe5\x05\n" +
+	"\x16policy_degraded_reason\x18\x1e \x01(\tR\x14policyDegradedReason\"\xae\x06\n" +
 	"\x0eControlCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x121\n" +
 	"\bsync_ack\x18\x02 \x01(\v2\x14.netfence.v1.SyncAckH\x00R\asyncAck\x121\n" +
@@ -2124,7 +2301,8 @@ const file_v1_control_proto_rawDesc = "" +
 	" \x01(\v2\x18.netfence.v1.DomainEntryH\x00R\n" +
 	"denyDomain\x12%\n" +
 	"\rremove_domain\x18\v \x01(\tH\x00R\fremoveDomain\x12C\n" +
-	"\x0esubscribed_ack\x18\f \x01(\v2\x1a.netfence.v1.SubscribedAckH\x00R\rsubscribedAck\x12\x1d\n" +
+	"\x0esubscribed_ack\x18\f \x01(\v2\x1a.netfence.v1.SubscribedAckH\x00R\rsubscribedAck\x12G\n" +
+	"\x10stream_probe_ack\x18\x0f \x01(\v2\x1b.netfence.v1.StreamProbeAckH\x00R\x0estreamProbeAck\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\r \x01(\tR\tcommandId\x12?\n" +
 	"\x10remove_cidr_list\x18\x0e \x01(\x0e2\x15.netfence.v1.RuleListR\x0eremoveCidrListB\t\n" +
@@ -2135,7 +2313,11 @@ const file_v1_control_proto_rawDesc = "" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x18\n" +
 	"\asuccess\x18\x03 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\tR\x05error\"\t\n" +
-	"\aSyncAck\"\xd6\x01\n" +
+	"\aSyncAck\"\x1d\n" +
+	"\vStreamProbe\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x04R\x02id\" \n" +
+	"\x0eStreamProbeAck\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x04R\x02id\"\xd6\x01\n" +
 	"\rSubscribedAck\x12+\n" +
 	"\x04mode\x18\x01 \x01(\x0e2\x17.netfence.v1.PolicyModeR\x04mode\x127\n" +
 	"\vallow_cidrs\x18\x02 \x03(\v2\x16.netfence.v1.CIDREntryR\n" +
@@ -2178,13 +2360,15 @@ const file_v1_control_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\x12\x1d\n" +
 	"\n" +
-	"query_type\x18\x03 \x01(\tR\tqueryType\"\x7f\n" +
+	"query_type\x18\x03 \x01(\tR\tqueryType\"\xdf\x01\n" +
 	"\x10DnsQueryResponse\x12\x14\n" +
 	"\x05allow\x18\x01 \x01(\bR\x05allow\x12\"\n" +
 	"\radd_to_filter\x18\x02 \x01(\bR\vaddToFilter\x12\x10\n" +
 	"\x03ips\x18\x03 \x03(\tR\x03ips\x12\x1f\n" +
 	"\vttl_seconds\x18\x04 \x01(\rR\n" +
-	"ttlSeconds*\x96\x01\n" +
+	"ttlSeconds\x120\n" +
+	"\x14decision_ttl_seconds\x18\x05 \x01(\rR\x12decisionTtlSeconds\x12,\n" +
+	"\x12outage_ttl_seconds\x18\x06 \x01(\rR\x10outageTtlSeconds*\x96\x01\n" +
 	"\x11UnsubscribeReason\x12\"\n" +
 	"\x1eUNSUBSCRIBE_REASON_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aUNSUBSCRIBE_REASON_REMOVED\x10\x01\x12\x1f\n" +
@@ -2207,7 +2391,7 @@ func file_v1_control_proto_rawDescGZIP() []byte {
 }
 
 var file_v1_control_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_v1_control_proto_goTypes = []any{
 	(UnsubscribeReason)(0),      // 0: netfence.v1.UnsubscribeReason
 	(*DaemonEvent)(nil),         // 1: netfence.v1.DaemonEvent
@@ -2220,24 +2404,26 @@ var file_v1_control_proto_goTypes = []any{
 	(*ControlCommand)(nil),      // 8: netfence.v1.ControlCommand
 	(*CommandResult)(nil),       // 9: netfence.v1.CommandResult
 	(*SyncAck)(nil),             // 10: netfence.v1.SyncAck
-	(*SubscribedAck)(nil),       // 11: netfence.v1.SubscribedAck
-	(*SetMode)(nil),             // 12: netfence.v1.SetMode
-	(*BulkUpdate)(nil),          // 13: netfence.v1.BulkUpdate
-	(*DnsConfig)(nil),           // 14: netfence.v1.DnsConfig
-	(*CIDREntry)(nil),           // 15: netfence.v1.CIDREntry
-	(*DomainEntry)(nil),         // 16: netfence.v1.DomainEntry
-	(*SetDnsMode)(nil),          // 17: netfence.v1.SetDnsMode
-	(*DnsQueryRequest)(nil),     // 18: netfence.v1.DnsQueryRequest
-	(*DnsQueryResponse)(nil),    // 19: netfence.v1.DnsQueryResponse
-	nil,                         // 20: netfence.v1.SyncRequest.MetadataEntry
-	nil,                         // 21: netfence.v1.Attachment.MetadataEntry
-	nil,                         // 22: netfence.v1.Subscribed.MetadataEntry
-	(AttachmentType)(0),         // 23: netfence.v1.AttachmentType
-	(PolicyMode)(0),             // 24: netfence.v1.PolicyMode
-	(DnsMode)(0),                // 25: netfence.v1.DnsMode
-	(TcDirection)(0),            // 26: netfence.v1.TcDirection
-	(RuleList)(0),               // 27: netfence.v1.RuleList
-	(*durationpb.Duration)(nil), // 28: google.protobuf.Duration
+	(*StreamProbe)(nil),         // 11: netfence.v1.StreamProbe
+	(*StreamProbeAck)(nil),      // 12: netfence.v1.StreamProbeAck
+	(*SubscribedAck)(nil),       // 13: netfence.v1.SubscribedAck
+	(*SetMode)(nil),             // 14: netfence.v1.SetMode
+	(*BulkUpdate)(nil),          // 15: netfence.v1.BulkUpdate
+	(*DnsConfig)(nil),           // 16: netfence.v1.DnsConfig
+	(*CIDREntry)(nil),           // 17: netfence.v1.CIDREntry
+	(*DomainEntry)(nil),         // 18: netfence.v1.DomainEntry
+	(*SetDnsMode)(nil),          // 19: netfence.v1.SetDnsMode
+	(*DnsQueryRequest)(nil),     // 20: netfence.v1.DnsQueryRequest
+	(*DnsQueryResponse)(nil),    // 21: netfence.v1.DnsQueryResponse
+	nil,                         // 22: netfence.v1.SyncRequest.MetadataEntry
+	nil,                         // 23: netfence.v1.Attachment.MetadataEntry
+	nil,                         // 24: netfence.v1.Subscribed.MetadataEntry
+	(AttachmentType)(0),         // 25: netfence.v1.AttachmentType
+	(PolicyMode)(0),             // 26: netfence.v1.PolicyMode
+	(DnsMode)(0),                // 27: netfence.v1.DnsMode
+	(TcDirection)(0),            // 28: netfence.v1.TcDirection
+	(RuleList)(0),               // 29: netfence.v1.RuleList
+	(*durationpb.Duration)(nil), // 30: google.protobuf.Duration
 }
 var file_v1_control_proto_depIdxs = []int32{
 	2,  // 0: netfence.v1.DaemonEvent.sync:type_name -> netfence.v1.SyncRequest
@@ -2245,53 +2431,55 @@ var file_v1_control_proto_depIdxs = []int32{
 	5,  // 2: netfence.v1.DaemonEvent.unsubscribed:type_name -> netfence.v1.Unsubscribed
 	6,  // 3: netfence.v1.DaemonEvent.heartbeat:type_name -> netfence.v1.Heartbeat
 	9,  // 4: netfence.v1.DaemonEvent.command_result:type_name -> netfence.v1.CommandResult
-	3,  // 5: netfence.v1.SyncRequest.attachments:type_name -> netfence.v1.Attachment
-	20, // 6: netfence.v1.SyncRequest.metadata:type_name -> netfence.v1.SyncRequest.MetadataEntry
-	23, // 7: netfence.v1.Attachment.type:type_name -> netfence.v1.AttachmentType
-	24, // 8: netfence.v1.Attachment.mode:type_name -> netfence.v1.PolicyMode
-	25, // 9: netfence.v1.Attachment.dns_mode:type_name -> netfence.v1.DnsMode
-	21, // 10: netfence.v1.Attachment.metadata:type_name -> netfence.v1.Attachment.MetadataEntry
-	26, // 11: netfence.v1.Attachment.tc_direction:type_name -> netfence.v1.TcDirection
-	23, // 12: netfence.v1.Subscribed.type:type_name -> netfence.v1.AttachmentType
-	24, // 13: netfence.v1.Subscribed.mode:type_name -> netfence.v1.PolicyMode
-	25, // 14: netfence.v1.Subscribed.dns_mode:type_name -> netfence.v1.DnsMode
-	22, // 15: netfence.v1.Subscribed.metadata:type_name -> netfence.v1.Subscribed.MetadataEntry
-	26, // 16: netfence.v1.Subscribed.tc_direction:type_name -> netfence.v1.TcDirection
-	0,  // 17: netfence.v1.Unsubscribed.reason:type_name -> netfence.v1.UnsubscribeReason
-	7,  // 18: netfence.v1.Heartbeat.stats:type_name -> netfence.v1.AttachmentStats
-	10, // 19: netfence.v1.ControlCommand.sync_ack:type_name -> netfence.v1.SyncAck
-	12, // 20: netfence.v1.ControlCommand.set_mode:type_name -> netfence.v1.SetMode
-	15, // 21: netfence.v1.ControlCommand.allow_cidr:type_name -> netfence.v1.CIDREntry
-	15, // 22: netfence.v1.ControlCommand.deny_cidr:type_name -> netfence.v1.CIDREntry
-	13, // 23: netfence.v1.ControlCommand.bulk_update:type_name -> netfence.v1.BulkUpdate
-	17, // 24: netfence.v1.ControlCommand.set_dns_mode:type_name -> netfence.v1.SetDnsMode
-	16, // 25: netfence.v1.ControlCommand.allow_domain:type_name -> netfence.v1.DomainEntry
-	16, // 26: netfence.v1.ControlCommand.deny_domain:type_name -> netfence.v1.DomainEntry
-	11, // 27: netfence.v1.ControlCommand.subscribed_ack:type_name -> netfence.v1.SubscribedAck
-	27, // 28: netfence.v1.ControlCommand.remove_cidr_list:type_name -> netfence.v1.RuleList
-	24, // 29: netfence.v1.SubscribedAck.mode:type_name -> netfence.v1.PolicyMode
-	15, // 30: netfence.v1.SubscribedAck.allow_cidrs:type_name -> netfence.v1.CIDREntry
-	15, // 31: netfence.v1.SubscribedAck.deny_cidrs:type_name -> netfence.v1.CIDREntry
-	14, // 32: netfence.v1.SubscribedAck.dns:type_name -> netfence.v1.DnsConfig
-	24, // 33: netfence.v1.SetMode.mode:type_name -> netfence.v1.PolicyMode
-	24, // 34: netfence.v1.BulkUpdate.mode:type_name -> netfence.v1.PolicyMode
-	15, // 35: netfence.v1.BulkUpdate.allow_cidrs:type_name -> netfence.v1.CIDREntry
-	15, // 36: netfence.v1.BulkUpdate.deny_cidrs:type_name -> netfence.v1.CIDREntry
-	14, // 37: netfence.v1.BulkUpdate.dns:type_name -> netfence.v1.DnsConfig
-	25, // 38: netfence.v1.DnsConfig.mode:type_name -> netfence.v1.DnsMode
-	16, // 39: netfence.v1.DnsConfig.allow_domains:type_name -> netfence.v1.DomainEntry
-	16, // 40: netfence.v1.DnsConfig.deny_domains:type_name -> netfence.v1.DomainEntry
-	28, // 41: netfence.v1.CIDREntry.ttl:type_name -> google.protobuf.Duration
-	25, // 42: netfence.v1.SetDnsMode.mode:type_name -> netfence.v1.DnsMode
-	1,  // 43: netfence.v1.ControlPlane.Connect:input_type -> netfence.v1.DaemonEvent
-	18, // 44: netfence.v1.ControlPlane.QueryDns:input_type -> netfence.v1.DnsQueryRequest
-	8,  // 45: netfence.v1.ControlPlane.Connect:output_type -> netfence.v1.ControlCommand
-	19, // 46: netfence.v1.ControlPlane.QueryDns:output_type -> netfence.v1.DnsQueryResponse
-	45, // [45:47] is the sub-list for method output_type
-	43, // [43:45] is the sub-list for method input_type
-	43, // [43:43] is the sub-list for extension type_name
-	43, // [43:43] is the sub-list for extension extendee
-	0,  // [0:43] is the sub-list for field type_name
+	11, // 5: netfence.v1.DaemonEvent.stream_probe:type_name -> netfence.v1.StreamProbe
+	3,  // 6: netfence.v1.SyncRequest.attachments:type_name -> netfence.v1.Attachment
+	22, // 7: netfence.v1.SyncRequest.metadata:type_name -> netfence.v1.SyncRequest.MetadataEntry
+	25, // 8: netfence.v1.Attachment.type:type_name -> netfence.v1.AttachmentType
+	26, // 9: netfence.v1.Attachment.mode:type_name -> netfence.v1.PolicyMode
+	27, // 10: netfence.v1.Attachment.dns_mode:type_name -> netfence.v1.DnsMode
+	23, // 11: netfence.v1.Attachment.metadata:type_name -> netfence.v1.Attachment.MetadataEntry
+	28, // 12: netfence.v1.Attachment.tc_direction:type_name -> netfence.v1.TcDirection
+	25, // 13: netfence.v1.Subscribed.type:type_name -> netfence.v1.AttachmentType
+	26, // 14: netfence.v1.Subscribed.mode:type_name -> netfence.v1.PolicyMode
+	27, // 15: netfence.v1.Subscribed.dns_mode:type_name -> netfence.v1.DnsMode
+	24, // 16: netfence.v1.Subscribed.metadata:type_name -> netfence.v1.Subscribed.MetadataEntry
+	28, // 17: netfence.v1.Subscribed.tc_direction:type_name -> netfence.v1.TcDirection
+	0,  // 18: netfence.v1.Unsubscribed.reason:type_name -> netfence.v1.UnsubscribeReason
+	7,  // 19: netfence.v1.Heartbeat.stats:type_name -> netfence.v1.AttachmentStats
+	10, // 20: netfence.v1.ControlCommand.sync_ack:type_name -> netfence.v1.SyncAck
+	14, // 21: netfence.v1.ControlCommand.set_mode:type_name -> netfence.v1.SetMode
+	17, // 22: netfence.v1.ControlCommand.allow_cidr:type_name -> netfence.v1.CIDREntry
+	17, // 23: netfence.v1.ControlCommand.deny_cidr:type_name -> netfence.v1.CIDREntry
+	15, // 24: netfence.v1.ControlCommand.bulk_update:type_name -> netfence.v1.BulkUpdate
+	19, // 25: netfence.v1.ControlCommand.set_dns_mode:type_name -> netfence.v1.SetDnsMode
+	18, // 26: netfence.v1.ControlCommand.allow_domain:type_name -> netfence.v1.DomainEntry
+	18, // 27: netfence.v1.ControlCommand.deny_domain:type_name -> netfence.v1.DomainEntry
+	13, // 28: netfence.v1.ControlCommand.subscribed_ack:type_name -> netfence.v1.SubscribedAck
+	12, // 29: netfence.v1.ControlCommand.stream_probe_ack:type_name -> netfence.v1.StreamProbeAck
+	29, // 30: netfence.v1.ControlCommand.remove_cidr_list:type_name -> netfence.v1.RuleList
+	26, // 31: netfence.v1.SubscribedAck.mode:type_name -> netfence.v1.PolicyMode
+	17, // 32: netfence.v1.SubscribedAck.allow_cidrs:type_name -> netfence.v1.CIDREntry
+	17, // 33: netfence.v1.SubscribedAck.deny_cidrs:type_name -> netfence.v1.CIDREntry
+	16, // 34: netfence.v1.SubscribedAck.dns:type_name -> netfence.v1.DnsConfig
+	26, // 35: netfence.v1.SetMode.mode:type_name -> netfence.v1.PolicyMode
+	26, // 36: netfence.v1.BulkUpdate.mode:type_name -> netfence.v1.PolicyMode
+	17, // 37: netfence.v1.BulkUpdate.allow_cidrs:type_name -> netfence.v1.CIDREntry
+	17, // 38: netfence.v1.BulkUpdate.deny_cidrs:type_name -> netfence.v1.CIDREntry
+	16, // 39: netfence.v1.BulkUpdate.dns:type_name -> netfence.v1.DnsConfig
+	27, // 40: netfence.v1.DnsConfig.mode:type_name -> netfence.v1.DnsMode
+	18, // 41: netfence.v1.DnsConfig.allow_domains:type_name -> netfence.v1.DomainEntry
+	18, // 42: netfence.v1.DnsConfig.deny_domains:type_name -> netfence.v1.DomainEntry
+	30, // 43: netfence.v1.CIDREntry.ttl:type_name -> google.protobuf.Duration
+	27, // 44: netfence.v1.SetDnsMode.mode:type_name -> netfence.v1.DnsMode
+	1,  // 45: netfence.v1.ControlPlane.Connect:input_type -> netfence.v1.DaemonEvent
+	20, // 46: netfence.v1.ControlPlane.QueryDns:input_type -> netfence.v1.DnsQueryRequest
+	8,  // 47: netfence.v1.ControlPlane.Connect:output_type -> netfence.v1.ControlCommand
+	21, // 48: netfence.v1.ControlPlane.QueryDns:output_type -> netfence.v1.DnsQueryResponse
+	47, // [47:49] is the sub-list for method output_type
+	45, // [45:47] is the sub-list for method input_type
+	45, // [45:45] is the sub-list for extension type_name
+	45, // [45:45] is the sub-list for extension extendee
+	0,  // [0:45] is the sub-list for field type_name
 }
 
 func init() { file_v1_control_proto_init() }
@@ -2306,6 +2494,7 @@ func file_v1_control_proto_init() {
 		(*DaemonEvent_Unsubscribed)(nil),
 		(*DaemonEvent_Heartbeat)(nil),
 		(*DaemonEvent_CommandResult)(nil),
+		(*DaemonEvent_StreamProbe)(nil),
 	}
 	file_v1_control_proto_msgTypes[7].OneofWrappers = []any{
 		(*ControlCommand_SyncAck)(nil),
@@ -2319,6 +2508,7 @@ func file_v1_control_proto_init() {
 		(*ControlCommand_DenyDomain)(nil),
 		(*ControlCommand_RemoveDomain)(nil),
 		(*ControlCommand_SubscribedAck)(nil),
+		(*ControlCommand_StreamProbeAck)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2326,7 +2516,7 @@ func file_v1_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_control_proto_rawDesc), len(file_v1_control_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   22,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

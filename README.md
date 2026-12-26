@@ -340,6 +340,64 @@ daemon `dns.max_churn_units` ceiling. Raising the daemon ceiling requires a
 restart; increasing `filter.max_dns_rule_entries` also requires recreating the
 attachment because pinned maps cannot be resized in place.
 
+#### Reusing PROXY decisions
+
+In PROXY mode every lookup waits for one `QueryDns` round trip. The control
+plane can grant a decision a lifetime in
+`DnsQueryResponse.decision_ttl_seconds`. Until it ends, the daemon applies the
+decision, allow or deny, to the same attachment, name, and query type without
+asking again. Zero or unset means the daemon asks for every lookup.
+
+- **Bounds:** The daemon caps a lifetime at 300 seconds and counts it from the
+  moment it asked.
+- **Override `ips`:** Reuse also ends when `ttl_seconds` (300 if unset) run out.
+  The reply's TTL counts down, and the addresses leave the filter at the
+  deadline that the first answer set.
+- **No override `ips`:** Every lookup still resolves upstream. An address can
+  enter the filter until the lifetime ends, then stays for its record TTL or
+  `dns.min_filter_ttl`, whichever is longer.
+- **Admission:** Ownership limits and churn budgets apply to a reused decision as
+  they do to a fresh one.
+- **Revocation:** Every valid policy command for the attachment ends its
+  lifetimes, even one that changes nothing. To revoke without changing policy,
+  resend `SetMode` with the current mode and a `command_id`; lookups that arrive
+  after the `CommandResult` ask again. If the result is missing, resend the
+  command. Send a revocation once every node that answers `QueryDns` has the
+  change. A node that lags can grant the old decision a new lifetime. Admitted
+  addresses stay open until their filter deadline. Resend `SetDnsMode` with
+  `DNS_MODE_PROXY` to remove those too.
+- **Overlapping lookups:** The answer to the newest question ends the lifetime of
+  an older answer, even if it grants none. An older answer that arrives after a
+  newer one without a lifetime still starts its own. To end that one, revoke it
+  when the decision changes, or give the new decision a lifetime of at least
+  `dns.query_timeout` (5 s by default), which outlasts any open question.
+- **Losing the control plane:** Reuse needs a control plane that can still revoke.
+  The daemon reuses a decision only within 10 seconds of asking for it, or of
+  sending a `StreamProbe` that the control plane has since answered. Reuse thus
+  ends within 10 seconds of losing the control plane, whether the stream closes or
+  the network falls silent. Lookups then return `SERVFAIL` until the control plane
+  is back.
+- **Probes:** While it holds a reusable decision, used or not, the daemon sends
+  about one `StreamProbe` a second and waits for each answer. Answer with a
+  `StreamProbeAck` that repeats the `id`, on the same stream and after every
+  command due to the daemon. If one node of your control plane can lose touch with
+  policy changes, that node should withhold its answers. Without answers, each
+  question buys at most 10 seconds of reuse, or `outage_ttl_seconds` if set.
+- **Long outages:** `outage_ttl_seconds` replaces those 10 seconds for one
+  decision, up to 120 seconds. The control plane cannot revoke the decision during
+  an outage, so grant only what is safe that long. The decision still ends with
+  its lifetime.
+- **New streams:** The first message on a new stream ends every lifetime granted
+  before it, because commands sent during the outage are lost. Until that message,
+  reuse continues within the limits above: a proxy may have accepted the stream for
+  a control plane that is still down. The daemon holds no answer to a question that
+  it asked before the stream's `SyncAck`. Send `SyncAck` once commands can reach
+  the daemon on that stream.
+- **Visibility:** The control plane sees only the lookups that the daemon asks
+  about. Heartbeat DNS counters include reused decisions.
+- **Memory:** Decisions use at most 256 KiB per attachment and 32 MiB per daemon.
+  The least recently used make room, and the daemon asks about them again.
+
 ### Protected CIDR capacity and fail-closed recovery
 
 Authoritative control-plane CIDRs and daemon-system rules use four independent,
@@ -808,7 +866,8 @@ netfenced rules <id>
 
 Packet modes are `disabled`, `allowlist`, `denylist`, and `block-all`; DNS modes
 are `disabled`, `allowlist`, `denylist`, and `proxy`. DNS `proxy` requires a
-reachable configured control plane. Domain matching uses the most-specific
+reachable configured control plane; during an outage it answers only from
+[decisions that are still valid](#reusing-proxy-decisions). Domain matching uses the most-specific
 matching suffix; when equally specific allow and deny rules both match, deny
 wins. CIDRs and domains are canonicalized. Negative, malformed, or otherwise
 invalid TTLs, enums, CIDRs, domains, selectors, and nested messages are rejected
@@ -884,10 +943,13 @@ grpc.NewServer(grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 - `Subscribed` when new attachments are added, and after `SyncRequest` for restored attachments that still need fresh authoritative state
 - `Unsubscribed` when attachments are removed
 - `Heartbeat` with stats
+- `StreamProbe{id}` about once a second while the daemon holds a decision that you
+  granted with `decision_ttl_seconds`
 - `CommandResult{command_id, id, success, error}` — outcome of any command you sent with a non-empty `command_id` (opt-in correlation nonce on `ControlCommand`; commands without one produce no result). `success` is true only if the command fully applied — a partially-applied `BulkUpdate` reports failure with the aggregated error. Results are best-effort: treat a missing result as unknown, not failed.
 
 **Send to daemon:**
 - `SyncAck` after receiving SyncRequest
+- `StreamProbeAck{id}` after receiving StreamProbe, behind every command already due
 - `SubscribedAck{mode, cidrs, dns_config}` after receiving Subscribed (required - daemon waits for this)
 - `SetMode{mode}` - change IP filter policy mode
 - `AllowCIDR{cidr, ttl}` / `DenyCIDR` / `RemoveCIDR` (optionally select

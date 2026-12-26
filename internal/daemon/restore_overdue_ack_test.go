@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	apiv1 "github.com/danthegoodman1/netfence/v1"
@@ -367,7 +369,7 @@ func TestOverdueRestoreAckYieldsToCommandFinishedDuringDeclaration(t *testing.T)
 }
 
 // A command path that skips the count would let an overdue ack replace its
-// change. Every stream command except the two acks must count, with or without
+// change. Every stream command except the three acks must count, with or without
 // a command_id. ApplyCommand is the only local RPC that changes policy on a
 // live attachment.
 func TestEveryPolicyCommandCountsAgainstOverdueAck(t *testing.T) {
@@ -384,7 +386,7 @@ func TestEveryPolicyCommandCountsAgainstOverdueAck(t *testing.T) {
 	fields := (&apiv1.ControlCommand{}).ProtoReflect().Descriptor().Oneofs().ByName("command").Fields()
 	for i := range fields.Len() {
 		field := fields.Get(i)
-		if field.Name() == "sync_ack" || field.Name() == "subscribed_ack" {
+		if slices.Contains([]protoreflect.Name{"sync_ack", "subscribed_ack", "stream_probe_ack"}, field.Name()) {
 			continue
 		}
 		for _, commandID := range []string{"", "command-1"} {
