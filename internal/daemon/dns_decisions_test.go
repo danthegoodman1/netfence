@@ -341,6 +341,32 @@ func TestDNSDecisionDoesNotSpanACommand(t *testing.T) {
 	assert.EqualValues(t, 3, a.asked.Load())
 }
 
+// A bulk update follows the same rule while it replaces the DNS policy and the
+// mode, in either order.
+func TestDNSDecisionDoesNotSpanABulkUpdate(t *testing.T) {
+	// ALLOWLIST replaces the DNS policy before the mode, BLOCK_ALL after it.
+	for _, mode := range []apiv1.PolicyMode{apiv1.PolicyMode_POLICY_MODE_ALLOWLIST, apiv1.PolicyMode_POLICY_MODE_BLOCK_ALL} {
+		t.Run(mode.String(), func(t *testing.T) {
+			server, _, a := newProxyFixture(t)
+			a.decide = func(string, string) (DnsProxyDecision, error) { return DnsProxyDecision{LifetimeSeconds: 300}, nil }
+			a.query("api.example.com", dns.TypeA)
+
+			applying, finish, done := make(chan struct{}), make(chan struct{}), make(chan error)
+			a.filter.blockSetMode(applying, finish)
+			go func() {
+				done <- server.ApplyRules(a.id, &apiv1.BulkUpdate{Mode: mode, Dns: &apiv1.DnsConfig{Mode: apiv1.DnsMode_DNS_MODE_PROXY}})
+			}()
+			<-applying
+			a.query("api.example.com", dns.TypeA)
+			assert.EqualValues(t, 2, a.asked.Load())
+			close(finish)
+			require.NoError(t, <-done)
+			a.query("api.example.com", dns.TypeA)
+			assert.EqualValues(t, 3, a.asked.Load())
+		})
+	}
+}
+
 // A lookup that starts after a policy command returns must not see a decision
 // made before the command, whatever runs at the same time.
 func TestDNSDecisionRevocationIsLinearizable(t *testing.T) {

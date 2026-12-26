@@ -231,6 +231,37 @@ func TestDNSDecisionSurvivesFailedRedials(t *testing.T) {
 	}
 }
 
+// The first message on a new stream ends every lifetime before the daemon acts
+// on it, whichever message it is.
+func TestDNSDecisionEndsBeforeFirstMessage(t *testing.T) {
+	const name = "api.example.com"
+	server, _, a := newProxyFixture(t)
+	other := addProxyAttachment(t, server, "proxy-2")
+	other.decide = func(string, string) (DnsProxyDecision, error) { return DnsProxyDecision{LifetimeSeconds: 300}, nil }
+	cp := &decidingControlPlane{register: make(chan struct{})}
+	_, connect := connectDecidingControlPlane(t, server, a, cp)
+	t.Cleanup(func() { close(cp.register) })
+	other.query(name, dns.TypeA)
+	other.query(name, dns.TypeA)
+	require.EqualValues(t, 1, other.asked.Load())
+
+	applying, finish := make(chan struct{}), make(chan struct{})
+	a.filter.blockSetMode(applying, finish)
+	front := func(stream grpc.BidiStreamingServer[apiv1.DaemonEvent, apiv1.ControlCommand]) error {
+		if err := stream.Send(setModeCmd(a.id, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)); err != nil {
+			return err
+		}
+		<-stream.Context().Done()
+		return nil
+	}
+	cp.front.Store(&front)
+	connect()
+	<-applying // the daemon is still working on the first message
+	defer close(finish)
+	other.query(name, dns.TypeA)
+	require.EqualValues(t, 2, other.asked.Load())
+}
+
 // waitConfirmed waits until the control plane has answered a probe that the
 // daemon sent at the current time.
 func waitConfirmed(t *testing.T, server *Server) {
