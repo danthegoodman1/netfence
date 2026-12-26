@@ -1157,6 +1157,80 @@ func TestRestoreMissingTargetPreservesUncommittedAndFuturePins(t *testing.T) {
 	}
 }
 
+func TestRestoreMissingTargetRemovesDetachedPins(t *testing.T) {
+	env := newRestoreEnv(t, 12372, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+	stubRestoreWatcher(env.server)
+	env.mkPinDir(t)
+	env.server.setTargetIdentityResolver(func(apiv1.AttachmentType, string) (uint64, error) {
+		return 0, os.ErrNotExist
+	})
+	env.server.inspectPinSchema = func(string) (filter.PinnedSchemaState, error) { return filter.PinnedSchemaDetached, nil }
+
+	require.NoError(t, env.server.Start())
+	t.Cleanup(env.server.Stop)
+	assert.NoDirExists(t, filepath.Join(env.pinRoot, env.id))
+	rows, err := env.st.GetAllAttachments()
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+// The target's name exists, but the loader refuses the pinned links. Only a pin
+// set whose links are all detached may give way to a new filter.
+func TestRestoreReplacesOnlyDetachedPins(t *testing.T) {
+	refused := fmt.Errorf("%w: pinned link exposes no target identity", filter.ErrPinnedSchemaIncompatible)
+	tests := []struct {
+		name       string
+		loadErr    error
+		state      filter.PinnedSchemaState
+		inspectErr error
+		replaced   bool
+	}{
+		{name: "detached", loadErr: refused, state: filter.PinnedSchemaDetached, replaced: true},
+		{name: "live", loadErr: refused, state: filter.PinnedSchemaCurrent},
+		{name: "uncommitted", loadErr: refused, state: filter.PinnedSchemaUncommitted},
+		{name: "inspection_fails", loadErr: refused, state: filter.PinnedSchemaDetached, inspectErr: syscall.EIO},
+		{name: "other_load_error", loadErr: syscall.EIO, state: filter.PinnedSchemaDetached},
+		{name: "handles_not_closed", loadErr: errors.Join(refused, filter.ErrPinnedStateCloseFailed), state: filter.PinnedSchemaDetached},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newRestoreEnv(t, 12373+i, apiv1.PolicyMode_POLICY_MODE_ALLOWLIST)
+			stubRestoreWatcher(env.server)
+			env.mkPinDir(t)
+			pinDir := filepath.Join(env.pinRoot, env.id)
+			env.persistPinIdentity(t, pinDir, false)
+			before, err := env.st.GetAttachment(env.id)
+			require.NoError(t, err)
+			env.server.loadPinnedFilter = func(string, string, apiv1.AttachmentType, apiv1.TcDirection) (filter.Filter, error) {
+				return nil, tt.loadErr
+			}
+			env.server.inspectPinSchema = func(string) (filter.PinnedSchemaState, error) { return tt.state, tt.inspectErr }
+
+			err = env.server.Start()
+			_, newFilterCalls := env.counts()
+			if !tt.replaced {
+				require.ErrorIs(t, err, tt.loadErr)
+				assert.Zero(t, newFilterCalls)
+				assert.DirExists(t, pinDir)
+				assertRestoreDurableOwnershipRetained(t, env, before)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(env.server.Stop)
+			assert.NoDirExists(t, pinDir)
+			require.Equal(t, 1, newFilterCalls)
+			env.server.mu.RLock()
+			state := env.server.attachments[env.id]
+			env.server.mu.RUnlock()
+			require.NotNil(t, state)
+			assert.Same(t, filter.Filter(env.created[0]), state.filter)
+			mode, err := env.created[0].GetMode()
+			require.NoError(t, err)
+			assert.Equal(t, filter.ModeAllowlist, mode)
+		})
+	}
+}
+
 func TestRestoreAmbiguousPinnedAdoptionFailureAbortsWithoutRemovingPins(t *testing.T) {
 	tests := []struct {
 		name             string

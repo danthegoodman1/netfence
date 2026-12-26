@@ -592,16 +592,23 @@ filter:
 ```
 
 An explicit `Detach` (RPC/CLI), or removal of a live coherently-owned target,
-destroys the pinned state along with the attachment. On restart, target
-absence does not authorize guessing: future, uncommitted, mixed, or otherwise
-unverifiable persisted pins are preserved and startup aborts for inspection.
+destroys the pinned state along with the attachment. If a cgroup or interface is
+deleted while the daemon is stopped, the kernel detaches its links. The next
+start verifies that every link of the pin set is detached and removes the
+attachment. If a new cgroup or interface has the same path or name, the start
+replaces the pins with a new filter on it. The old rules are gone, so until a
+complete policy arrives, a saved allowlist, denylist or block-all policy blocks
+everything outside the carve-outs. A saved disabled mode stays open. In every
+other case target absence does not authorize guessing: future, uncommitted,
+mixed, or otherwise unverifiable persisted pins are preserved and startup aborts
+for inspection.
 
 A live TC attachment follows the interface index across a rename. Its original
 name stays reserved. Restore that name before restarting the daemon. If startup
-finds the name missing or reused while its TCX link is still pinned, it preserves
-the pins and database row and stops. Check the logged ifindex and link identity
-before restoring the name. An unavailable kernel identity also requires
-inspection. Explicit detach by attachment ID remains available while running.
+finds the name missing or reused while its TCX link is still attached to an
+interface, it preserves the pins and database row and stops. Check the logged
+ifindex and link identity before restoring the name. Explicit detach by
+attachment ID remains available while running.
 
 Pin directories are a versioned persistence format. The schema marker is
 pinned last, only after every required map and link exists. Upgrading a
