@@ -19,6 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	apiv1 "github.com/danthegoodman1/netfence/v1"
+
+	"github.com/danthegoodman1/netfence/pkg/filter"
 )
 
 // fakeLinkSubscriber stands in for netlink.LinkSubscribeWithOptions. It
@@ -89,6 +91,7 @@ func fakeIfindex(name string) int {
 func newTestTargetWatcher(onRemoved func(watchToken)) *TargetWatcher {
 	w := NewTargetWatcher(zerolog.Nop(), onRemoved)
 	w.interfaceIdentity = func(name string) (uint64, error) { return uint64(fakeIfindex(name)), nil }
+	w.findCgroup = findCgroupAtPath(func(path string) (uint64, error) { return w.cgroupIdentity(path) })
 	return w
 }
 
@@ -878,6 +881,56 @@ func TestWatcherStopIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = w.WatchCgroup(cg2, identity)
 	require.Error(t, err)
+}
+
+// A removal event proves only that the path is gone. The attachment goes when
+// the kernel confirms that the cgroup is gone.
+func TestWatcherKeepsCgroupUntilKernelConfirmsRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		find    error
+		removed bool
+	}{
+		{name: "still_exists"},
+		{name: "lookup_fails", find: unix.EPERM},
+		{name: "gone", find: fmt.Errorf("lookup: %w", filter.ErrCgroupGone), removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			removed := make(chan string, 1)
+			w := newTestTargetWatcher(func(token watchToken) { removed <- token.target })
+			w.subscribeLinks = newFakeLinkSubscriber().subscribe
+			w.listLinks = func() ([]netlink.Link, error) { return nil, nil }
+			lookups := make(chan string, 1)
+			w.findCgroup = func(_ uint64, near string) (string, error) {
+				lookups <- near
+				return "", tc.find
+			}
+			require.NoError(t, w.Start())
+			t.Cleanup(w.Stop)
+			path := filepath.Join(t.TempDir(), "cgroup")
+			require.NoError(t, os.Mkdir(path, 0o755))
+			token := watchTestCgroup(t, w, path)
+			require.NoError(t, os.Remove(path))
+			select {
+			case near := <-lookups:
+				require.Equal(t, path, near)
+			case <-time.After(3 * time.Second):
+				t.Fatal("the removal event did not reach the kernel lookup")
+			}
+			if tc.removed {
+				expectRemoved(t, removed, path)
+				return
+			}
+			select {
+			case <-removed:
+				t.Fatal("removed without proof")
+			case <-time.After(100 * time.Millisecond):
+			}
+			w.mu.RLock()
+			defer w.mu.RUnlock()
+			require.Equal(t, token, w.cgroups[path], "the cgroup must stay watched")
+		})
+	}
 }
 
 func TestWatcherRetainsRenamedInterfaceUntilDeletion(t *testing.T) {

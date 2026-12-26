@@ -5,6 +5,7 @@ package daemon
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 
@@ -37,14 +38,39 @@ func currentInterfaceIdentity(name string) (uint64, error) {
 // on cgroup v2 the name_to_handle_at payload is the cgroup id reported by a
 // bpf_link, with the kernfs inode as the equivalent fallback.
 func currentCgroupIdentity(path string) (uint64, error) {
-	handle, _, err := unix.NameToHandleAt(unix.AT_FDCWD, path, 0)
+	return cgroupIdentityAt(unix.AT_FDCWD, path, unix.AT_SYMLINK_FOLLOW)
+}
+
+// openCgroup opens the cgroup at path once and returns its real path and ID.
+// The caller attaches through fdPath, so that the filter, the ID and the stored
+// path belong to one cgroup even if path changes in the meantime.
+func openCgroup(path string) (dir *os.File, realPath string, identity uint64, err error) {
+	dir, err = os.Open(path)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	defer func() {
+		if err != nil {
+			_ = dir.Close()
+			dir = nil
+		}
+	}()
+	if realPath, err = os.Readlink(fdPath(dir)); err != nil {
+		return dir, "", 0, err
+	}
+	identity, err = cgroupIdentityAt(int(dir.Fd()), "", unix.AT_EMPTY_PATH)
+	return dir, realPath, identity, err
+}
+
+func cgroupIdentityAt(dirfd int, path string, flags int) (uint64, error) {
+	handle, _, err := unix.NameToHandleAt(dirfd, path, flags)
 	if err == nil {
 		if b := handle.Bytes(); len(b) >= 8 {
 			return binary.LittleEndian.Uint64(b[:8]), nil
 		}
 	}
 	var st unix.Stat_t
-	if statErr := unix.Stat(path, &st); statErr != nil {
+	if statErr := unix.Fstatat(dirfd, path, &st, flags&unix.AT_EMPTY_PATH); statErr != nil {
 		return 0, fmt.Errorf("resolving cgroup identity of %s: name_to_handle_at: %v, stat: %w", path, err, statErr)
 	}
 	return st.Ino, nil

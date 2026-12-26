@@ -56,26 +56,27 @@ func pinSchemaOf(spec *ebpf.CollectionSpec) uint32 {
 
 // InspectPinnedSchema checks the structure and coherence of a pin set.
 func InspectPinnedSchema(pinDir string) (PinnedSchemaState, error) {
-	return inspectPinnedSchema(pinDir, false)
+	return inspectPinnedSchema(pinDir, "", false)
 }
 
-// InspectStalePins also decides whether the pins of a missing target may be
-// deleted. It vetoes a TCX link with a nonzero ifindex, which still names a
-// device, even after a rename or namespace move. It reports
+// InspectStalePins also decides whether the pins may be deleted when target is
+// missing or names another object. It vetoes a TCX link with a nonzero ifindex,
+// which still names a device, even after a rename or namespace move. It vetoes
+// cgroup links unless the kernel confirms that their cgroup is gone. It reports
 // PinnedSchemaDetached when every link has lost its target.
-func InspectStalePins(pinDir string) (PinnedSchemaState, error) {
-	state, err := inspectPinnedSchema(pinDir, true)
+func InspectStalePins(pinDir, target string) (PinnedSchemaState, error) {
+	state, err := inspectPinnedSchema(pinDir, target, true)
 	if errors.Is(err, errPinnedLinksMixed) {
 		// rmdir returns before the kernel detaches the links. It then detaches
 		// all of them under one lock, so a second pass cannot fall in between.
-		state, err = inspectPinnedSchema(pinDir, true)
+		state, err = inspectPinnedSchema(pinDir, target, true)
 	}
 	return state, err
 }
 
 var errPinnedLinksMixed = errors.New("committed cgroup links identify mixed targets")
 
-func inspectPinnedSchema(pinDir string, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
+func inspectPinnedSchema(pinDir, target string, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	marker, present, err := loadOptionalPinnedMap(pinDir, pinSchemaVersion)
 	if err != nil {
 		return PinnedSchemaUncommitted, err
@@ -94,10 +95,10 @@ func inspectPinnedSchema(pinDir string, staleCleanup bool) (_ PinnedSchemaState,
 	if !committed {
 		return PinnedSchemaUncommitted, nil
 	}
-	return inspectCompleteCommittedPinSet(pinDir, marker, recording, staleCleanup)
+	return inspectCompleteCommittedPinSet(pinDir, target, marker, recording, staleCleanup)
 }
 
-func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, recording, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
+func inspectCompleteCommittedPinSet(pinDir, target string, marker *ebpf.Map, recording, staleCleanup bool) (_ PinnedSchemaState, retErr error) {
 	maps := map[string]*ebpf.Map{pinSchemaVersion: marker}
 	defer func() {
 		for name, m := range maps {
@@ -251,6 +252,15 @@ func inspectCompleteCommittedPinSet(pinDir string, marker *ebpf.Map, recording, 
 		}
 		if coherentCgroupID == 0 {
 			return PinnedSchemaDetached, nil
+		}
+		if staleCleanup {
+			path, err := FindCgroup(coherentCgroupID, target)
+			if err == nil {
+				err = fmt.Errorf("cgroup %d still exists at %s, but %s does not lead to it; restore the path before restarting", coherentCgroupID, path, target)
+			}
+			if !errors.Is(err, ErrCgroupGone) {
+				return PinnedSchemaCurrent, fmt.Errorf("pinned links may still filter a live cgroup: %w", err)
+			}
 		}
 	}
 	return PinnedSchemaCurrent, nil
@@ -639,7 +649,7 @@ func closePinnedLoadOnError(retErr *error, closeHandles func() error) {
 // source is name_to_handle_at (the handle IS the cgroup id on cgroup2); the
 // kernfs inode number is an equivalent fallback on modern kernels.
 func currentCgroupID(path string) (uint64, error) {
-	handle, _, err := unix.NameToHandleAt(unix.AT_FDCWD, path, 0)
+	handle, _, err := unix.NameToHandleAt(unix.AT_FDCWD, path, unix.AT_SYMLINK_FOLLOW)
 	if err == nil {
 		if b := handle.Bytes(); len(b) >= 8 {
 			return binary.LittleEndian.Uint64(b[:8]), nil
